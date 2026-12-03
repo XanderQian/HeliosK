@@ -1,0 +1,25 @@
+case: riemann2d
+
+mesh:
+  low: [0.0, 0.0, 0.0]
+  high: [1.0, 1.0, 1.0]
+  ncells: [512, 512, 1]
+  periodic: [false, false, true]
+
+eos:
+  gamma: 1.4
+
+boundary:
+  lo: [zero_gradient, zero_gradient, periodic]
+  hi: [zero_gradient, zero_gradient, periodic]
+
+time:
+  cfl: 0.4
+  max_time: 0.3
+  max_steps: 100000
+
+output:
+  dir: output/riemann2d
+  prefix: r2d
+  plot_interval: 50
+  num_groups: 1
