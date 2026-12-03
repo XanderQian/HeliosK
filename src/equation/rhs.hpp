@@ -20,14 +20,13 @@ namespace equation
 template <class ModelType, class ReconstructorType, class RiemannType,
           class CellFieldType, class MeshType>
 void computeRHS( CellFieldType& rhs, const CellFieldType& state,
-                 FaceFluxWorkspace<CellFieldType>& workspace,
-                 const MeshType& mesh,
+                 FaceFlux<CellFieldType>& face_flux, const MeshType& mesh,
                  const typename ModelType::Params& params )
 {
     static_assert( model::IsEulerModel<ModelType>::value,
                    "computeRHS: no RHS implementation for ModelType" );
     computeEulerRHS<ModelType, ReconstructorType, RiemannType>(
-        rhs, state, workspace, mesh, params );
+        rhs, state, face_flux, mesh, params );
 }
 
 } // namespace equation

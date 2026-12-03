@@ -7,7 +7,7 @@
 
 #include "boundary/boundary_set.hpp"
 #include "config.hpp"
-#include "equation/flux_workspace.hpp"
+#include "equation/face_flux.hpp"
 #include "field/field.hpp"
 #include "io/input.hpp"
 #include "io/io_config.hpp"
@@ -37,7 +37,7 @@ class Solver
     using field_type =
         field::Field<Scalar, Dim, ModelType::CIdx::ncons, Cabana::Grid::Cell,
                      LayoutType, MemorySpace>;
-    using workspace_type = equation::FaceFluxWorkspace<field_type>;
+    using face_flux_type = equation::FaceFlux<field_type>;
     using boundary_set_type = boundary::BoundarySet<ModelType, Dim>;
 
     //! Construct directly from an existing mesh (programmatic / unit tests).
@@ -91,7 +91,7 @@ class Solver
     field_type _state;
     field_type _stage;
     field_type _rhs;
-    workspace_type _workspace;
+    face_flux_type _face_flux;
     Scalar _cfl = 0.4;
     Scalar _max_time = 0.0;
     int _max_steps = 1000000;

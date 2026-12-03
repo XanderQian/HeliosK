@@ -17,8 +17,15 @@
 #include "types.hpp"
 
 #include "hydro/reconstruction/linear.hpp"
+#include "hydro/reconstruction/teno5.hpp"
+#include "hydro/reconstruction/teno6.hpp"
 #include "hydro/reconstruction/upwind.hpp"
-#include "hydro/reconstruction/weno.hpp"
+#include "hydro/reconstruction/weno1.hpp"
+#include "hydro/reconstruction/weno3.hpp"
+#include "hydro/reconstruction/weno5.hpp"
+#include "hydro/reconstruction/weno6cu.hpp"
+#include "hydro/reconstruction/weno7.hpp"
+#include "hydro/reconstruction/weno9.hpp"
 #include "hydro/riemann/hll.hpp"
 #include "hydro/riemann/hllc.hpp"
 #include "hydro/riemann/hlle.hpp"
@@ -52,7 +59,23 @@ using RiemannType = riemann::HLLC<ModelType, WaveSpeedType>;
 // using RiemannType = riemann::HLL<ModelType, WaveSpeedType>;
 
 //! Cell-to-face spatial reconstruction scheme.
-using ReconstructorType = hydro::Weno5;
+using ReconstructorType = hydro::Weno5JS;
+// using ReconstructorType = hydro::Weno5Z;
+// using ReconstructorType = hydro::Weno7JS;
+// using ReconstructorType = hydro::Weno7Z;
+// using ReconstructorType = hydro::Weno9JS;
+// using ReconstructorType = hydro::Weno3Z;
+// using ReconstructorType = hydro::Weno3JS;
+// using ReconstructorType = hydro::Weno3N;
+// using ReconstructorType = hydro::Weno3FP;
+// using ReconstructorType = hydro::Weno6CU;
+// using ReconstructorType = hydro::Weno6CUM1;
+// using ReconstructorType = hydro::Weno6CUM2;
+// using ReconstructorType = hydro::Weno1;
+// using ReconstructorType = hydro::Teno5;
+// using ReconstructorType = hydro::Teno5A;
+// using ReconstructorType = hydro::Teno6;
+// using ReconstructorType = hydro::Teno6A;
 // using ReconstructorType = hydro::UpwindLinear<5>;
 // using ReconstructorType = hydro::UpwindLinear<3>;
 // using ReconstructorType = hydro::Linear;

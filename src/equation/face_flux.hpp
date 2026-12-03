@@ -1,5 +1,5 @@
-#ifndef HELIOSK_EQUATION_FLUX_WORKSPACE_HPP
-#define HELIOSK_EQUATION_FLUX_WORKSPACE_HPP
+#ifndef HELIOSK_EQUATION_FACE_FLUX_HPP
+#define HELIOSK_EQUATION_FACE_FLUX_HPP
 
 #include <memory>
 #include <string>
@@ -17,11 +17,11 @@ namespace equation
 
 //---------------------------------------------------------------------------//
 /*!
-  \file flux_workspace.hpp
+  \file face_flux.hpp
   \brief Reusable face-centered flux storage across spatial directions.
 */
 template <class CellFieldType>
-class FaceFluxWorkspace
+class FaceFlux
 {
   public:
     using scalar_type = typename CellFieldType::scalar_type;
@@ -38,10 +38,9 @@ class FaceFluxWorkspace
                      Cabana::Grid::Face<Dir>, layout_type, memory_space,
                      mesh_type>;
 
-    explicit FaceFluxWorkspace(
+    explicit FaceFlux(
         const std::shared_ptr<Cabana::Grid::LocalGrid<mesh_type>>& local_grid )
-        : FaceFluxWorkspace( local_grid,
-                             std::make_index_sequence<num_space_dim>{} )
+        : FaceFlux( local_grid, std::make_index_sequence<num_space_dim>{} )
     {
     }
 
@@ -66,7 +65,7 @@ class FaceFluxWorkspace
         decltype( makeTupleType( std::make_index_sequence<num_space_dim>{} ) );
 
     template <std::size_t... Dirs>
-    FaceFluxWorkspace(
+    FaceFlux(
         const std::shared_ptr<Cabana::Grid::LocalGrid<mesh_type>>& local_grid,
         std::index_sequence<Dirs...> )
         : _fluxes( face_field_type<(int)Dirs>(
@@ -80,4 +79,4 @@ class FaceFluxWorkspace
 } // namespace equation
 } // namespace heliosk
 
-#endif // end HELIOSK_EQUATION_FLUX_WORKSPACE_HPP
+#endif // end HELIOSK_EQUATION_FACE_FLUX_HPP

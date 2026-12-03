@@ -22,7 +22,7 @@ Solver::Solver( const mesh_type& mesh, const params_type& params,
     , _state( "conserved_state", mesh.localGrid() )
     , _stage( "rk_stage", mesh.localGrid() )
     , _rhs( "rhs", mesh.localGrid() )
-    , _workspace( mesh.localGrid() )
+    , _face_flux( mesh.localGrid() )
 {
     if ( _mesh.haloWidth() < ReconstructorType::requiredNumGhost() )
     {
@@ -80,7 +80,7 @@ void Solver::advanceTimeStep( const Scalar dt )
     {
         prepareGhosts( stage_state );
         equation::computeRHS<ModelType, ReconstructorType, RiemannType>(
-            rhs_out, stage_state, _workspace, _mesh, _params );
+            rhs_out, stage_state, _face_flux, _mesh, _params );
     };
 
     IntegratorType::advance( rhs_fn, _state, _stage, _rhs, _time, dt );

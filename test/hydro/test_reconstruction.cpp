@@ -1,9 +1,16 @@
-#include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
 
 #include "hydro/reconstruction/linear.hpp"
+#include "hydro/reconstruction/teno5.hpp"
+#include "hydro/reconstruction/teno6.hpp"
 #include "hydro/reconstruction/upwind.hpp"
-#include "hydro/reconstruction/weno.hpp"
+#include "hydro/reconstruction/weno1.hpp"
+#include "hydro/reconstruction/weno3.hpp"
+#include "hydro/reconstruction/weno5.hpp"
+#include "hydro/reconstruction/weno6cu.hpp"
+#include "hydro/reconstruction/weno7.hpp"
+#include "hydro/reconstruction/weno9.hpp"
 
 using heliosk::Scalar;
 using namespace heliosk::hydro;
@@ -33,10 +40,17 @@ std::pair<Scalar, Scalar> reconstruct( F&& f )
 TEST_CASE( "constant preservation", "[hydro][reconstruction]" )
 {
     auto one = []( int ) { return 1.0; };
-    for ( auto [qL, qR] : { reconstruct<Linear>( one ),
-                            reconstruct<Upwind3>( one ),
-                            reconstruct<Upwind5>( one ),
-                            reconstruct<Weno5>( one ) } )
+    for ( auto [qL, qR] :
+          { reconstruct<Linear>( one ),    reconstruct<Upwind3>( one ),
+            reconstruct<Upwind5>( one ),   reconstruct<Weno1>( one ),
+            reconstruct<Weno3Z>( one ),    reconstruct<Weno3JS>( one ),
+            reconstruct<Weno3N>( one ),    reconstruct<Weno3FP>( one ),
+            reconstruct<Weno5JS>( one ),   reconstruct<Weno5Z>( one ),
+            reconstruct<Weno6CU>( one ),   reconstruct<Weno6CUM1>( one ),
+            reconstruct<Weno6CUM2>( one ), reconstruct<Weno7JS>( one ),
+            reconstruct<Weno7Z>( one ),    reconstruct<Weno9JS>( one ),
+            reconstruct<Teno5>( one ),     reconstruct<Teno5A>( one ),
+            reconstruct<Teno6>( one ),     reconstruct<Teno6A>( one ) } )
     {
         REQUIRE( qL == Catch::Approx( 1.0 ) );
         REQUIRE( qR == Catch::Approx( 1.0 ) );
@@ -61,13 +75,26 @@ TEST_CASE( "linear exactness", "[hydro][reconstruction]" )
     REQUIRE( u5L == Catch::Approx( 0.0 ).margin( 1e-12 ) );
     REQUIRE( u5R == Catch::Approx( 0.0 ).margin( 1e-12 ) );
 
-    // WENO weights on smooth data recover the linear values approximately.
-    auto [wL, wR] = reconstruct<Weno5>( lin );
-    REQUIRE( wL == Catch::Approx( 0.0 ).margin( 1e-12 ) );
-    REQUIRE( wR == Catch::Approx( 0.0 ).margin( 1e-12 ) );
+    // WENO/TENO weights on smooth linear data are irrelevant because every
+    // substencil polynomial is individually exact, so all nonlinear schemes
+    // of order at least two reproduce the face value.
+    for ( auto [qL, qR] :
+          { reconstruct<Weno3Z>( lin ), reconstruct<Weno3JS>( lin ),
+            reconstruct<Weno3N>( lin ), reconstruct<Weno3FP>( lin ),
+            reconstruct<Weno5JS>( lin ), reconstruct<Weno5Z>( lin ),
+            reconstruct<Weno6CU>( lin ), reconstruct<Weno6CUM1>( lin ),
+            reconstruct<Weno6CUM2>( lin ), reconstruct<Weno7JS>( lin ),
+            reconstruct<Weno7Z>( lin ), reconstruct<Weno9JS>( lin ),
+            reconstruct<Teno5>( lin ), reconstruct<Teno5A>( lin ),
+            reconstruct<Teno6>( lin ), reconstruct<Teno6A>( lin ) } )
+    {
+        REQUIRE( qL == Catch::Approx( 0.0 ).margin( 1e-12 ) );
+        REQUIRE( qR == Catch::Approx( 0.0 ).margin( 1e-12 ) );
+    }
 }
 
-TEST_CASE( "quadratic exactness of fifth-order schemes", "[hydro][reconstruction]" )
+TEST_CASE( "quadratic exactness of fifth-order schemes",
+           "[hydro][reconstruction]" )
 {
     // Finite-volume coefficients consume cell averages, not point values:
     // for f(x) = x^2 the average over [x-1/2, x+1/2] is x^2 + 1/12.
@@ -79,16 +106,28 @@ TEST_CASE( "quadratic exactness of fifth-order schemes", "[hydro][reconstruction
     REQUIRE( u5R == Catch::Approx( 0.25 ) );
 }
 
-TEST_CASE( "WENO stays bounded across a discontinuity", "[hydro][reconstruction]" )
+TEST_CASE( "WENO stays bounded across a discontinuity",
+           "[hydro][reconstruction]" )
 {
     // Step function: 0 for x < 0, 1 for x >= 0. Face states must not
     // overshoot the stencil data range [0, 1].
     auto step = []( int x ) { return x < 0 ? 0.0 : 1.0; };
-    auto [qL, qR] = reconstruct<Weno5>( step );
-    REQUIRE( qL >= Catch::Approx( 0.0 ).margin( 1e-12 ) );
-    REQUIRE( qL <= Catch::Approx( 1.0 ).margin( 1e-12 ) );
-    REQUIRE( qR >= Catch::Approx( 0.0 ).margin( 1e-12 ) );
-    REQUIRE( qR <= Catch::Approx( 1.0 ).margin( 1e-12 ) );
+    for ( auto [qL, qR] :
+          { reconstruct<Weno1>( step ), reconstruct<Weno3Z>( step ),
+            reconstruct<Weno3JS>( step ), reconstruct<Weno3N>( step ),
+            reconstruct<Weno3FP>( step ), reconstruct<Weno5JS>( step ),
+            reconstruct<Weno5Z>( step ), reconstruct<Weno6CU>( step ),
+            reconstruct<Weno6CUM1>( step ), reconstruct<Weno6CUM2>( step ),
+            reconstruct<Weno7JS>( step ), reconstruct<Weno7Z>( step ),
+            reconstruct<Weno9JS>( step ), reconstruct<Teno5>( step ),
+            reconstruct<Teno5A>( step ), reconstruct<Teno6>( step ),
+            reconstruct<Teno6A>( step ) } )
+    {
+        REQUIRE( qL >= Catch::Approx( 0.0 ).margin( 1e-12 ) );
+        REQUIRE( qL <= Catch::Approx( 1.0 ).margin( 1e-12 ) );
+        REQUIRE( qR >= Catch::Approx( 0.0 ).margin( 1e-12 ) );
+        REQUIRE( qR <= Catch::Approx( 1.0 ).margin( 1e-12 ) );
+    }
 }
 
 TEST_CASE( "ghost requirements", "[hydro][reconstruction]" )
@@ -96,5 +135,21 @@ TEST_CASE( "ghost requirements", "[hydro][reconstruction]" )
     REQUIRE( Linear::requiredNumGhost() == 2 );
     REQUIRE( Upwind3::requiredNumGhost() == 2 );
     REQUIRE( Upwind5::requiredNumGhost() == 3 );
-    REQUIRE( Weno5::requiredNumGhost() == 3 );
+    REQUIRE( Weno1::requiredNumGhost() == 1 );
+    REQUIRE( Weno3Z::requiredNumGhost() == 2 );
+    REQUIRE( Weno3JS::requiredNumGhost() == 2 );
+    REQUIRE( Weno3N::requiredNumGhost() == 2 );
+    REQUIRE( Weno3FP::requiredNumGhost() == 2 );
+    REQUIRE( Weno5JS::requiredNumGhost() == 3 );
+    REQUIRE( Weno5Z::requiredNumGhost() == 3 );
+    REQUIRE( Weno6CU::requiredNumGhost() == 3 );
+    REQUIRE( Weno6CUM1::requiredNumGhost() == 3 );
+    REQUIRE( Weno6CUM2::requiredNumGhost() == 3 );
+    REQUIRE( Weno7JS::requiredNumGhost() == 4 );
+    REQUIRE( Weno7Z::requiredNumGhost() == 4 );
+    REQUIRE( Weno9JS::requiredNumGhost() == 5 );
+    REQUIRE( Teno5::requiredNumGhost() == 3 );
+    REQUIRE( Teno5A::requiredNumGhost() == 3 );
+    REQUIRE( Teno6::requiredNumGhost() == 3 );
+    REQUIRE( Teno6A::requiredNumGhost() == 3 );
 }

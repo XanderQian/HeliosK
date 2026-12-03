@@ -6,11 +6,11 @@
 #include <Cabana_Grid.hpp>
 #include <Kokkos_Core.hpp>
 
-#include "types.hpp"
-#include "equation/flux_workspace.hpp"
+#include "equation/face_flux.hpp"
 #include "field/field.hpp"
 #include "hydro/riemann/riemann.hpp"
 #include "model/euler_model.hpp"
+#include "types.hpp"
 
 namespace heliosk
 {
@@ -196,20 +196,19 @@ template <class ModelType, class ReconstructorType, class RiemannType,
     requires( model::IsEulerModel<ModelType>::value &&
               riemann::RiemannSolver<RiemannType, ModelType> )
 void computeEulerRHS( CellFieldType& rhs, const CellFieldType& state,
-                      FaceFluxWorkspace<CellFieldType>& workspace,
-                      const MeshType& mesh,
+                      FaceFlux<CellFieldType>& face_flux, const MeshType& mesh,
                       const typename ModelType::Params& params )
 {
     constexpr std::size_t NSD = CellFieldType::num_space_dim;
 
     computeEulerFluxDir<0, ModelType, ReconstructorType, RiemannType>(
-        workspace.template flux<0>(), state, params );
+        face_flux.template flux<0>(), state, params );
     computeEulerFluxDir<1, ModelType, ReconstructorType, RiemannType>(
-        workspace.template flux<1>(), state, params );
+        face_flux.template flux<1>(), state, params );
     if constexpr ( NSD == 3 )
     {
         computeEulerFluxDir<2, ModelType, ReconstructorType, RiemannType>(
-            workspace.template flux<2>(), state, params );
+            face_flux.template flux<2>(), state, params );
     }
 
     const auto inv_dx = mesh.invCellSizes();
@@ -219,9 +218,9 @@ void computeEulerRHS( CellFieldType& rhs, const CellFieldType& state,
 
     if constexpr ( NSD == 3 )
     {
-        auto fx = workspace.template flux<0>().view();
-        auto fy = workspace.template flux<1>().view();
-        auto fz = workspace.template flux<2>().view();
+        auto fx = face_flux.template flux<0>().view();
+        auto fy = face_flux.template flux<1>().view();
+        auto fz = face_flux.template flux<2>().view();
 
         Kokkos::parallel_for(
             "euler_flux_divergence",
@@ -236,8 +235,8 @@ void computeEulerRHS( CellFieldType& rhs, const CellFieldType& state,
     }
     else
     {
-        auto fx = workspace.template flux<0>().view();
-        auto fy = workspace.template flux<1>().view();
+        auto fx = face_flux.template flux<0>().view();
+        auto fy = face_flux.template flux<1>().view();
 
         Kokkos::parallel_for(
             "euler_flux_divergence",

@@ -5,7 +5,7 @@
 
 #include "equation/rhs.hpp"
 #include "field/field.hpp"
-#include "hydro/reconstruction/weno.hpp"
+#include "hydro/reconstruction/weno5.hpp"
 #include "hydro/riemann/hllc.hpp"
 #include "hydro/riemann/wavespeed/pvrs.hpp"
 #include "hydro/soundspeed/adiabatic.hpp"
@@ -16,10 +16,10 @@
 using heliosk::Dim;
 using heliosk::Scalar;
 using heliosk::equation::computeRHS;
-using heliosk::equation::FaceFluxWorkspace;
+using heliosk::equation::FaceFlux;
 using heliosk::field::Field;
 using heliosk::hydro::Adiabatic;
-using heliosk::hydro::Weno5;
+using heliosk::hydro::Weno5JS;
 using heliosk::mesh::Mesh;
 using heliosk::model::EulerModel;
 using heliosk::model::eos::IdealGas;
@@ -46,11 +46,11 @@ TEST_CASE( "Euler RHS preserves uniform freestream", "[equation]" )
     }
 
     Mesh<Scalar, Dim> mesh( MPI_COMM_WORLD, low, high, ncells, periodic,
-                            Weno5::requiredNumGhost() );
+                            Weno5JS::requiredNumGhost() );
     using FieldT = Field<Scalar, Dim, Euler::CIdx::ncons>;
     FieldT U( "U", mesh.localGrid() );
     FieldT rhs( "rhs", mesh.localGrid() );
-    FaceFluxWorkspace<FieldT> ws( mesh.localGrid() );
+    FaceFlux<FieldT> flux( mesh.localGrid() );
 
     Scalar P0[Euler::PIdx::nprim]{};
     P0[Euler::PIdx::rho] = 1.3;
@@ -75,7 +75,7 @@ TEST_CASE( "Euler RHS preserves uniform freestream", "[equation]" )
     Kokkos::fence();
 
     U.fillGhosts();
-    computeRHS<Euler, Weno5, Riemann>( rhs, U, ws, mesh, params );
+    computeRHS<Euler, Weno5JS, Riemann>( rhs, U, flux, mesh, params );
     Kokkos::fence();
 
     auto r_host =
@@ -98,11 +98,11 @@ TEST_CASE( "Euler RHS flux divergence telescopes to zero on periodic mesh",
     std::array<bool, Dim> periodic = { true, true, true };
 
     Mesh<Scalar, Dim> mesh( MPI_COMM_WORLD, low, high, ncells, periodic,
-                            Weno5::requiredNumGhost() );
+                            Weno5JS::requiredNumGhost() );
     using FieldT = Field<Scalar, Dim, Euler::CIdx::ncons>;
     FieldT U( "U", mesh.localGrid() );
     FieldT rhs( "rhs", mesh.localGrid() );
-    FaceFluxWorkspace<FieldT> ws( mesh.localGrid() );
+    FaceFlux<FieldT> flux( mesh.localGrid() );
 
     auto own_cells = mesh.localGrid()->indexSpace(
         Cabana::Grid::Own(), Cabana::Grid::Cell(), Cabana::Grid::Local() );
@@ -136,7 +136,7 @@ TEST_CASE( "Euler RHS flux divergence telescopes to zero on periodic mesh",
     Kokkos::fence();
 
     U.fillGhosts();
-    computeRHS<Euler, Weno5, Riemann>( rhs, U, ws, mesh, params );
+    computeRHS<Euler, Weno5JS, Riemann>( rhs, U, flux, mesh, params );
     Kokkos::fence();
 
     auto own = rhs.indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
