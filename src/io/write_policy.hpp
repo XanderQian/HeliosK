@@ -10,8 +10,8 @@
 #include <Cabana_Grid.hpp>
 #include <Kokkos_Core.hpp>
 
-#include "types.hpp"
 #include "model/model.hpp"
+#include "types.hpp"
 
 namespace heliosk
 {
@@ -297,6 +297,13 @@ template <class Policy, class FieldType>
     requires OutputPolicy<Policy, typename Policy::ModelType>
 auto sampleOwnedOutput( const FieldType& state,
                         const typename Policy::Params& params )
+    // nvcc forbids an extended device lambda inside a function with deduced
+    // return type, so the view type is spelled out explicitly here.
+    -> std::conditional_t<FieldType::num_space_dim == 3,
+                          Kokkos::View<Scalar****, Kokkos::LayoutLeft,
+                                       typename FieldType::memory_space>,
+                          Kokkos::View<Scalar***, Kokkos::LayoutLeft,
+                                       typename FieldType::memory_space>>
 {
     using M = typename Policy::ModelType;
     using exec_space = typename FieldType::execution_space;

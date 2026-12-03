@@ -1,8 +1,13 @@
-#include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
 
+#include "../test_index.hpp"
 #include "field/field.hpp"
 #include "mesh/mesh.hpp"
+using heliosk::Dim;
+using heliosk::test::at3;
+using heliosk::test::kmax3;
+using heliosk::test::kmin3;
 
 using heliosk::field::Field;
 using heliosk::mesh::Mesh;
@@ -30,13 +35,16 @@ TEST_CASE( "Halo fills degenerate periodic dimensions exactly",
            "[field][halo_wrap]" )
 {
     constexpr int hw = 3;
-    std::array<double, 3> low = { 0.0, 0.0, 0.0 };
-    std::array<double, 3> high = { 1.0, 1.0, 1.0 };
-    std::array<int, 3> ncells = { 8, 2, 1 };
-    std::array<bool, 3> periodic = { true, true, true };
+    std::array<double, Dim> low{};
+    std::array<double, Dim> high;
+    high.fill( 1.0 );
+    std::array<int, Dim> ncells;
+    ncells.fill( 8 );
+    std::array<bool, Dim> periodic;
+    periodic.fill( true );
 
-    Mesh<double, 3> mesh( MPI_COMM_WORLD, low, high, ncells, periodic, hw );
-    Field<double, 3, 1> f( "u", mesh.localGrid() );
+    Mesh<double, Dim> mesh( MPI_COMM_WORLD, low, high, ncells, periodic, hw );
+    Field<double, Dim, 1> f( "u", mesh.localGrid() );
 
     auto global_grid = mesh.globalGrid();
     std::array<long, 3> n = { ncells[0], ncells[1], ncells[2] };
@@ -47,11 +55,12 @@ TEST_CASE( "Halo fills degenerate periodic dimensions exactly",
     // Encode the global cell coordinates of each owned cell:
     // value = 1 + gi + 10*gj + 100*gk, unique per global cell.
     auto view = f.view();
-    auto own = f.layout()->indexSpace( Cabana::Grid::Own(),
-                                       Cabana::Grid::Local() );
+    auto own =
+        f.layout()->indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
     Kokkos::parallel_for(
-        "fill", Cabana::Grid::createExecutionPolicy(
-                    own, Kokkos::DefaultExecutionSpace() ),
+        "fill",
+        Cabana::Grid::createExecutionPolicy( own,
+                                             Kokkos::DefaultExecutionSpace() ),
         KOKKOS_LAMBDA( const int i, const int j, const int k, const int c ) {
             (void)c;
             long g0 = i - hw + offset[0];
@@ -66,20 +75,21 @@ TEST_CASE( "Halo fills degenerate periodic dimensions exactly",
 
     // Every cell of the ghosted box, owned or ghost, must hold the value of
     // its global periodic image.
-    auto ghosted = f.layout()->indexSpace( Cabana::Grid::Ghost(),
-                                           Cabana::Grid::Local() );
-    auto host = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), view );
+    auto ghosted =
+        f.layout()->indexSpace( Cabana::Grid::Ghost(), Cabana::Grid::Local() );
+    auto host =
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), view );
     int bad = 0;
     for ( long i = ghosted.min( 0 ); i < ghosted.max( 0 ); ++i )
         for ( long j = ghosted.min( 1 ); j < ghosted.max( 1 ); ++j )
-            for ( long k = ghosted.min( 2 ); k < ghosted.max( 2 ); ++k )
+            for ( long k = kmin3( ghosted ); k < kmax3( ghosted ); ++k )
             {
-                long g0 = wrapGlobal( i - hw + global_grid->globalOffset( 0 ),
-                                      n[0] );
-                long g1 = wrapGlobal( j - hw + global_grid->globalOffset( 1 ),
-                                      n[1] );
-                long g2 = wrapGlobal( k - hw + global_grid->globalOffset( 2 ),
-                                      n[2] );
+                long g0 =
+                    wrapGlobal( i - hw + global_grid->globalOffset( 0 ), n[0] );
+                long g1 =
+                    wrapGlobal( j - hw + global_grid->globalOffset( 1 ), n[1] );
+                long g2 =
+                    wrapGlobal( k - hw + global_grid->globalOffset( 2 ), n[2] );
                 double expect = 1.0 + g0 + 10.0 * g1 + 100.0 * g2;
                 if ( host( i, j, k, 0 ) != Catch::Approx( expect ) )
                     ++bad;
@@ -96,17 +106,20 @@ TEST_CASE( "Halo construction rejects decomposed dimensions narrower than "
            "[field][halo_wrap]" )
 {
     constexpr int hw = 3;
-    std::array<double, 3> low = { 0.0, 0.0, 0.0 };
-    std::array<double, 3> high = { 1.0, 1.0, 1.0 };
-    std::array<int, 3> ncells = { 8, 2, 8 };
-    std::array<bool, 3> periodic = { true, true, true };
+    std::array<double, Dim> low{};
+    std::array<double, Dim> high;
+    high.fill( 1.0 );
+    std::array<int, Dim> ncells;
+    ncells.fill( 8 );
+    std::array<bool, Dim> periodic;
+    periodic.fill( true );
 
     // Pin x and z so every rank lands in the y direction: with two or more
     // ranks each block is a single cell wide in y, narrower than hw = 3.
     Cabana::Grid::DimBlockPartitioner<3> partitioner( 0, 2 );
-    Mesh<double, 3> mesh( MPI_COMM_WORLD, low, high, ncells, periodic, hw,
+    Mesh<double, Dim> mesh( MPI_COMM_WORLD, low, high, ncells, periodic, hw,
                           partitioner );
-    Field<double, 3, 1> f( "u", mesh.localGrid() );
+    Field<double, Dim, 1> f( "u", mesh.localGrid() );
 
     int size = 1;
     MPI_Comm_size( MPI_COMM_WORLD, &size );

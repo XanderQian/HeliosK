@@ -1,17 +1,22 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "mesh/mesh.hpp"
+#include "types.hpp"
 
+using heliosk::Dim;
 using heliosk::mesh::Mesh;
 
 TEST_CASE( "Mesh builds decomposition with correct halo geometry", "[mesh]" )
 {
-    std::array<double, 3> low = { 0.0, 0.0, 0.0 };
-    std::array<double, 3> high = { 1.0, 1.0, 1.0 };
-    std::array<int, 3> ncells = { 8, 8, 8 };
-    std::array<bool, 3> periodic = { true, true, true };
+    std::array<double, Dim> low{};
+    std::array<double, Dim> high;
+    high.fill( 1.0 );
+    std::array<int, Dim> ncells;
+    ncells.fill( 8 );
+    std::array<bool, Dim> periodic;
+    periodic.fill( true );
 
-    Mesh<double, 3> mesh( MPI_COMM_WORLD, low, high, ncells, periodic, 2 );
+    Mesh<double, Dim> mesh( MPI_COMM_WORLD, low, high, ncells, periodic, 2 );
 
     REQUIRE( mesh.haloWidth() == 2 );
     REQUIRE( mesh.localGrid() != nullptr );

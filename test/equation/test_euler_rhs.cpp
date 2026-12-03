@@ -3,6 +3,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include "../test_index.hpp"
 #include "equation/rhs.hpp"
 #include "field/field.hpp"
 #include "hydro/reconstruction/weno5.hpp"
@@ -25,6 +26,9 @@ using heliosk::model::EulerModel;
 using heliosk::model::eos::IdealGas;
 using heliosk::riemann::HLLC;
 using heliosk::riemann::PVRS;
+using heliosk::test::at3;
+using heliosk::test::kmax3;
+using heliosk::test::kmin3;
 
 using Euler = EulerModel<IdealGas>;
 using Sound = Adiabatic<Euler>;
@@ -65,13 +69,15 @@ TEST_CASE( "Euler RHS preserves uniform freestream", "[equation]" )
 
     auto own = U.indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
     auto u_view = U.view();
-    Kokkos::parallel_for(
-        "init_freestream",
-        Cabana::Grid::createExecutionPolicy( own,
-                                             Kokkos::DefaultExecutionSpace() ),
-        KOKKOS_LAMBDA( const int i, const int j, const int k, const int c ) {
-            u_view( i, j, k, c ) = c_init[c];
-        } );
+    {
+        auto host = Kokkos::create_mirror_view( u_view );
+        for ( long i = own.min( 0 ); i < own.max( 0 ); ++i )
+            for ( long j = own.min( 1 ); j < own.max( 1 ); ++j )
+                for ( long k = kmin3( own ); k < kmax3( own ); ++k )
+                    for ( int c = 0; c < Euler::CIdx::ncons; ++c )
+                        at3( host, i, j, k, c ) = c_init[c];
+        Kokkos::deep_copy( u_view, host );
+    }
     Kokkos::fence();
 
     U.fillGhosts();
@@ -82,9 +88,9 @@ TEST_CASE( "Euler RHS preserves uniform freestream", "[equation]" )
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), rhs.view() );
     for ( long i = own.min( 0 ); i < own.max( 0 ); ++i )
         for ( long j = own.min( 1 ); j < own.max( 1 ); ++j )
-            for ( long k = own.min( 2 ); k < own.max( 2 ); ++k )
+            for ( long k = kmin3( own ); k < kmax3( own ); ++k )
                 for ( int m = 0; m < Euler::CIdx::ncons; ++m )
-                    REQUIRE( r_host( i, j, k, m ) ==
+                    REQUIRE( at3( r_host, i, j, k, m ) ==
                              Catch::Approx( 0.0 ).margin( 1e-12 ) );
 }
 
@@ -92,10 +98,13 @@ TEST_CASE( "Euler RHS flux divergence telescopes to zero on periodic mesh",
            "[equation]" )
 {
     constexpr Euler::Params params{ 1.4 };
-    std::array<Scalar, Dim> low = { 0.0, 0.0, 0.0 };
-    std::array<Scalar, Dim> high = { 1.0, 1.0, 1.0 };
-    std::array<int, Dim> ncells = { 8, 8, 4 };
-    std::array<bool, Dim> periodic = { true, true, true };
+    std::array<Scalar, Dim> low{};
+    std::array<Scalar, Dim> high;
+    high.fill( 1.0 );
+    std::array<int, Dim> ncells;
+    ncells.fill( 8 );
+    std::array<bool, Dim> periodic;
+    periodic.fill( true );
 
     Mesh<Scalar, Dim> mesh( MPI_COMM_WORLD, low, high, ncells, periodic,
                             Weno5JS::requiredNumGhost() );
@@ -115,24 +124,27 @@ TEST_CASE( "Euler RHS flux divergence telescopes to zero on periodic mesh",
 
     auto u_view = U.view();
     constexpr Scalar two_pi = 6.28318530717958647692;
-    Kokkos::parallel_for(
-        "init_periodic_wave",
-        Cabana::Grid::createExecutionPolicy( own_cells,
-                                             Kokkos::DefaultExecutionSpace() ),
-        KOKKOS_LAMBDA( const int i, const int j, const int k ) {
-            const Scalar x = ( ( i + off_i ) + 0.5 ) * dx;
-            const Scalar y = ( ( j + off_j ) + 0.5 ) * dy;
-            Scalar P[Euler::PIdx::nprim]{};
-            P[Euler::PIdx::rho] = 1.0 + 0.2 * Kokkos::sin( two_pi * x ) *
-                                            Kokkos::cos( two_pi * y );
-            P[Euler::PIdx::u] = 0.4;
-            P[Euler::PIdx::u + 1] = -0.3;
-            P[Euler::PIdx::p] = 1.0 + 0.1 * Kokkos::cos( two_pi * x );
-            Scalar C[Euler::CIdx::ncons];
-            Euler::primToCons( P, C, params );
-            for ( int m = 0; m < Euler::CIdx::ncons; ++m )
-                u_view( i, j, k, m ) = C[m];
-        } );
+    {
+        auto host = Kokkos::create_mirror_view( u_view );
+        for ( long i = own_cells.min( 0 ); i < own_cells.max( 0 ); ++i )
+            for ( long j = own_cells.min( 1 ); j < own_cells.max( 1 ); ++j )
+                for ( long k = kmin3( own_cells ); k < kmax3( own_cells ); ++k )
+                {
+                    const Scalar x = ( ( i + off_i ) + 0.5 ) * dx;
+                    const Scalar y = ( ( j + off_j ) + 0.5 ) * dy;
+                    Scalar P[Euler::PIdx::nprim]{};
+                    P[Euler::PIdx::rho] = 1.0 + 0.2 * std::sin( two_pi * x ) *
+                                                    std::cos( two_pi * y );
+                    P[Euler::PIdx::u] = 0.4;
+                    P[Euler::PIdx::u + 1] = -0.3;
+                    P[Euler::PIdx::p] = 1.0 + 0.1 * std::cos( two_pi * x );
+                    Scalar C[Euler::CIdx::ncons];
+                    Euler::primToCons( P, C, params );
+                    for ( int m = 0; m < Euler::CIdx::ncons; ++m )
+                        at3( host, i, j, k, m ) = C[m];
+                }
+        Kokkos::deep_copy( u_view, host );
+    }
     Kokkos::fence();
 
     U.fillGhosts();
@@ -145,9 +157,9 @@ TEST_CASE( "Euler RHS flux divergence telescopes to zero on periodic mesh",
     Scalar local_sum[Euler::CIdx::ncons]{};
     for ( long i = own.min( 0 ); i < own.max( 0 ); ++i )
         for ( long j = own.min( 1 ); j < own.max( 1 ); ++j )
-            for ( long k = own.min( 2 ); k < own.max( 2 ); ++k )
+            for ( long k = kmin3( own ); k < kmax3( own ); ++k )
                 for ( int m = 0; m < Euler::CIdx::ncons; ++m )
-                    local_sum[m] += r_host( i, j, k, m );
+                    local_sum[m] += at3( r_host, i, j, k, m );
 
     Scalar global_sum[Euler::CIdx::ncons]{};
     MPI_Allreduce( local_sum, global_sum, Euler::CIdx::ncons, MPI_DOUBLE,

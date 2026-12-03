@@ -8,8 +8,8 @@
 
 #include <Kokkos_Core.hpp>
 
-#include "types.hpp"
 #include "model.hpp"
+#include "types.hpp"
 
 namespace heliosk
 {
@@ -106,7 +106,7 @@ class EulerModel : public Model<EulerModel<Gas>, typename Gas::Params>
     KOKKOS_INLINE_FUNCTION static constexpr std::array<int, 1>
     massIndices() noexcept
     {
-        return { CIdx::rho };
+        return { static_cast<int>( CIdx::rho ) };
     }
 
     //-----------------------------------------------------------------------//
@@ -161,7 +161,8 @@ class EulerModel : public Model<EulerModel<Gas>, typename Gas::Params>
         {
             const Scalar u = P[PIdx::u + d];
             kinetic += 0.5 * rho * u * u;
-            F[CIdx::rhou + d] = rho * un * u + ( d == (std::size_t)dir ? p : 0.0 );
+            F[CIdx::rhou + d] =
+                rho * un * u + ( d == (std::size_t)dir ? p : 0.0 );
         }
         F[CIdx::E] =
             ( Gas::internalEnergy( rho, p, params ) + kinetic + p ) * un;

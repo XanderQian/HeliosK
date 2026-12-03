@@ -13,14 +13,23 @@
 */
 #include <cstddef>
 
+#ifndef HELIOSK_DIM
+#define HELIOSK_DIM 3
+#endif
+
+static_assert( HELIOSK_DIM == 2 || HELIOSK_DIM == 3,
+               "HELIOSK_DIM must be 2 or 3" );
+
 namespace heliosk
 {
 
 //! Floating-point type of all field data and physics computation.
 using Scalar = double;
 
-//! Spatial dimension of the solver: 2 or 3.
-inline constexpr std::size_t Dim = 3;
+//! Spatial dimension of the solver: 2 or 3, injected as the HELIOSK_DIM
+//! compile definition (AMREX_SPACEDIM style) - a 2d binary has no z
+//! direction anywhere: no z flux pass, no z halo, no z ghost memory.
+inline constexpr std::size_t Dim = HELIOSK_DIM;
 
 } // namespace heliosk
 

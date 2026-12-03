@@ -3,6 +3,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include "../test_index.hpp"
 #include "case/case_registry.hpp"
 #include "field/field.hpp"
 #include "mesh/mesh.hpp"
@@ -17,6 +18,9 @@ using heliosk::field::Field;
 using heliosk::mesh::Mesh;
 using heliosk::model::EulerModel;
 using heliosk::model::eos::IdealGas;
+using heliosk::test::at3;
+using heliosk::test::kmax3;
+using heliosk::test::kmin3;
 
 using Euler = EulerModel<IdealGas>;
 
@@ -29,10 +33,13 @@ TEST_CASE( "Case registry dispatches Sod, KHInstability, and Riemann2D",
     REQUIRE_FALSE( isKnownCase( "nonexistent_case" ) );
 
     constexpr Euler::Params params{ 1.4 };
-    std::array<Scalar, Dim> low = { 0.0, 0.0, 0.0 };
-    std::array<Scalar, Dim> high = { 2.0, 2.0, 2.0 };
-    std::array<int, Dim> ncells = { 8, 8, 4 };
-    std::array<bool, Dim> periodic = { true, true, true };
+    std::array<Scalar, Dim> low{};
+    std::array<Scalar, Dim> high;
+    high.fill( 2.0 );
+    std::array<int, Dim> ncells;
+    ncells.fill( 8 );
+    std::array<bool, Dim> periodic;
+    periodic.fill( true );
 
     Mesh<Scalar, Dim> mesh( MPI_COMM_WORLD, low, high, ncells, periodic, 1 );
     Field<Scalar, Dim, Euler::CIdx::ncons> state( "U", mesh.localGrid() );
@@ -53,8 +60,8 @@ TEST_CASE( "Case registry dispatches Sod, KHInstability, and Riemann2D",
         const Scalar xi_x =
             ( ( i + off_i ) + 0.5 ) * dx / mesh.globalMesh()->extent( 0 );
         const Scalar expected_rho = ( xi_x < 0.5 ) ? 1.0 : 0.125;
-        REQUIRE( h( i, own_local.min( 1 ), own_local.min( 2 ),
-                    Euler::CIdx::rho ) == Catch::Approx( expected_rho ) );
+        REQUIRE( at3( h, i, own_local.min( 1 ), kmin3( own_local ),
+                      Euler::CIdx::rho ) == Catch::Approx( expected_rho ) );
     }
 
     // Smoke-initialize the other hard-coded Euler cases and ensure positive p,
@@ -66,8 +73,8 @@ TEST_CASE( "Case registry dispatches Sod, KHInstability, and Riemann2D",
                                                        state.view() );
         Scalar C[Euler::CIdx::ncons], P[Euler::PIdx::nprim];
         for ( int m = 0; m < Euler::CIdx::ncons; ++m )
-            C[m] = hm( own_local.min( 0 ), own_local.min( 1 ),
-                       own_local.min( 2 ), m );
+            C[m] = at3( hm, own_local.min( 0 ), own_local.min( 1 ),
+                        kmin3( own_local ), m );
         Euler::consToPrim( C, P, params );
         REQUIRE( P[Euler::PIdx::rho] > 0.0 );
         REQUIRE( P[Euler::PIdx::p] > 0.0 );

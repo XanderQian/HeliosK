@@ -1,6 +1,9 @@
 #ifndef HELIOSK_TIME_INTEGRATOR_EXPLICIT_EULER_HPP
 #define HELIOSK_TIME_INTEGRATOR_EXPLICIT_EULER_HPP
 
+#include <functional>
+#include <type_traits>
+
 #include <Cabana_Grid.hpp>
 #include <Kokkos_Core.hpp>
 
@@ -22,10 +25,17 @@ namespace time_integrator
 */
 struct ExplicitEuler
 {
-    template <class FieldType, class RHSFunc>
-    static void advance( RHSFunc&& compute_rhs, FieldType& state,
-                         FieldType& /*stage_scratch*/, FieldType& rhs,
-                         const Scalar time, const Scalar dt )
+    template <class FieldType>
+    // std::function erases the functor type: nvcc rejects function-local
+    // closure types as template arguments of functions containing
+    // device lambdas. type_identity keeps FieldType deduction on the
+    // field arguments so lambdas convert implicitly at call sites.
+    static void
+    advance( const std::function<void( std::type_identity_t<FieldType>&,
+                                       std::type_identity_t<FieldType>&,
+                                       Scalar )>& compute_rhs,
+             FieldType& state, FieldType& /*stage_scratch*/, FieldType& rhs,
+             const Scalar time, const Scalar dt )
     {
         compute_rhs( state, rhs, time );
 

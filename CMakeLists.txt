@@ -5,6 +5,14 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Spatial dimension injected as a compile definition (AMREX_SPACEDIM style):
+# a dim-2 binary has no z direction at all - no z flux pass, no z halo
+# exchange, and no replicated z ghost memory.
+set(HELIOSK_DIM 3 CACHE STRING "Spatial dimension of the solver (2 or 3)")
+if(NOT HELIOSK_DIM STREQUAL "2" AND NOT HELIOSK_DIM STREQUAL "3")
+  message(FATAL_ERROR "HELIOSK_DIM must be 2 or 3, got '${HELIOSK_DIM}'")
+endif()
+
 list(PREPEND CMAKE_PREFIX_PATH
   "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/kokkos"
   "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/cabana"
@@ -34,6 +42,7 @@ target_link_libraries(
   PUBLIC Cabana::Core Kokkos::kokkos MPI::MPI_CXX silo yaml-cpp::yaml-cpp
 )
 target_compile_features(heliosk_core PUBLIC cxx_std_20)
+target_compile_definitions(heliosk_core PUBLIC HELIOSK_DIM=${HELIOSK_DIM})
 
 add_executable(heliosk src/main.cpp)
 target_link_libraries(heliosk PRIVATE heliosk_core)

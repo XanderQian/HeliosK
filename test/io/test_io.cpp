@@ -6,6 +6,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <silo.h>
 
+#include "../test_index.hpp"
 #include "field/field.hpp"
 #include "hydro/soundspeed/adiabatic.hpp"
 #include "io/silo_writer.hpp"
@@ -27,6 +28,9 @@ using heliosk::io::writeSiloPlotfile;
 using heliosk::mesh::Mesh;
 using heliosk::model::EulerModel;
 using heliosk::model::eos::IdealGas;
+using heliosk::test::at3;
+using heliosk::test::kmax3;
+using heliosk::test::kmin3;
 
 using Euler = EulerModel<IdealGas>;
 using Sound = Adiabatic<Euler>;
@@ -79,10 +83,16 @@ TEST_CASE(
     "[io]" )
 {
     constexpr Euler::Params params{ 1.4 };
-    std::array<Scalar, Dim> low = { 0.0, 0.0, 0.0 };
-    std::array<Scalar, Dim> high = { 1.0, 2.0, 3.0 };
-    std::array<int, Dim> ncells = { 6, 4, 5 };
-    std::array<bool, Dim> periodic = { false, false, false };
+    std::array<Scalar, Dim> low{};
+    std::array<Scalar, Dim> high;
+    const Scalar hi3[3] = { 1.0, 2.0, 3.0 };
+    for ( std::size_t d = 0; d < Dim; ++d )
+        high[d] = hi3[d];
+    std::array<int, Dim> ncells;
+    const int nc3[3] = { 6, 4, 5 };
+    for ( std::size_t d = 0; d < Dim; ++d )
+        ncells[d] = nc3[d];
+    std::array<bool, Dim> periodic{};
 
     Mesh<Scalar, Dim> mesh( MPI_COMM_WORLD, low, high, ncells, periodic, 2 );
     Field<Scalar, Dim, Euler::CIdx::ncons> state( "U", mesh.localGrid() );
@@ -91,13 +101,15 @@ TEST_CASE(
     auto ghost =
         state.indexSpace( Cabana::Grid::Ghost(), Cabana::Grid::Local() );
     auto uv = state.view();
-    Kokkos::parallel_for(
-        "poison_ghosts",
-        Cabana::Grid::createExecutionPolicy( ghost,
-                                             Kokkos::DefaultExecutionSpace() ),
-        KOKKOS_LAMBDA( const int i, const int j, const int k, const int c ) {
-            uv( i, j, k, c ) = -999.0;
-        } );
+    {
+        auto host = Kokkos::create_mirror_view( uv );
+        for ( long i = ghost.min( 0 ); i < ghost.max( 0 ); ++i )
+            for ( long j = ghost.min( 1 ); j < ghost.max( 1 ); ++j )
+                for ( long k = kmin3( ghost ); k < kmax3( ghost ); ++k )
+                    for ( int c = 0; c < Euler::CIdx::ncons; ++c )
+                        at3( host, i, j, k, c ) = -999.0;
+        Kokkos::deep_copy( uv, host );
+    }
 
     // Fill owned cells with an anisotropic linear field rho = 1 + 2x + 3y + 5z
     // so transposed i/j/k strides would be caught immediately on readback.
@@ -107,28 +119,32 @@ TEST_CASE(
         Cabana::Grid::Own(), Cabana::Grid::Cell(), Cabana::Grid::Global() );
     const long off_i = own_global.min( 0 ) - own_local.min( 0 );
     const long off_j = own_global.min( 1 ) - own_local.min( 1 );
-    const long off_k = own_global.min( 2 ) - own_local.min( 2 );
+    const long off_k = kmin3( own_global ) - kmin3( own_local );
     const Scalar dx = mesh.cellSize( 0 );
     const Scalar dy = mesh.cellSize( 1 );
     const Scalar dz = mesh.cellSize( 2 );
 
-    Kokkos::parallel_for(
-        "init_anisotropic",
-        Cabana::Grid::createExecutionPolicy( own_local,
-                                             Kokkos::DefaultExecutionSpace() ),
-        KOKKOS_LAMBDA( const int i, const int j, const int k ) {
-            const Scalar x = ( ( i + off_i ) + 0.5 ) * dx;
-            const Scalar y = ( ( j + off_j ) + 0.5 ) * dy;
-            const Scalar z = ( ( k + off_k ) + 0.5 ) * dz;
-            Scalar P[Euler::PIdx::nprim]{};
-            P[Euler::PIdx::rho] = 1.0 + 2.0 * x + 3.0 * y + 5.0 * z;
-            P[Euler::PIdx::u] = 0.5;
-            P[Euler::PIdx::p] = 1.2 + 0.3 * x;
-            Scalar C[Euler::CIdx::ncons];
-            Euler::primToCons( P, C, params );
-            for ( int m = 0; m < Euler::CIdx::ncons; ++m )
-                uv( i, j, k, m ) = C[m];
-        } );
+    {
+        auto host = Kokkos::create_mirror_view( uv );
+        for ( long i = own_local.min( 0 ); i < own_local.max( 0 ); ++i )
+            for ( long j = own_local.min( 1 ); j < own_local.max( 1 ); ++j )
+                for ( long k = kmin3( own_local ); k < kmax3( own_local ); ++k )
+                {
+                    const Scalar x = ( ( i + off_i ) + 0.5 ) * dx;
+                    const Scalar y = ( ( j + off_j ) + 0.5 ) * dy;
+                    const Scalar z =
+                        ( Dim == 3 ) ? ( ( k + off_k ) + 0.5 ) * dz : 0.0;
+                    Scalar P[Euler::PIdx::nprim]{};
+                    P[Euler::PIdx::rho] = 1.0 + 2.0 * x + 3.0 * y + 5.0 * z;
+                    P[Euler::PIdx::u] = 0.5;
+                    P[Euler::PIdx::p] = 1.2 + 0.3 * x;
+                    Scalar C[Euler::CIdx::ncons];
+                    Euler::primToCons( P, C, params );
+                    for ( int m = 0; m < Euler::CIdx::ncons; ++m )
+                        at3( host, i, j, k, m ) = C[m];
+                }
+        Kokkos::deep_copy( uv, host );
+    }
     Kokkos::fence();
 
     int comm_rank = 0;
