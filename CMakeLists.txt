@@ -1,0 +1,58 @@
+cmake_minimum_required(VERSION 3.28)
+project(HeliosK VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+list(PREPEND CMAKE_PREFIX_PATH
+  "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/kokkos"
+  "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/cabana"
+  "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/silo"
+  "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/yaml-cpp"
+)
+if(DEFINED ENV{CONDA_PREFIX})
+  list(PREPEND CMAKE_PREFIX_PATH "$ENV{CONDA_PREFIX}")
+endif()
+
+find_package(Kokkos REQUIRED CONFIG)
+find_package(Cabana REQUIRED CONFIG)
+find_package(Silo REQUIRED CONFIG)
+find_package(yaml-cpp REQUIRED CONFIG)
+find_package(MPI REQUIRED COMPONENTS CXX)
+
+# Project headers are included relative to src/, e.g. "model/euler_model.hpp",
+# so that internal includes do not depend on file depth.
+add_library(heliosk_core STATIC
+  src/io/input.cpp
+  src/run/solver.cpp
+)
+target_include_directories(heliosk_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(heliosk_core SYSTEM PUBLIC "${SILO_INCLUDE_DIR}")
+target_link_libraries(
+  heliosk_core
+  PUBLIC Cabana::Core Kokkos::kokkos MPI::MPI_CXX silo yaml-cpp::yaml-cpp
+)
+target_compile_features(heliosk_core PUBLIC cxx_std_20)
+
+add_executable(heliosk src/main.cpp)
+target_link_libraries(heliosk PRIVATE heliosk_core)
+
+enable_testing()
+find_package(Catch2 3 REQUIRED)
+file(GLOB_RECURSE heliosk_test_sources CONFIGURE_DEPENDS "test/*.cpp")
+add_executable(heliosk_tests ${heliosk_test_sources})
+target_link_libraries(heliosk_tests PRIVATE heliosk_core Catch2::Catch2WithMain)
+include(Catch)
+catch_discover_tests(heliosk_tests)
+
+# MPI smoke test of the bare heliosk binary.
+find_program(MPIEXEC_EXECUTABLE mpiexec)
+if(MPIEXEC_EXECUTABLE)
+  add_test(NAME mpi_smoke COMMAND ${MPIEXEC_EXECUTABLE} -np 2 $<TARGET_FILE:heliosk>)
+  add_test(
+    NAME mpi_solver
+    COMMAND ${MPIEXEC_EXECUTABLE} -np 2 $<TARGET_FILE:heliosk_tests> "[field],[equation],[run],[io],[case]" --order decl
+  )
+  set_tests_properties(mpi_smoke mpi_solver PROPERTIES ENVIRONMENT "OMP_PROC_BIND=false")
+endif()

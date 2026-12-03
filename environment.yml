@@ -1,0 +1,13 @@
+name: hpc
+channels:
+  - conda-forge
+dependencies:
+  - c-compiler
+  - cxx-compiler
+  - cmake>=3.28
+  - ninja
+  - make
+  - openmpi>=5
+  - catch2>=3
+  - pkg-config
+  - git

@@ -1,0 +1,298 @@
+#include "io/input.hpp"
+
+#include <cmath>
+#include <stdexcept>
+#include <vector>
+
+#include <yaml-cpp/yaml.h>
+
+#include "case/case_registry.hpp"
+
+namespace heliosk
+{
+namespace io
+{
+
+namespace
+{
+
+template <class T, std::size_t N>
+void readFixedSequence( const YAML::Node& node, const std::string& key_label,
+                        std::array<T, N>& dst )
+{
+    if ( !node.IsSequence() || node.size() != N )
+    {
+        throw std::runtime_error( "YAML key '" + key_label + "' must be a " +
+                                  std::to_string( N ) + "-element sequence" );
+    }
+    for ( std::size_t i = 0; i < N; ++i )
+        dst[i] = node[i].as<T>();
+}
+
+SimulationInput parseNode( const YAML::Node& root )
+{
+    if ( !root || !root.IsMap() )
+        throw std::runtime_error( "YAML root must be a mapping" );
+
+    SimulationInput cfg;
+
+    // 1. Dynamic case selection (initial-condition constants live in
+    // src/case/).
+    if ( root["case"] )
+    {
+        if ( root["case"].IsScalar() )
+            cfg.case_name = root["case"].as<std::string>();
+        else if ( root["case"].IsMap() && root["case"]["name"] )
+            cfg.case_name = root["case"]["name"].as<std::string>();
+    }
+    if ( cfg.case_name.empty() )
+        throw std::runtime_error( "Missing required YAML key 'case'" );
+    if ( !cases::isKnownCase( cfg.case_name ) )
+    {
+        throw std::runtime_error( "Unknown case '" + cfg.case_name +
+                                  "' in YAML input" );
+    }
+
+    // 2. Structured mesh geometry and periodicity.
+    if ( const YAML::Node mesh = root["mesh"] )
+    {
+        if ( mesh["low"] )
+            readFixedSequence( mesh["low"], "mesh.low", cfg.low_corner );
+        if ( mesh["high"] )
+            readFixedSequence( mesh["high"], "mesh.high", cfg.high_corner );
+        if ( mesh["ncells"] )
+            readFixedSequence( mesh["ncells"], "mesh.ncells", cfg.num_cells );
+        if ( mesh["periodic"] )
+            readFixedSequence( mesh["periodic"], "mesh.periodic",
+                               cfg.periodic );
+        if ( mesh["decompose"] )
+            readFixedSequence( mesh["decompose"], "mesh.decompose",
+                               cfg.decompose );
+    }
+    for ( std::size_t d = 0; d < Dim; ++d )
+    {
+        if ( !( std::isfinite( cfg.low_corner[d] ) &&
+                std::isfinite( cfg.high_corner[d] ) &&
+                cfg.high_corner[d] > cfg.low_corner[d] ) )
+        {
+            throw std::runtime_error(
+                "mesh.high must exceed mesh.low with finite bounds" );
+        }
+        if ( cfg.num_cells[d] <= 0 )
+            throw std::runtime_error( "mesh.ncells entries must be positive" );
+    }
+
+    // 3. EOS thermodynamic parameters.
+    if ( const YAML::Node eos = root["eos"] )
+    {
+        [&]<class P>( P& params )
+        {
+            if constexpr ( requires { params.gamma; } )
+            {
+                if ( eos["gamma"] )
+                    params.gamma = eos["gamma"].as<Scalar>();
+            }
+        }( cfg.eos_params );
+    }
+    if ( !EOSType::valid( cfg.eos_params ) )
+        throw std::runtime_error(
+            "Invalid EOS parameters in YAML section eos" );
+
+    // 4. Boundary conditions (default: periodic on periodic axes, else
+    // zero_gradient).
+    for ( int d = 0; d < static_cast<int>( Dim ); ++d )
+    {
+        const auto def_type = cfg.periodic[d] ? boundary::Type::Periodic
+                                              : boundary::Type::ZeroGradient;
+        cfg.boundaries.setFace( d, 0, def_type );
+        cfg.boundaries.setFace( d, 1, def_type );
+    }
+
+    if ( const YAML::Node bc = root["boundary"] )
+    {
+        for ( int side = 0; side < 2; ++side )
+        {
+            const char* side_key = ( side == 0 ) ? "lo" : "hi";
+            if ( bc[side_key] )
+            {
+                std::array<std::string, Dim> names;
+                readFixedSequence( bc[side_key],
+                                   std::string( "boundary." ) + side_key,
+                                   names );
+                for ( int d = 0; d < static_cast<int>( Dim ); ++d )
+                {
+                    cfg.boundaries.setFace( d, side,
+                                            boundary::parseType( names[d] ) );
+                }
+            }
+        }
+
+        constexpr const char* axes[3] = { "x", "y", "z" };
+        for ( int d = 0; d < static_cast<int>( Dim ); ++d )
+        {
+            for ( int side = 0; side < 2; ++side )
+            {
+                const std::string face_tag =
+                    std::string( axes[d] ) + ( side == 0 ? "_lo" : "_hi" );
+                if ( bc[face_tag] )
+                {
+                    cfg.boundaries.setFace(
+                        d, side,
+                        boundary::parseType( bc[face_tag].as<std::string>() ) );
+                }
+
+                const int f = boundary::faceIndex( d, side );
+                const std::string prim_key = face_tag + "_prim";
+                if ( cfg.boundaries.types[f] == boundary::Type::FixedValue ||
+                     bc[prim_key] )
+                {
+                    if ( !bc[prim_key] )
+                    {
+                        throw std::runtime_error(
+                            "FixedValue boundary requires boundary." +
+                            prim_key );
+                    }
+                    std::array<Scalar, ModelType::PIdx::nprim> prim{};
+                    readFixedSequence( bc[prim_key], "boundary." + prim_key,
+                                       prim );
+                    for ( Scalar v : prim )
+                    {
+                        if ( !std::isfinite( v ) )
+                        {
+                            throw std::runtime_error(
+                                "boundary." + prim_key +
+                                " entries must be finite" );
+                        }
+                    }
+                    if constexpr ( requires { ModelType::PIdx::rho; } )
+                    {
+                        if ( prim[ModelType::PIdx::rho] <= Scalar( 0.0 ) ||
+                             prim[ModelType::PIdx::p] <= Scalar( 0.0 ) )
+                        {
+                            throw std::runtime_error(
+                                "boundary." + prim_key +
+                                " requires positive density and pressure" );
+                        }
+                    }
+                    std::array<Scalar, ModelType::CIdx::ncons> cons{};
+                    ModelType::primToCons( prim.data(), cons.data(),
+                                           cfg.eos_params );
+                    cfg.boundaries.setFixedFace( d, side, cons );
+                }
+            }
+        }
+    }
+
+    for ( int d = 0; d < static_cast<int>( Dim ); ++d )
+    {
+        for ( int side = 0; side < 2; ++side )
+        {
+            const int f = boundary::faceIndex( d, side );
+            const bool face_is_periodic =
+                ( cfg.boundaries.types[f] == boundary::Type::Periodic );
+            if ( face_is_periodic != cfg.periodic[d] )
+            {
+                throw std::runtime_error(
+                    "Boundary periodicity mismatch with mesh.periodic along "
+                    "dimension " +
+                    std::to_string( d ) );
+            }
+        }
+    }
+
+    // 5. Time integration limits and CFL number.
+    const YAML::Node time_node = root["time"] ? root["time"] : root["run"];
+    bool has_bound = false;
+    if ( time_node )
+    {
+        if ( time_node["cfl"] )
+            cfg.cfl = time_node["cfl"].as<Scalar>();
+        if ( time_node["max_time"] )
+        {
+            cfg.max_time = time_node["max_time"].as<Scalar>();
+            has_bound = true;
+        }
+        else if ( time_node["stop_time"] )
+        {
+            cfg.max_time = time_node["stop_time"].as<Scalar>();
+            has_bound = true;
+        }
+        if ( time_node["max_steps"] )
+        {
+            cfg.max_steps = time_node["max_steps"].as<int>();
+            has_bound = true;
+        }
+        else if ( time_node["max_step"] )
+        {
+            cfg.max_steps = time_node["max_step"].as<int>();
+            has_bound = true;
+        }
+    }
+    if ( !has_bound )
+    {
+        throw std::runtime_error(
+            "Specify time.max_time or time.max_steps in YAML input" );
+    }
+    if ( !( std::isfinite( cfg.cfl ) && cfg.cfl > Scalar( 0.0 ) &&
+            cfg.cfl <= Scalar( 1.0 ) ) )
+    {
+        throw std::runtime_error( "time.cfl must be finite and in (0, 1]" );
+    }
+    if ( !( std::isfinite( cfg.max_time ) && cfg.max_time >= Scalar( 0.0 ) ) )
+    {
+        throw std::runtime_error(
+            "time.max_time must be finite and non-negative" );
+    }
+    if ( cfg.max_steps < 0 )
+        throw std::runtime_error( "time.max_steps must be non-negative" );
+
+    // 6. Output directory, filename prefix, and plot frequency.
+    if ( const YAML::Node out = root["output"] )
+    {
+        if ( out["dir"] )
+            cfg.output.output_dir = out["dir"].as<std::string>();
+        else if ( out["output_dir"] )
+            cfg.output.output_dir = out["output_dir"].as<std::string>();
+
+        if ( out["prefix"] )
+            cfg.output.prefix = out["prefix"].as<std::string>();
+
+        if ( out["plot_interval"] )
+            cfg.output.plot_interval = out["plot_interval"].as<int>();
+        else if ( out["interval"] )
+            cfg.output.plot_interval = out["interval"].as<int>();
+        else if ( out["frequency"] )
+            cfg.output.plot_interval = out["frequency"].as<int>();
+
+        if ( out["num_groups"] )
+            cfg.output.num_groups = out["num_groups"].as<int>();
+        if ( out["step_digits"] )
+            cfg.output.step_digits = out["step_digits"].as<int>();
+    }
+    if ( cfg.output.plot_interval > 0 &&
+         ( cfg.output.output_dir.empty() || cfg.output.prefix.empty() ) )
+    {
+        throw std::runtime_error(
+            "Enabled plot output requires non-empty output.dir and "
+            "output.prefix" );
+    }
+
+    return cfg;
+}
+
+} // namespace
+
+//---------------------------------------------------------------------------//
+SimulationInput loadInputFile( const std::string& yaml_path )
+{
+    return parseNode( YAML::LoadFile( yaml_path ) );
+}
+
+//---------------------------------------------------------------------------//
+SimulationInput parseInputString( const std::string& yaml_content )
+{
+    return parseNode( YAML::Load( yaml_content ) );
+}
+
+} // namespace io
+} // namespace heliosk

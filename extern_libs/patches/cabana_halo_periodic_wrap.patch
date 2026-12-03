@@ -1,0 +1,181 @@
+diff --git a/grid/src/Cabana_Grid_HaloBase.hpp b/grid/src/Cabana_Grid_HaloBase.hpp
+index 2c3756f..0020733 100644
+--- a/grid/src/Cabana_Grid_HaloBase.hpp
++++ b/grid/src/Cabana_Grid_HaloBase.hpp
+@@ -31,6 +31,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <string>
+ #include <type_traits>
+ #include <vector>
+ 
+@@ -226,6 +227,35 @@ class HaloBase
+         // Get the local grid.
+         auto local_grid = getLocalGrid( arrays... );
+ 
++        // Validate that every dimension decomposed over multiple ranks has
++        // enough local cells to cover the exchange width: the pairwise
++        // halo exchange can only source ghost data from the immediate
++        // neighbor block, so a local block narrower than the halo width
++        // would silently exchange stale ghost memory. Dimensions living
++        // on a single rank are exempt: periodic ones are filled exactly
++        // by wrapping send-side indices modulo the owned extent (see
++        // buildCommData), and non-periodic ones perform no exchange.
++        for ( std::size_t d = 0; d < num_space_dim; ++d )
++        {
++            if ( local_grid->globalGrid().dimNumBlock( d ) > 1 )
++            {
++                int local_num_cell = local_grid->globalGrid().ownedNumCell( d );
++                int min_num_cell = 0;
++                MPI_Allreduce( &local_num_cell, &min_num_cell, 1, MPI_INT,
++                               MPI_MIN, getComm( arrays... ) );
++                if ( min_num_cell < width )
++                    throw std::runtime_error(
++                        "Cabana::Grid::Halo: halo width " +
++                        std::to_string( width ) + " exceeds the minimum "
++                        "per-rank owned cell count " +
++                        std::to_string( min_num_cell ) + " in decomposed "
++                        "dimension " + std::to_string( d ) +
++                        "; pairwise halo exchange requires at least as "
++                        "many local cells per rank as the halo width in "
++                        "every dimension decomposed over multiple ranks" );
++            }
++        }
++
+         // Function to get the local id of the neighbor.
+         auto neighbor_id = []( const std::array<int, num_space_dim>& ijk )
+         {
+@@ -354,6 +384,37 @@ class HaloBase
+             ( arrays.layout()->sharedIndexSpace( decomposition_tag, nid,
+                                                  width ) )... };
+ 
++        // In periodic dimensions living on a single rank the periodic
++        // image of every cell is local, so owned/send-side indices may be
++        // wrapped modulo the owned extent. This keeps the exchanged data
++        // exact even when the halo width exceeds the (single-rank) domain
++        // width in that dimension: the linear shared index spaces then
++        // protrude into ghost memory, and wrapping maps each protruding
++        // index back onto its correct periodic source cell. In-range
++        // indices are unchanged by the wrap, so the normal case is
++        // unaffected. In every periodic single-rank dimension all entity
++        // types share the same owned index interval [halo, halo+n).
++        std::array<long, NumSpaceDim> wrap_min;
++        std::array<long, NumSpaceDim> wrap_extent;
++        for ( std::size_t d = 0; d < NumSpaceDim; ++d )
++        {
++            wrap_min[d] = 0;
++            wrap_extent[d] = 0;
++        }
++        if ( std::is_same<DecompositionTag, Own>::value )
++        {
++            auto local_grid = getLocalGrid( arrays... );
++            for ( std::size_t d = 0; d < NumSpaceDim; ++d )
++            {
++                if ( local_grid->globalGrid().isPeriodic( d ) &&
++                     local_grid->globalGrid().dimNumBlock( d ) == 1 )
++                {
++                    wrap_min[d] = local_grid->haloCellWidth();
++                    wrap_extent[d] = local_grid->globalGrid().ownedNumCell( d );
++                }
++            }
++        }
++
+         // Compute the buffer size of this neighbor and the
+         // number of elements in the buffer.
+         int buffer_bytes = 0;
+@@ -375,7 +436,21 @@ class HaloBase
+ 
+         // Build steering vector.
+         buildSteeringVector( spaces, value_byte_sizes, buffer_bytes,
+-                             buffer_num_element, steering );
++                             buffer_num_element, steering, wrap_min,
++                             wrap_extent );
++    }
++
++    // Wrap an index into the owned interval [wrap_min, wrap_min+wrap_extent)
++    // of its dimension. A non-positive wrap extent disables wrapping for
++    // the dimension. Positive modulo arithmetic handles indices below the
++    // owned interval as well as above it.
++    static long wrapIndex( const long index, const long wrap_min,
++                           const long wrap_extent )
++    {
++        long r = ( index - wrap_min ) % wrap_extent;
++        if ( r < 0 )
++            r += wrap_extent;
++        return wrap_min + r;
+     }
+ 
+     //! Build 3d steering vector.
+@@ -384,7 +459,9 @@ class HaloBase
+         const std::array<IndexSpace<4>, NumArray>& spaces,
+         const std::array<std::size_t, NumArray>& value_byte_sizes,
+         const int buffer_bytes, const int buffer_num_element,
+-        std::vector<Kokkos::View<int**, memory_space>>& steering )
++        std::vector<Kokkos::View<int**, memory_space>>& steering,
++        const std::array<long, 3>& wrap_min,
++        const std::array<long, 3>& wrap_extent )
+     {
+         // Create the steering vector. For each element in the buffer it gives
+         // the starting byte location of the element, the array the element is
+@@ -411,10 +488,24 @@ class HaloBase
+                             // Array location of element.
+                             host_steering( elem_counter, 1 ) = a;
+ 
+-                            // Structured index in array of element.
+-                            host_steering( elem_counter, 2 ) = i;
+-                            host_steering( elem_counter, 3 ) = j;
+-                            host_steering( elem_counter, 4 ) = k;
++                            // Structured index in array of element, wrapped
++                            // modulo the owned extent in periodic
++                            // single-rank dimensions (no-op elsewhere).
++                            host_steering( elem_counter, 2 ) =
++                                ( wrap_extent[0] > 0 )
++                                    ? wrapIndex( i, wrap_min[0],
++                                                 wrap_extent[0] )
++                                    : i;
++                            host_steering( elem_counter, 3 ) =
++                                ( wrap_extent[1] > 0 )
++                                    ? wrapIndex( j, wrap_min[1],
++                                                 wrap_extent[1] )
++                                    : j;
++                            host_steering( elem_counter, 4 ) =
++                                ( wrap_extent[2] > 0 )
++                                    ? wrapIndex( k, wrap_min[2],
++                                                 wrap_extent[2] )
++                                    : k;
+                             host_steering( elem_counter, 5 ) = l;
+ 
+                             // Update element id.
+@@ -448,7 +539,9 @@ class HaloBase
+         const std::array<IndexSpace<3>, NumArray>& spaces,
+         const std::array<std::size_t, NumArray>& value_byte_sizes,
+         const int buffer_bytes, const int buffer_num_element,
+-        std::vector<Kokkos::View<int**, memory_space>>& steering )
++        std::vector<Kokkos::View<int**, memory_space>>& steering,
++        const std::array<long, 2>& wrap_min,
++        const std::array<long, 2>& wrap_extent )
+     {
+         // Create the steering vector. For each element in the buffer it gives
+         // the starting byte location of the element, the array the element is
+@@ -472,9 +565,17 @@ class HaloBase
+                         // Array location of element.
+                         host_steering( elem_counter, 1 ) = a;
+ 
+-                        // Structured index in array of element.
+-                        host_steering( elem_counter, 2 ) = i;
+-                        host_steering( elem_counter, 3 ) = j;
++                        // Structured index in array of element, wrapped
++                        // modulo the owned extent in periodic single-rank
++                        // dimensions (no-op elsewhere).
++                        host_steering( elem_counter, 2 ) =
++                            ( wrap_extent[0] > 0 )
++                                ? wrapIndex( i, wrap_min[0], wrap_extent[0] )
++                                : i;
++                        host_steering( elem_counter, 3 ) =
++                            ( wrap_extent[1] > 0 )
++                                ? wrapIndex( j, wrap_min[1], wrap_extent[1] )
++                                : j;
+                         host_steering( elem_counter, 4 ) = l;
+ 
+                         // Update element id.

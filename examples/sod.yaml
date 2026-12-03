@@ -1,0 +1,25 @@
+case: sod
+
+mesh:
+  low: [0.0, 0.0, 0.0]
+  high: [1.0, 1.0, 1.0]
+  ncells: [128, 1, 1]
+  periodic: [false, true, true]
+
+eos:
+  gamma: 1.4
+
+boundary:
+  lo: [zero_gradient, periodic, periodic]
+  hi: [zero_gradient, periodic, periodic]
+
+time:
+  cfl: 0.4
+  max_time: 0.2
+  max_steps: 100000
+
+output:
+  dir: output/sod
+  prefix: plt
+  plot_interval: 25
+  num_groups: 1

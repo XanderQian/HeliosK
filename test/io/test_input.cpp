@@ -1,0 +1,167 @@
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include "io/input.hpp"
+#include "run/solver.hpp"
+
+using heliosk::ModelType;
+using heliosk::Scalar;
+using heliosk::boundary::faceIndex;
+using heliosk::boundary::Type;
+using heliosk::io::parseInputString;
+using heliosk::run::Solver;
+
+TEST_CASE( "YAML input parser reads boundaries, CFL, limits, output, and case",
+           "[io][input]" )
+{
+    const std::string yaml = R"(
+case: kh_instability
+mesh:
+  low: [-1.0, 0.0, 0.0]
+  high: [1.0, 2.0, 0.5]
+  ncells: [32, 16, 4]
+  periodic: [false, true, true]
+  decompose: [true, false, true]
+eos:
+  gamma: 1.6666666667
+boundary:
+  x_lo: fixed_value
+  x_lo_prim: [2.0, 1.5, 0.0, 0.0, 3.0]
+  x_hi: wall
+time:
+  cfl: 0.35
+  max_time: 0.2
+  max_steps: 500
+output:
+  dir: /tmp/heliosk_cfg_out
+  prefix: kh
+  plot_interval: 25
+  num_groups: 2
+)";
+
+    const auto cfg = parseInputString( yaml );
+    REQUIRE( cfg.case_name == "kh_instability" );
+    REQUIRE( cfg.low_corner[0] == Catch::Approx( -1.0 ) );
+    REQUIRE( cfg.high_corner[1] == Catch::Approx( 2.0 ) );
+    REQUIRE( cfg.num_cells[0] == 32 );
+    REQUIRE_FALSE( cfg.periodic[0] );
+    REQUIRE( cfg.periodic[1] );
+    REQUIRE( cfg.decompose[0] );
+    REQUIRE_FALSE( cfg.decompose[1] );
+    REQUIRE( cfg.decompose[2] );
+    REQUIRE( cfg.eos_params.gamma == Catch::Approx( 1.6666666667 ) );
+
+    REQUIRE( cfg.boundaries.types[faceIndex( 0, 0 )] == Type::FixedValue );
+    REQUIRE( cfg.boundaries.types[faceIndex( 0, 1 )] == Type::Wall );
+    REQUIRE( cfg.boundaries.types[faceIndex( 1, 0 )] == Type::Periodic );
+
+    // Fixed primitive [rho=2, u=1.5, 0, 0, p=3] -> rhou = 3.0
+    REQUIRE(
+        cfg.boundaries.fixed_states[faceIndex( 0, 0 )][ModelType::CIdx::rho] ==
+        Catch::Approx( 2.0 ) );
+    REQUIRE(
+        cfg.boundaries.fixed_states[faceIndex( 0, 0 )][ModelType::CIdx::rhou] ==
+        Catch::Approx( 3.0 ) );
+
+    REQUIRE( cfg.cfl == Catch::Approx( 0.35 ) );
+    REQUIRE( cfg.max_time == Catch::Approx( 0.2 ) );
+    REQUIRE( cfg.max_steps == 500 );
+    REQUIRE( cfg.output.output_dir == "/tmp/heliosk_cfg_out" );
+    REQUIRE( cfg.output.prefix == "kh" );
+    REQUIRE( cfg.output.plot_interval == 25 );
+    REQUIRE( cfg.output.num_groups == 2 );
+}
+
+TEST_CASE( "YAML input parser rejects inconsistent or invalid configurations",
+           "[io][input]" )
+{
+    // Periodic mesh axis with non-periodic boundary condition must fail.
+    REQUIRE_THROWS_AS( parseInputString( R"(
+case: sod
+mesh:
+  periodic: [true, true, true]
+boundary:
+  x_lo: wall
+time:
+  max_time: 0.1
+)" ),
+                       std::runtime_error );
+
+    // Unknown case name must fail.
+    REQUIRE_THROWS_AS( parseInputString( R"(
+case: invalid_case_xyz
+time:
+  max_time: 0.1
+)" ),
+                       std::runtime_error );
+
+    // Out-of-range CFL must fail.
+    REQUIRE_THROWS_AS( parseInputString( R"(
+case: sod
+time:
+  cfl: 1.5
+  max_time: 0.1
+)" ),
+                       std::runtime_error );
+}
+
+TEST_CASE(
+    "Solver runs end-to-end from a YAML file and writes scheduled Silo output",
+    "[run][io][yaml]" )
+{
+    int rank = 0;
+    int size = 1;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &size );
+
+    const std::string work_dir =
+        "/tmp/heliosk_yaml_e2e_" + std::to_string( size ) + "ranks";
+    const std::string yaml_path = work_dir + "/sod.yaml";
+    const std::string plot_dir = work_dir + "/plots";
+
+    if ( rank == 0 )
+    {
+        std::filesystem::remove_all( work_dir );
+        std::filesystem::create_directories( work_dir );
+        std::ofstream ofs( yaml_path );
+        ofs << "case: sod\n"
+            << "mesh:\n"
+            << "  low: [0.0, 0.0, 0.0]\n"
+            << "  high: [1.0, 1.0, 1.0]\n"
+            << "  ncells: [16, 4, 4]\n"
+            << "  periodic: [false, true, true]\n"
+            << "boundary:\n"
+            << "  lo: [symmetry, periodic, periodic]\n"
+            << "  hi: [symmetry, periodic, periodic]\n"
+            << "time:\n"
+            << "  cfl: 0.3\n"
+            << "  max_time: 0.05\n"
+            << "  max_steps: 2\n"
+            << "output:\n"
+            << "  dir: " << plot_dir << "\n"
+            << "  prefix: sod\n"
+            << "  plot_interval: 1\n";
+    }
+    MPI_Barrier( MPI_COMM_WORLD );
+
+    Solver solver( MPI_COMM_WORLD, yaml_path );
+    solver.run();
+
+    REQUIRE( solver.stepCount() == 2 );
+    REQUIRE( solver.time() > 0.0 );
+
+    if ( rank == 0 )
+    {
+        REQUIRE( std::filesystem::exists( plot_dir + "/sod00000.silo" ) );
+        REQUIRE( std::filesystem::exists( plot_dir + "/sod00001.silo" ) );
+        REQUIRE( std::filesystem::exists( plot_dir + "/sod00002.silo" ) );
+        REQUIRE( std::filesystem::exists( plot_dir + "/sod.visit" ) );
+        std::filesystem::remove_all( work_dir );
+    }
+    MPI_Barrier( MPI_COMM_WORLD );
+}

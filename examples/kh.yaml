@@ -1,0 +1,25 @@
+case: kh_instability
+
+mesh:
+  low: [0.0, 0.0, 0.0]
+  high: [1.0, 1.0, 1.0]
+  ncells: [256, 256, 1]
+  periodic: [true, true, true]
+
+eos:
+  gamma: 1.4
+
+boundary:
+  lo: [periodic, periodic, periodic]
+  hi: [periodic, periodic, periodic]
+
+time:
+  cfl: 0.4
+  max_time: 2.0
+  max_steps: 100000
+
+output:
+  dir: output/kh
+  prefix: kh
+  plot_interval: 100
+  num_groups: 1

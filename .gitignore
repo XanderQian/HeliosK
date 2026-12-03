@@ -1,0 +1,17 @@
+build/
+extern_libs/build/
+extern_libs/downloads/
+extern_libs/install/
+extern_libs/src/
+CMakeUserPresets.json
+
+# Runtime output (Silo plotfiles, VisIt artifacts)
+output/
+visitlog.py
+
+# Machine-local clangd config (contains host-specific conda paths)
+.clangd
+
+# macOS metadata
+.DS_Store
+._*
