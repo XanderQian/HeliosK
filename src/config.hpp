@@ -42,7 +42,7 @@ namespace heliosk
 {
 
 //! Array memory layout and device memory space for structured fields.
-using LayoutType = Kokkos::LayoutRight;
+using LayoutType = Kokkos::DefaultExecutionSpace::array_layout;
 using MemorySpace = Kokkos::DefaultExecutionSpace::memory_space;
 
 //! Equation of state and physical conservation model.

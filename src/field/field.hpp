@@ -39,7 +39,8 @@ namespace field
 */
 template <class Scalar, std::size_t NumDim, int NumComp,
           class EntityType = Cabana::Grid::Cell,
-          class LayoutType = Kokkos::LayoutRight,
+          class LayoutType =
+              typename Kokkos::DefaultExecutionSpace::array_layout,
           class MemorySpace = Kokkos::DefaultExecutionSpace::memory_space,
           class MeshType = Cabana::Grid::AdaptiveMesh<Scalar, NumDim>>
 class Field
