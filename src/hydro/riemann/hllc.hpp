@@ -1,11 +1,11 @@
 #ifndef HELIOSK_RIEMANN_HLLC_HPP
 #define HELIOSK_RIEMANN_HLLC_HPP
 
-#include <cmath>
+#include <Kokkos_Core.hpp>
 
-#include "types.hpp"
 #include "../../model/model.hpp"
 #include "riemann.hpp"
+#include "types.hpp"
 #include "wavespeed/wavespeed.hpp"
 
 namespace heliosk
@@ -17,15 +17,14 @@ namespace riemann
 //! pressure primitives, momentum and energy conservatives, and the mass
 //! component classification.
 template <class M>
-concept ContactModel =
-    model::PhysicalModel<M> && requires {
-        M::PIdx::u;
-        M::PIdx::p;
-        M::CIdx::E;
-        M::CIdx::rhou;
-        { M::numMass() } -> std::same_as<int>;
-        M::massIndices()[0];
-    };
+concept ContactModel = model::PhysicalModel<M> && requires {
+    M::PIdx::u;
+    M::PIdx::p;
+    M::CIdx::E;
+    M::CIdx::rhou;
+    { M::numMass() } -> std::same_as<int>;
+    M::massIndices()[0];
+};
 
 //---------------------------------------------------------------------------//
 /*!
@@ -45,17 +44,18 @@ struct HLLC final : Riemann<HLLC<Model, Wave>>
     using Params = typename Model::Params;
     using WaveSpeedType = Wave;
 
-    KOKKOS_INLINE_FUNCTION static void
-    impl( const Params& params, const Scalar* PL, const Scalar* PR, int dir,
-          Scalar* F ) noexcept
+    KOKKOS_INLINE_FUNCTION static void impl( const Params& params,
+                                             const Scalar* PL, const Scalar* PR,
+                                             int dir, Scalar* F ) noexcept
     {
         Scalar un = Scalar( 0.0 );
         impl( params, PL, PR, dir, F, un );
     }
 
-    KOKKOS_INLINE_FUNCTION static void
-    impl( const Params& params, const Scalar* PL, const Scalar* PR, int dir,
-          Scalar* F, Scalar& un_face ) noexcept
+    KOKKOS_INLINE_FUNCTION static void impl( const Params& params,
+                                             const Scalar* PL, const Scalar* PR,
+                                             int dir, Scalar* F,
+                                             Scalar& un_face ) noexcept
     {
         using CIdx = typename Model::CIdx;
         using PIdx = typename Model::PIdx;
@@ -92,10 +92,9 @@ struct HLLC final : Riemann<HLLC<Model, Wave>>
         //      / [rhoL(SL-uL) - rhoR(SR-uR)].
         // Preserve the denominator sign when bounding its magnitude.
         const Scalar denom = rhoL_dL - rhoR_dR;
-        const Scalar denom_safe =
-            ( std::abs( denom ) > 1.e-14 )
-                ? denom
-                : ( denom < 0.0 ? -1.e-14 : 1.e-14 );
+        const Scalar denom_safe = ( Kokkos::fabs( denom ) > 1.e-14 )
+                                      ? denom
+                                      : ( denom < 0.0 ? -1.e-14 : 1.e-14 );
         const Scalar S_star =
             ( pR - pL + rhoL_dL * uL - rhoR_dR * uR ) / denom_safe;
         un_face = S_star;
@@ -111,14 +110,20 @@ struct HLLC final : Riemann<HLLC<Model, Wave>>
         for ( int m = 0; m < ncons; ++m )
             F[m] = FK[m];
 
+        const Scalar denom_star = SK - S_star;
+        const Scalar denom_star_safe =
+            ( Kokkos::fabs( denom_star ) > 1.e-14 )
+                ? denom_star
+                : ( denom_star < 0.0 ? -1.e-14 : 1.e-14 );
+
         // Mass components: U* = UK (SK-uK)/(SK-S*),
         // F* = FK + SK (U* - UK).
-        const Scalar rho_star = rhoK_dK / ( SK - S_star );
+        const Scalar rho_star = rhoK_dK / denom_star_safe;
         const auto mids = Model::massIndices();
         for ( int t = 0; t < Model::numMass(); ++t )
         {
             const int idx = mids[t];
-            const Scalar U_star = qK[idx] * ( SK - uK ) / ( SK - S_star );
+            const Scalar U_star = qK[idx] * ( SK - uK ) / denom_star_safe;
             F[idx] = FK[idx] + SK * ( U_star - qK[idx] );
         }
 
@@ -132,7 +137,7 @@ struct HLLC final : Riemann<HLLC<Model, Wave>>
             for ( int t = 0; t < Model::numAdvected(); ++t )
             {
                 const int idx = aids[t];
-                const Scalar U_star = qK[idx] * ( SK - uK ) / ( SK - S_star );
+                const Scalar U_star = qK[idx] * ( SK - uK ) / denom_star_safe;
                 F[idx] = FK[idx] + SK * ( U_star - qK[idx] );
             }
         }
@@ -141,15 +146,9 @@ struct HLLC final : Riemann<HLLC<Model, Wave>>
         //   E* = [rhoK_dK EK/rhoK + (S*-uK)(S* rhoK_dK + pK)] / (SK - S*).
         // The naive form degenerates to 0*inf when SK ~ uK.
         const Scalar EK = qK[CIdx::E];
-        const Scalar denom_star = SK - S_star;
-        const Scalar denom_star_safe =
-            ( std::abs( denom_star ) > 1.e-14 )
-                ? denom_star
-                : ( denom_star < 0.0 ? -1.e-14 : 1.e-14 );
-        const Scalar E_star =
-            ( rhoK_dK * EK / rhoK +
-              ( S_star - uK ) * ( S_star * rhoK_dK + pK ) ) /
-            denom_star_safe;
+        const Scalar E_star = ( rhoK_dK * EK / rhoK +
+                                ( S_star - uK ) * ( S_star * rhoK_dK + pK ) ) /
+                              denom_star_safe;
         F[CIdx::E] = FK[CIdx::E] + SK * ( E_star - EK );
 
         // Momentum: normal velocity is S*, tangential velocities are uK,t.

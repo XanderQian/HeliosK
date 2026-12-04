@@ -1,7 +1,6 @@
 #ifndef HELIOSK_MODEL_EULER_MODEL_HPP
 #define HELIOSK_MODEL_EULER_MODEL_HPP
 
-#include <array>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -103,7 +102,7 @@ class EulerModel : public Model<EulerModel<Gas>, typename Gas::Params>
     KOKKOS_INLINE_FUNCTION static constexpr int numMass() noexcept { return 1; }
 
     //! Conservative indices of the mass components.
-    KOKKOS_INLINE_FUNCTION static constexpr std::array<int, 1>
+    KOKKOS_INLINE_FUNCTION static constexpr Kokkos::Array<int, 1>
     massIndices() noexcept
     {
         return { static_cast<int>( CIdx::rho ) };

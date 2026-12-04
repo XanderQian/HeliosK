@@ -1,11 +1,11 @@
 #ifndef HELIOSK_RIEMANN_HLLE_HPP
 #define HELIOSK_RIEMANN_HLLE_HPP
 
-#include <cmath>
+#include <Kokkos_Core.hpp>
 
-#include "types.hpp"
 #include "../../model/model.hpp"
 #include "riemann.hpp"
+#include "types.hpp"
 #include "wavespeed/wavespeed.hpp"
 
 namespace heliosk
@@ -30,17 +30,18 @@ struct HLLE final : Riemann<HLLE<Model, Wave>>
     using Params = typename Model::Params;
     using WaveSpeedType = Wave;
 
-    KOKKOS_INLINE_FUNCTION static void
-    impl( const Params& params, const Scalar* PL, const Scalar* PR, int dir,
-          Scalar* F ) noexcept
+    KOKKOS_INLINE_FUNCTION static void impl( const Params& params,
+                                             const Scalar* PL, const Scalar* PR,
+                                             int dir, Scalar* F ) noexcept
     {
         Scalar un;
         impl( params, PL, PR, dir, F, un );
     }
 
-    KOKKOS_INLINE_FUNCTION static void
-    impl( const Params& params, const Scalar* PL, const Scalar* PR, int dir,
-          Scalar* F, Scalar& un_face ) noexcept
+    KOKKOS_INLINE_FUNCTION static void impl( const Params& params,
+                                             const Scalar* PL, const Scalar* PR,
+                                             int dir, Scalar* F,
+                                             Scalar& un_face ) noexcept
     {
         constexpr int ncons = Model::ncons();
         Scalar UL[ncons], UR[ncons], FL[ncons], FR[ncons];
@@ -68,10 +69,10 @@ struct HLLE final : Riemann<HLLE<Model, Wave>>
         }
         const Scalar denom = SR - SL;
         const Scalar inv =
-            1.0 / ( std::abs( denom ) > 1.e-14 ? denom : 1.e-14 );
+            1.0 / ( Kokkos::fabs( denom ) > 1.e-14 ? denom : 1.e-14 );
         for ( int m = 0; m < ncons; ++m )
-            F[m] = ( SR * FL[m] - SL * FR[m] + SL * SR * ( UR[m] - UL[m] ) ) *
-                   inv;
+            F[m] =
+                ( SR * FL[m] - SL * FR[m] + SL * SR * ( UR[m] - UL[m] ) ) * inv;
         un_face = ( SR * vnL - SL * vnR ) * inv;
     }
 };
