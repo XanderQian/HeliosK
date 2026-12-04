@@ -39,6 +39,13 @@ add_library(heliosk_core STATIC
 )
 target_include_directories(heliosk_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(heliosk_core SYSTEM PUBLIC "${SILO_INCLUDE_DIR}")
+# Resolve vendored Cabana headers directly from the in-tree source tree ahead
+# of extern_libs/install/cabana/include so header edits rebuild automatically;
+# generated Cabana_*_Config.hpp headers still resolve from Cabana::Core.
+target_include_directories(heliosk_core SYSTEM BEFORE PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/src/Cabana/grid/src"
+  "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/src/Cabana/core/src"
+)
 target_link_libraries(
   heliosk_core
   PUBLIC Cabana::Core Kokkos::kokkos MPI::MPI_CXX silo yaml-cpp::yaml-cpp indicators::indicators

@@ -1,5 +1,11 @@
 # HeliosK project notes
 
+## Known defects
+
+Open GitHub issues are the canonical tracker for confirmed bugs in this repo. At session start run `gh issue list` and cross-check symptoms against it before investigating anything; do not re-investigate known issues from scratch, and do not fix issue-tracked problems unless explicitly asked.
+
+Correctness baseline: macOS CPU builds are the trusted reference.
+
 ## Environment
 
 Use the conda `hpc` environment for all builds and tests:
@@ -23,7 +29,7 @@ Kokkos is built with the SERIAL and OPENMP host backends. The default CPU archit
 
 ### Vendored & Patched Cabana
 
-`extern_libs/src/Cabana` is tracked directly in-tree in the HeliosK repository (forked from upstream `master` commit `2e52143b6c06`). `scripts/build_extern_libs.sh` builds and installs it directly without cloning or re-patching; it already carries the `AdaptiveMesh` extensions plus the two local patches archived under `extern_libs/patches/`:
+`extern_libs/src/Cabana` is tracked directly in-tree in the HeliosK repository (forked from upstream `master` commit `2e52143b6c06`). `scripts/build_extern_libs.sh` builds and installs it directly without cloning or re-patching; `CMakeLists.txt` resolves vendored Cabana headers directly from `extern_libs/src/Cabana/{grid,core}/src` ahead of `extern_libs/install/cabana/include` (which still supplies generated `Cabana_*_Config.hpp`). Run `cmake --install extern_libs/build/cabana` if external standalone tools need refreshed installed headers. It already carries the `AdaptiveMesh` extensions plus the two local patches archived under `extern_libs/patches/`:
 
 1. **`cabana_halo_periodic_wrap.patch`**:
    - **Periodic single-rank dimensions work for any width**: in a periodic dimension living on one rank (`dimNumBlock == 1`), halo send-side indices wrap modulo the owned extent, so ghost layers are exact even when the halo width exceeds the dimension's cell count (quasi-1D/2D degenerate directions).
@@ -33,7 +39,7 @@ Kokkos is built with the SERIAL and OPENMP host backends. The default CPU archit
 ### Block-based AMR in `Cabana::Grid` (`AdaptiveMesh`) and `src/amr/`
 
 HeliosK runs a single unified block-parallel solver pipeline built on `Cabana::Grid::AdaptiveMesh<Scalar, Dim>` (`extern_libs/src/Cabana/grid/src/Cabana_Grid_AdaptiveMesh.hpp`, `Cabana_Grid_AdaptiveArray.hpp`, `Cabana_Grid_AdaptiveHalo.hpp`):
-- **Cabana infrastructure**: `GlobalMesh<AdaptiveMesh>`, `GlobalGrid<AdaptiveMesh>` (2:1-balanced octree/quadtree with Morton SFC MPI partitioning, `resolveAdaptiveBlockShape` fixed small-block tiling, and `refine_ratio[d] == 1` unrefined degenerate axes), `LocalGrid<AdaptiveMesh>` (block-packed `(block, i, j[, k])` index spaces and cached per-block device geometry), `ArrayLayout`/`Array<..., AdaptiveMesh>` (Rank-5 in 3D, Rank-4 in 2D), `AdaptiveHalo` (`createHalo` overload with two-phase same-level + fine-to-coarse restriction and positivity-admissible TVD MinMod prolongation), `AdaptiveFluxSync`, and `transferAdaptiveArrayOnRegrid`.
+- **Cabana infrastructure**: `GlobalMesh<AdaptiveMesh>`, `GlobalGrid<AdaptiveMesh>` (2:1-balanced octree/quadtree with Morton SFC MPI partitioning, `resolveAdaptiveBlockShape` fixed small-block tiling, and `refine_ratio[d] == 1` unrefined degenerate axes), `LocalGrid<AdaptiveMesh>` (block-packed `(block, i, j[, k])` index spaces and cached per-block device geometry), `ArrayLayout`/`Array<..., AdaptiveMesh>` (Rank-5 in 3D, Rank-4 in 2D), `AdaptiveHalo` (`createHalo` overload with two-phase same-level + fine-to-coarse restriction and positivity-admissible TVD MinMod prolongation; executes device-resident pack/unpack kernels directly on the field's memory space, with compact buffer host-staging fallback only when MPI is not device-aware), `AdaptiveFluxSync`, and `transferAdaptiveArrayOnRegrid`.
 - **Single unified solver path**: `amr.enable: true/false` (default `false`) toggles `max_level > 0` vs `max_level == 0` on the same `Mesh`/`Field`/`FaceFlux`/`Solver` pipeline (zero dual-code branches; fixed small-block tiling is used even at `max_level == 0`, and `AdaptiveFluxSync` is an O(1) no-op).
 - **`src/amr/` (physics criteria & config only)**: holds `AmrConfig` (`amr_config.hpp`) plus the Euler positivity admissibility predicate (`isAdmissibleState`) and dimensionless Lohner density/pressure indicator (`refinement_indicator.hpp`).
 - **Multi-block Silo output (`src/io/silo_writer.hpp`)**: writes `/block_<gid>/mesh`, policy variables, and `amr_level`; `tools/extract_silo_1d.cpp` reads block paths from the root `multimesh`.
@@ -72,3 +78,5 @@ Naming, formatting, and comments follow the upstream Cabana conventions. Cabana'
 ## Testing
 
 Unit tests mirror the module structure of `src/`: every module gets its own subdirectory under `test/` (e.g. `test/model/`, `test/hydro/`), never a flat pile of files in `test/` itself. Test files are named `test_<unit>.cpp` after the class or header they cover. Catch2 is the framework; link `Catch2::Catch2WithMain` instead of writing a custom main.
+
+When running `heliosk_tests` under MPI (`mpiexec -np ...`), always pass `--order decl`: Catch2 v3 defaults to per-rank randomized test order, which mismatches collective MPI calls across ranks. On CUDA + OpenMPI/UCX clusters, run with `OMPI_MCA_pml=ucx OMPI_MCA_osc=ucx`; on PCIe `NODE`-topology multi-GPU nodes without NVLink where UCX `cuda_ipc` P2P rendezvous corrupts messages >= 16 KB to zeros, also set `UCX_RNDV_THRESH=inf` (or `UCX_RNDV_SCHEME=am`).
