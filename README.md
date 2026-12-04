@@ -36,6 +36,19 @@ resolve the spiral jet roll-up and contact-surface instabilities while the adapt
 tracks the shock system with level-3 blocks and coarsens the quiet far-field quadrants back to
 the root level — using only ~40% of the cells of a uniform finest-level mesh.
 
+## Multi-GPU high-resolution showcase
+
+<p align="center">
+  <img src="assets/riemann2d-4096.gif" alt="Two-dimensional Riemann problem evolving from t = 0 to t = 1.5 on a 4096x4096 grid using 4 GPUs" width="880">
+</p>
+
+Two-dimensional Riemann problem (Configuration 3) evolving from *t* = 0 to *t* = 1.5 across 18
+snapshots on a uniform 4096×4096 grid (16.78M cells, WENO5-JS + HLLC + SSPRK3), computed
+with 4 MPI ranks × 4 Tesla V100 GPUs (83,071 steps in 26.4 minutes, 19.06 ms/step end-to-end
+including 18 parallel Silo snapshots, ~880 Mcells/s). Left: density field; right: numerical
+Schlieren highlighting the jet roll-up, Kelvin–Helmholtz shear-layer vortices, and secondary
+shocklets.
+
 ## Build
 
 Use the project conda environment and build the external dependencies first:
