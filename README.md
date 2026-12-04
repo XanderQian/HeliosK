@@ -49,6 +49,18 @@ including 18 parallel Silo snapshots, ~880 Mcells/s). Left: density field; right
 Schlieren highlighting the jet roll-up, Kelvin–Helmholtz shear-layer vortices, and secondary
 shocklets.
 
+<p align="center">
+  <img src="assets/kh512-amr-l5.gif" alt="Kelvin–Helmholtz instability evolving from t = 0 to t = 2.0 on a 512x512 root grid with 5-level AMR (effective 16384x16384) using 4 GPUs" width="880">
+</p>
+
+Kelvin–Helmholtz double-shear-layer instability evolving from *t* = 0 to *t* = 2.0 across 32
+snapshots on a 512×512 root grid with five block-AMR refinement levels (effective 16384×16384
+finest resolution, `32×32` blocks, device-resident AMR halo/flux sync/indicator/regrid),
+computed with 4 MPI ranks × 4 Tesla V100 GPUs (152,420 steps in 34.1 minutes; active mesh grows
+from 256 to 18,769 blocks — 19.2M cells, 7.2% of an equivalent uniform 16384×16384 grid). Left:
+density field; right: dynamic quadtree refinement levels (L0–L5) tracking the primary vortex
+roll-up and fine shear-layer filaments.
+
 ## Build
 
 Use the project conda environment and build the external dependencies first:
