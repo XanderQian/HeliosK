@@ -18,7 +18,7 @@ namespace cases
   for gamma = 1.4.
 */
 template <class M>
-    requires( model::IsEulerModel<M>::value && model::PhysicalModel<M> )
+    requires( model::UsesEulerFlux<M>::value && model::PhysicalModel<M> )
 struct Riemann2D
 {
     using ModelType = M;

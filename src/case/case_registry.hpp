@@ -7,6 +7,7 @@
 #include <string_view>
 
 #include "case/kh_instability.hpp"
+#include "case/lid_driven_cavity.hpp"
 #include "case/mach3_flow.hpp"
 #include "case/riemann2d.hpp"
 #include "case/sod.hpp"
@@ -46,7 +47,8 @@ inline bool isKnownCase( std::string_view name )
     const std::string key = normalizeCaseName( name );
     return key == "sod" || key == "kh_instability" || key == "kh" ||
            key == "riemann2d" || key == "riemann_2d" || key == "mach3" ||
-           key == "mach3_flow" || key == "supersonic_cylinder";
+           key == "mach3_flow" || key == "supersonic_cylinder" ||
+           key == "lid_driven_cavity" || key == "cavity" || key == "ldc";
 }
 
 template <class M, class MeshType, class FieldType>
@@ -54,7 +56,7 @@ void initializeCaseByName( std::string_view name, const MeshType& mesh,
                            FieldType& state, const typename M::Params& params )
 {
     const std::string key = normalizeCaseName( name );
-    if constexpr ( model::IsEulerModel<M>::value )
+    if constexpr ( model::UsesEulerFlux<M>::value )
     {
         if ( key == "sod" )
         {
@@ -75,6 +77,11 @@ void initializeCaseByName( std::string_view name, const MeshType& mesh,
              key == "supersonic_cylinder" )
         {
             initializeCase( mesh, state, params, Mach3Flow<M>{} );
+            return;
+        }
+        if ( key == "lid_driven_cavity" || key == "cavity" || key == "ldc" )
+        {
+            initializeCase( mesh, state, params, LidDrivenCavity<M>{} );
             return;
         }
     }

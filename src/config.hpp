@@ -35,6 +35,7 @@
 #include "io/write_policy.hpp"
 #include "model/eos/idealgas.hpp"
 #include "model/euler_model.hpp"
+#include "model/ns_model.hpp"
 #include "time_integrator/explicit_euler.hpp"
 #include "time_integrator/ssprk3.hpp"
 
@@ -45,9 +46,16 @@ namespace heliosk
 using LayoutType = Kokkos::DefaultExecutionSpace::array_layout;
 using MemorySpace = Kokkos::DefaultExecutionSpace::memory_space;
 
-//! Equation of state and physical conservation model.
+//! Equation of state and physical conservation model. The Euler build is
+//! the default zero-viscosity-overhead configuration; configuring CMake with
+//! HELIOSK_MODEL=navier_stokes selects the independent compressible
+//! Navier-Stokes model and its runtime transport coefficients.
 using EOSType = model::eos::IdealGas;
+#ifdef HELIOSK_MODEL_NAVIER_STOKES
+using ModelType = model::NSModel<EOSType>;
+#else
 using ModelType = model::EulerModel<EOSType>;
+#endif
 using EOSParams = ModelType::Params;
 
 //! Acoustic closure, wave-speed estimate, and Riemann solver.

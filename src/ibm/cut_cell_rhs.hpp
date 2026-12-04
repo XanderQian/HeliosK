@@ -31,7 +31,7 @@ namespace ibm
 template <class ModelType, class ReconstructorType, class RiemannType,
           class SoundSpeedType, class CellFieldType, class MeshType,
           class CutMeshType>
-    requires( model::IsEulerModel<ModelType>::value &&
+    requires( model::UsesEulerFlux<ModelType>::value &&
               riemann::RiemannSolver<RiemannType, ModelType> )
 void computeCutCellEulerRHS( CellFieldType& rhs, const CellFieldType& state,
                              equation::FaceFlux<CellFieldType>& face_flux,

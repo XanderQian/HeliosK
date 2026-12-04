@@ -19,7 +19,7 @@ namespace cases
       xi_0 >= 0.5: (rho, u, p) = (0.125, 0.0, 0.1)
 */
 template <class M>
-    requires( model::IsEulerModel<M>::value && model::PhysicalModel<M> )
+    requires( model::UsesEulerFlux<M>::value && model::PhysicalModel<M> )
 struct Sod
 {
     using ModelType = M;

@@ -23,7 +23,7 @@ void computeRHS( CellFieldType& rhs, const CellFieldType& state,
                  FaceFlux<CellFieldType>& face_flux, const MeshType& mesh,
                  const typename ModelType::Params& params )
 {
-    static_assert( model::IsEulerModel<ModelType>::value,
+    static_assert( model::UsesEulerFlux<ModelType>::value,
                    "computeRHS: no RHS implementation for ModelType" );
     computeEulerRHS<ModelType, ReconstructorType, RiemannType>(
         rhs, state, face_flux, mesh, params );

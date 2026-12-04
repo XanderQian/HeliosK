@@ -19,6 +19,7 @@ HeliosK is a dimension-aware finite-volume hydrodynamics solver built on Kokkos,
 
 - High-order reconstruction schemes, including WENO and TENO families
 - HLL, HLLE, and HLLC Riemann solvers with multiple wave-speed estimates
+- Compressible Navier-Stokes physics with constant shear/bulk viscosity, Prandtl-closed heat conduction, moving no-slip walls, and parabolic time-step control
 - Explicit Euler and SSPRK3 time integration
 - Runtime-selectable block AMR with 2:1 balancing, flux synchronization, and conservative regridding
 - Cut-cell immersed boundary method (IBM) via Kokkos-native ArborX, Marching Tetrahedra/Triangles, exact rigid-wall Riemann flux, layer-by-layer solid ghost extrapolation, and GPU-friendly conservative mixing
@@ -114,6 +115,38 @@ cmake --preset release -DHELIOSK_DIM=2
 cmake --build --preset release
 ```
 
+`HELIOSK_MODEL` selects the compiled conservation model. The default `euler`
+build contains no viscous code paths; `navier_stokes` enables the independent
+compressible Navier-Stokes model and runtime `viscosity:` YAML coefficients:
+
+```bash
+cmake -S . -B build/ns2d -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DHELIOSK_DIM=2 -DHELIOSK_MODEL=navier_stokes
+cmake --build build/ns2d
+```
+
+A Navier-Stokes input enables transport terms with, for example:
+
+```yaml
+viscosity:
+  enable: true
+  shear: 0.001   # mu; Re = rho U L / mu = 1000 for rho=U=L=1
+  bulk: 0.0
+  prandtl: 0.71  # kappa = mu cp / Pr; zero disables heat conduction
+```
+
+No-slip faces use `noslip_adiabatic` or `noslip_isothermal`; tangential wall
+motion is prescribed per face, as in `examples/cavity_re1000.yaml`:
+
+```yaml
+boundary:
+  y_hi: noslip_adiabatic
+  y_hi_velocity: [1.0, 0.0]
+```
+
+Viscous cut-cell IBM fluxes are not implemented yet; the input parser rejects
+that combination instead of silently dropping diffusion at immersed boundaries.
+
 ## Run
 
 Pass a YAML case file as the first argument:
@@ -134,6 +167,7 @@ Example configurations include:
 - `examples/kh.yaml` — Kelvin–Helmholtz instability
 - `examples/sod_amr.yaml` — Sod shock tube with block AMR enabled
 - `examples/cylinder_mach3.yaml` — Mach 3.0 supersonic flow past a 2D cylinder with cut-cell IBM
+- `examples/cavity_re1000.yaml` — low-Mach lid-driven cavity at Re = 1000 (requires `HELIOSK_MODEL=navier_stokes`, `HELIOSK_DIM=2`)
 
 ## Test
 

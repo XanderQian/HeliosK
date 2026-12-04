@@ -7,6 +7,7 @@
 #include <Kokkos_Core.hpp>
 
 #include "equation/face_flux.hpp"
+#include "equation/viscous_flux.hpp"
 #include "field/field.hpp"
 #include "hydro/riemann/riemann.hpp"
 #include "model/euler_model.hpp"
@@ -38,7 +39,7 @@ namespace equation
 //! Evaluate numerical fluxes on all faces bounding owned cells along Dir.
 template <int Dir, class ModelType, class ReconstructorType, class RiemannType,
           class CellFieldType, class FaceFieldType>
-    requires( model::IsEulerModel<ModelType>::value &&
+    requires( model::UsesEulerFlux<ModelType>::value &&
               riemann::RiemannSolver<RiemannType, ModelType> )
 void computeEulerFluxDir( FaceFieldType& flux_field, const CellFieldType& state,
                           const typename ModelType::Params& params )
@@ -193,7 +194,7 @@ void computeEulerFluxDir( FaceFieldType& flux_field, const CellFieldType& state,
 //! Evaluate dU/dt = -div F(U) on owned cells for the Euler equations.
 template <class ModelType, class ReconstructorType, class RiemannType,
           class CellFieldType, class MeshType>
-    requires( model::IsEulerModel<ModelType>::value &&
+    requires( model::UsesEulerFlux<ModelType>::value &&
               riemann::RiemannSolver<RiemannType, ModelType> )
 void computeEulerRHS( CellFieldType& rhs, const CellFieldType& state,
                       FaceFlux<CellFieldType>& face_flux, const MeshType& mesh,
@@ -209,6 +210,22 @@ void computeEulerRHS( CellFieldType& rhs, const CellFieldType& state,
     {
         computeEulerFluxDir<2, ModelType, ReconstructorType, RiemannType>(
             face_flux.template flux<2>(), state, params );
+    }
+
+    // Diffusive fluxes share the hyperbolic face storage and must therefore
+    // be accumulated before coarse-fine flux synchronization. That makes the
+    // conservation fix at refinement interfaces apply to the total flux.
+    if constexpr ( model::IsViscousModel<ModelType>::value )
+    {
+        accumulateViscousFluxDir<0, ModelType>( face_flux.template flux<0>(),
+                                                state, mesh, params );
+        accumulateViscousFluxDir<1, ModelType>( face_flux.template flux<1>(),
+                                                state, mesh, params );
+        if constexpr ( NSD == 3 )
+        {
+            accumulateViscousFluxDir<2, ModelType>(
+                face_flux.template flux<2>(), state, mesh, params );
+        }
     }
 
     // Collective across MPI ranks even when a rank owns zero local blocks.

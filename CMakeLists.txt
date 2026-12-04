@@ -13,6 +13,14 @@ if(NOT HELIOSK_DIM STREQUAL "2" AND NOT HELIOSK_DIM STREQUAL "3")
   message(FATAL_ERROR "HELIOSK_DIM must be 2 or 3, got '${HELIOSK_DIM}'")
 endif()
 
+# Physical conservation model. The default Euler build contains no viscous
+# code paths; navier_stokes instantiates the independent NSModel and enables
+# runtime viscosity parsing from YAML.
+set(HELIOSK_MODEL "euler" CACHE STRING "Physical model (euler or navier_stokes)")
+if(NOT HELIOSK_MODEL STREQUAL "euler" AND NOT HELIOSK_MODEL STREQUAL "navier_stokes")
+  message(FATAL_ERROR "HELIOSK_MODEL must be euler or navier_stokes, got '${HELIOSK_MODEL}'")
+endif()
+
 list(PREPEND CMAKE_PREFIX_PATH
   "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/kokkos"
   "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/cabana"
@@ -55,6 +63,9 @@ target_link_libraries(
 )
 target_compile_features(heliosk_core PUBLIC cxx_std_20)
 target_compile_definitions(heliosk_core PUBLIC HELIOSK_DIM=${HELIOSK_DIM})
+if(HELIOSK_MODEL STREQUAL "navier_stokes")
+  target_compile_definitions(heliosk_core PUBLIC HELIOSK_MODEL_NAVIER_STOKES=1)
+endif()
 
 add_executable(heliosk src/main.cpp)
 target_link_libraries(heliosk PRIVATE heliosk_core)
