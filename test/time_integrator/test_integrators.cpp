@@ -20,6 +20,31 @@ using heliosk::test::kminBlock3;
 using heliosk::time_integrator::ExplicitEuler;
 using heliosk::time_integrator::SSPRK3;
 
+namespace heliosk
+{
+namespace test
+{
+
+// Device-callable linear decay RHS kernel (u' = -u). Kept at named-namespace
+// scope rather than a KOKKOS_LAMBDA inside decay_rhs because nvcc forbids
+// extended device lambdas inside generic lambdas and internal-linkage types as
+// __global__ template arguments.
+template <class ViewType>
+struct LinearDecayRhs
+{
+    ViewType _state;
+    ViewType _rhs;
+
+    template <class... Indices>
+    KOKKOS_INLINE_FUNCTION void operator()( const Indices... idx ) const
+    {
+        _rhs( idx... ) = -_state( idx... );
+    }
+};
+
+} // namespace test
+} // namespace heliosk
+
 namespace
 {
 // Integrate u' = -u from t = 0 to t = 1 with u(0) = 1; exact u(1) = exp(-1).
@@ -56,34 +81,17 @@ Scalar solveDecay( const int nsteps )
         Kokkos::deep_copy( uv, host );
     }
 
-    auto decay_rhs = [own]( auto& state_in, auto& rhs_out, Scalar )
+    auto decay_rhs = [own]( FieldT& state_in, FieldT& rhs_out, Scalar )
     {
         if ( own.size() == 0 )
             return;
         auto sv = state_in.view();
         auto rv = rhs_out.view();
-        if constexpr ( Dim == 3 )
-        {
-            Kokkos::parallel_for(
-                "decay_rhs",
-                Cabana::Grid::createExecutionPolicy(
-                    own, Kokkos::DefaultExecutionSpace() ),
-                KOKKOS_LAMBDA( const int b, const int i, const int j,
-                               const int k, const int c ) {
-                    rv( b, i, j, k, c ) = -sv( b, i, j, k, c );
-                } );
-        }
-        else
-        {
-            Kokkos::parallel_for(
-                "decay_rhs",
-                Cabana::Grid::createExecutionPolicy(
-                    own, Kokkos::DefaultExecutionSpace() ),
-                KOKKOS_LAMBDA( const int b, const int i, const int j,
-                               const int c ) {
-                    rv( b, i, j, c ) = -sv( b, i, j, c );
-                } );
-        }
+        Kokkos::parallel_for(
+            "decay_rhs",
+            Cabana::Grid::createExecutionPolicy(
+                own, Kokkos::DefaultExecutionSpace() ),
+            heliosk::test::LinearDecayRhs<decltype( sv )>{ sv, rv } );
     };
 
     const Scalar dt = 1.0 / nsteps;
