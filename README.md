@@ -76,6 +76,26 @@ bow shock (stagnation pressure *p*<sub>max</sub> = 12.063 vs. theoretical Raylei
 0.02% error; stagnation density *ρ*<sub>max</sub> = 6.026 vs. 6.012, 0.23% error), Prandtl–Meyer
 expansion fans, tail recompression shocks, and unsteady wake vortex shedding.
 
+## Dependencies
+
+A C++20 compiler, CMake ≥ 3.28, Ninja, and an MPI implementation (tested with OpenMPI) are
+required; Catch2 3 is needed only for the unit tests. The remaining libraries are built and
+installed below `extern_libs/install/` by `scripts/build_extern_libs.sh`:
+
+| Dependency | Version | Purpose |
+| --- | --- | --- |
+| [Kokkos](https://github.com/kokkos/kokkos) | `develop` | Performance-portable execution backends (Serial/OpenMP host backends; CUDA/HIP for GPU builds) |
+| [Cabana](https://github.com/ECP-copa/Cabana) | vendored in-tree | Grid infrastructure, extended with the block-based `AdaptiveMesh` AMR mesh type (forked from upstream `master` at `2e52143b6c06`, tracked under `extern_libs/src/Cabana/`) |
+| [ArborX](https://github.com/arborx/ArborX) | `master` | Kokkos-native spatial search for cut-cell immersed-boundary geometry queries |
+| [Silo](https://github.com/LLNL/Silo) | 4.12.1 | Multiblock PDB output with PMPIO parallel I/O |
+| [yaml-cpp](https://github.com/jbeder/yaml-cpp) | 0.9.0 | YAML case configuration |
+| [indicators](https://github.com/p-ranav/indicators) | `master` | Terminal progress display |
+| [Catch2](https://github.com/catchorg/Catch2) | 3.x | Unit test framework (tests only) |
+
+Optional analysis tooling uses Python 3 with NumPy and Matplotlib (`tools/plot_sod.py`),
+and the multiblock Silo plotfiles can be visualized directly with
+[VisIt](https://visit-dav.github.io/visit-website/).
+
 ## Build
 
 Use the project conda environment and build the external dependencies first:
