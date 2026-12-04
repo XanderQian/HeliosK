@@ -61,6 +61,11 @@ Pass a YAML case file as the first argument:
 ```bash
 mpiexec -np 4 ./build/release/heliosk examples/sod.yaml
 ```
+If the progress bar does not appear during execution, add `--output :raw` to the `mpiexec` command to forward output immediately without waiting for complete lines.
+
+```bash
+mpiexec --output :raw -np 1 ./build/release/heliosk examples/sod.yaml
+```
 
 Example configurations include:
 
