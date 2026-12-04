@@ -20,10 +20,8 @@ namespace boundary
   \brief Runtime boundary configuration for one simulation domain.
 
   Holds one boundary Type per domain face plus the fixed conservative state
-  of FixedValue faces, and dispatches the per-face fill. Faces flagged
-  Periodic and directions where this rank does not touch the physical domain
-  boundary (MPI-interior or periodic) are skipped; cross-rank ghosts are the
-  job of Field::fillGhosts(), which must run before this fill.
+  of FixedValue faces, and dispatches per-face physical boundary fills across
+  all local adaptive blocks (optionally filtered to one refinement level).
 */
 template <class ModelType, std::size_t NumDim = Dim>
 struct BoundarySet
@@ -50,13 +48,21 @@ struct BoundarySet
     }
 
     template <class MeshType, class FieldType>
-    void fillPhysicalBoundaries( const MeshType& mesh, FieldType& field ) const
+    void fillPhysicalBoundaries( const MeshType& mesh, FieldType& field,
+                                 const int target_level = -1 ) const
     {
-        for ( int d = 0; d < (int)NumDim; ++d )
+        if ( mesh.numLocalBlocks() == 0 )
+            return;
+
+        using mem_space = typename FieldType::memory_space;
+        const auto masks = mesh.template physicalBoundaryMasks<mem_space>();
+        const auto levels = mesh.template blockLevels<mem_space>();
+
+        for ( int d = 0; d < static_cast<int>( NumDim ); ++d )
         {
             for ( int side = 0; side < 2; ++side )
             {
-                if ( !mesh.isPhysicalBoundary( d, side ) )
+                if ( !mesh.hasPhysicalBoundary( d, side ) )
                     continue;
                 const int f = faceIndex( d, side );
                 switch ( types[f] )
@@ -65,14 +71,16 @@ struct BoundarySet
                     break;
                 case Type::Wall:
                 case Type::Symmetry:
-                    fillReflective<ModelType>( field, d, side );
+                    fillReflective<ModelType>( field, d, side, masks, levels,
+                                               target_level );
                     break;
                 case Type::ZeroGradient:
-                    fillZeroGradient<ModelType>( field, d, side );
+                    fillZeroGradient<ModelType>( field, d, side, masks, levels,
+                                                 target_level );
                     break;
                 case Type::FixedValue:
-                    fillFixedValue<ModelType>( field, d, side,
-                                               fixed_states[f] );
+                    fillFixedValue<ModelType>( field, d, side, fixed_states[f],
+                                               masks, levels, target_level );
                     break;
                 }
             }

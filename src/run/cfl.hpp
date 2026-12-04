@@ -9,8 +9,8 @@
 #include <Kokkos_Core.hpp>
 #include <mpi.h>
 
-#include "types.hpp"
 #include "model/model.hpp"
+#include "types.hpp"
 
 namespace heliosk
 {
@@ -20,12 +20,13 @@ namespace run
 //---------------------------------------------------------------------------//
 /*!
   \file cfl.hpp
-  \brief Unsplit hyperbolic CFL time-step evaluation.
+  \brief Unsplit hyperbolic CFL time-step evaluation across multi-level blocks.
 
   Point-wise signal rate:
-      sigma_i = sum_d ( |u_d| + c ) / dx_d
+      sigma_i = sum_d ( |u_d| + c ) / dx_{b,d}
   Global stable step:
-      dt = cfl / max_i sigma_i   (reduced across Kokkos threads and MPI ranks).
+      dt = cfl / max_{b,i} sigma   (reduced across Kokkos threads and MPI
+  ranks).
 */
 template <model::PhysicalModel M, class S>
 struct HyperbolicCFL
@@ -54,52 +55,64 @@ struct HyperbolicCFL
         constexpr int ncons = M::ncons();
         constexpr int nprim = M::nprim();
         using exec_space = typename FieldType::execution_space;
+        using mem_space = typename FieldType::memory_space;
 
-        const auto inv_dx = mesh.invCellSizes();
+        const auto inv_dx = mesh.template blockInvCellSizes<mem_space>();
         auto owned = mesh.localGrid()->indexSpace(
             Cabana::Grid::Own(), Cabana::Grid::Cell(), Cabana::Grid::Local() );
         auto u_view = state.view();
 
-        Kokkos::Array<long, NSD> cmin, cmax;
-        for ( std::size_t d = 0; d < NSD; ++d )
-        {
-            cmin[d] = owned.min( d );
-            cmax[d] = owned.max( d );
-        }
-        using policy_t = Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<NSD>,
-                                               Kokkos::IndexType<long>>;
-
         Scalar local_max_rate = 0.0;
-        if constexpr ( NSD == 3 )
+        if ( owned.size() > 0 )
         {
-            Kokkos::parallel_reduce(
-                "hyperbolic_cfl", policy_t( cmin, cmax ),
-                KOKKOS_LAMBDA( const long i, const long j, const long k,
-                               Scalar& max_rate ) {
-                    Scalar C[ncons], P[nprim];
-                    for ( int m = 0; m < ncons; ++m )
-                        C[m] = u_view( i, j, k, m );
-                    M::consToPrim( C, P, params );
-                    const Scalar r = inverseDt<NSD>( P, inv_dx, params );
-                    if ( r > max_rate )
-                        max_rate = r;
-                },
-                Kokkos::Max<Scalar>( local_max_rate ) );
-        }
-        else
-        {
-            Kokkos::parallel_reduce(
-                "hyperbolic_cfl", policy_t( cmin, cmax ),
-                KOKKOS_LAMBDA( const long i, const long j, Scalar& max_rate ) {
-                    Scalar C[ncons], P[nprim];
-                    for ( int m = 0; m < ncons; ++m )
-                        C[m] = u_view( i, j, m );
-                    M::consToPrim( C, P, params );
-                    const Scalar r = inverseDt<NSD>( P, inv_dx, params );
-                    if ( r > max_rate )
-                        max_rate = r;
-                },
-                Kokkos::Max<Scalar>( local_max_rate ) );
+            Kokkos::Array<long, NSD + 1> cmin, cmax;
+            for ( std::size_t d = 0; d < NSD + 1; ++d )
+            {
+                cmin[d] = owned.min( d );
+                cmax[d] = owned.max( d );
+            }
+            using policy_t =
+                Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<NSD + 1>,
+                                      Kokkos::IndexType<long>>;
+
+            if constexpr ( NSD == 3 )
+            {
+                Kokkos::parallel_reduce(
+                    "hyperbolic_cfl", policy_t( cmin, cmax ),
+                    KOKKOS_LAMBDA( const long b, const long i, const long j,
+                                   const long k, Scalar& max_rate ) {
+                        Scalar C[ncons], P[nprim];
+                        for ( int m = 0; m < ncons; ++m )
+                            C[m] = u_view( b, i, j, k, m );
+                        M::consToPrim( C, P, params );
+                        Kokkos::Array<Scalar, 3> block_inv_dx = {
+                            inv_dx( b, 0 ), inv_dx( b, 1 ), inv_dx( b, 2 ) };
+                        const Scalar r =
+                            inverseDt<3>( P, block_inv_dx, params );
+                        if ( r > max_rate )
+                            max_rate = r;
+                    },
+                    Kokkos::Max<Scalar>( local_max_rate ) );
+            }
+            else
+            {
+                Kokkos::parallel_reduce(
+                    "hyperbolic_cfl", policy_t( cmin, cmax ),
+                    KOKKOS_LAMBDA( const long b, const long i, const long j,
+                                   Scalar& max_rate ) {
+                        Scalar C[ncons], P[nprim];
+                        for ( int m = 0; m < ncons; ++m )
+                            C[m] = u_view( b, i, j, m );
+                        M::consToPrim( C, P, params );
+                        Kokkos::Array<Scalar, 2> block_inv_dx = {
+                            inv_dx( b, 0 ), inv_dx( b, 1 ) };
+                        const Scalar r =
+                            inverseDt<2>( P, block_inv_dx, params );
+                        if ( r > max_rate )
+                            max_rate = r;
+                    },
+                    Kokkos::Max<Scalar>( local_max_rate ) );
+            }
         }
 
         Scalar global_max_rate = local_max_rate;

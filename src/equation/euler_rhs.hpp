@@ -20,21 +20,18 @@ namespace equation
 //---------------------------------------------------------------------------//
 /*!
   \file euler_rhs.hpp
-  \brief Finite-volume spatial discretization for the Euler equations.
+  \brief Block-packed finite-volume spatial discretization for the Euler
+  equations.
 
-  Two-stage evaluation of dU/dt = -div F(U) on a uniform structured block:
+  Two-stage evaluation of dU/dt = -div F(U) over local adaptive mesh blocks:
 
     1. Face flux pass (one kernel per spatial direction): gather the cell
        conservative stencil around each face, convert each stencil point to
        primitive variables, reconstruct left/right face primitives component
        by component, solve the Riemann problem, and store F_d on the
-       face-centered field.
-    2. Divergence pass: accumulate -( F_d(i + e_d) - F_d(i) ) / dx_d over
-       all directions onto the owned cells of the RHS field.
-
-  Face fluxes are evaluated over [owned_min, owned_max + 1) along the face
-  normal so that both bounding faces of every owned cell are ready locally
-  without an extra halo exchange on the face fields.
+       face-centered field; then synchronize coarse-fine interface fluxes.
+    2. Divergence pass: accumulate -( F_d(b, i + e_d) - F_d(b, i) ) / dx_{b,d}
+       over all directions onto the owned cells of the RHS field.
 */
 
 //---------------------------------------------------------------------------//
@@ -59,6 +56,11 @@ void computeEulerFluxDir( FaceFieldType& flux_field, const CellFieldType& state,
             "Reconstructor::requiredNumGhost()" );
     }
 
+    auto owned_faces = flux_field.layout()->localGrid()->indexSpace(
+        Cabana::Grid::Own(), Cabana::Grid::Face<Dir>(), Cabana::Grid::Local() );
+    if ( owned_faces.size() == 0 )
+        return;
+
     const auto offL_host = ReconstructorType::offsetsL();
     const auto offR_host = ReconstructorType::offsetsR();
     Kokkos::Array<int, S> offL, offR;
@@ -68,28 +70,26 @@ void computeEulerFluxDir( FaceFieldType& flux_field, const CellFieldType& state,
         offR[s] = offR_host[s];
     }
 
-    auto owned_cells = state.layout()->localGrid()->indexSpace(
-        Cabana::Grid::Own(), Cabana::Grid::Cell(), Cabana::Grid::Local() );
-
-    Kokkos::Array<long, NSD> fmin, fmax;
-    for ( std::size_t d = 0; d < NSD; ++d )
+    Kokkos::Array<long, NSD + 1> fmin, fmax;
+    for ( std::size_t d = 0; d < NSD + 1; ++d )
     {
-        fmin[d] = owned_cells.min( d );
-        fmax[d] = owned_cells.max( d ) + ( d == (std::size_t)Dir ? 1 : 0 );
+        fmin[d] = owned_faces.min( d );
+        fmax[d] = owned_faces.max( d );
     }
 
     auto u_view = state.view();
     auto f_view = flux_field.view();
 
     using exec_space = typename CellFieldType::execution_space;
-    using policy_t = Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<NSD>,
+    using policy_t = Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<NSD + 1>,
                                            Kokkos::IndexType<long>>;
 
     if constexpr ( NSD == 3 )
     {
         Kokkos::parallel_for(
             "euler_flux_dir", policy_t( fmin, fmax ),
-            KOKKOS_LAMBDA( const long i, const long j, const long k ) {
+            KOKKOS_LAMBDA( const long b, const long i, const long j,
+                           const long k ) {
                 Scalar ctmp[ncons];
                 Scalar ptmp[nprim];
                 Scalar pL_sten[S][nprim];
@@ -104,7 +104,7 @@ void computeEulerFluxDir( FaceFieldType& flux_field, const CellFieldType& state,
                     const long jc = j + ( Dir == 1 ? offL[s] : 0 );
                     const long kc = k + ( Dir == 2 ? offL[s] : 0 );
                     for ( int m = 0; m < ncons; ++m )
-                        ctmp[m] = u_view( ic, jc, kc, m );
+                        ctmp[m] = u_view( b, ic, jc, kc, m );
                     ModelType::consToPrim( ctmp, ptmp, params );
                     for ( int m = 0; m < nprim; ++m )
                         pL_sten[s][m] = ptmp[m];
@@ -116,7 +116,7 @@ void computeEulerFluxDir( FaceFieldType& flux_field, const CellFieldType& state,
                     const long jc = j + ( Dir == 1 ? offR[s] : 0 );
                     const long kc = k + ( Dir == 2 ? offR[s] : 0 );
                     for ( int m = 0; m < ncons; ++m )
-                        ctmp[m] = u_view( ic, jc, kc, m );
+                        ctmp[m] = u_view( b, ic, jc, kc, m );
                     ModelType::consToPrim( ctmp, ptmp, params );
                     for ( int m = 0; m < nprim; ++m )
                         pR_sten[s][m] = ptmp[m];
@@ -134,14 +134,14 @@ void computeEulerFluxDir( FaceFieldType& flux_field, const CellFieldType& state,
 
                 RiemannType::solve( params, PL, PR, Dir, flux );
                 for ( int m = 0; m < ncons; ++m )
-                    f_view( i, j, k, m ) = flux[m];
+                    f_view( b, i, j, k, m ) = flux[m];
             } );
     }
     else
     {
         Kokkos::parallel_for(
             "euler_flux_dir", policy_t( fmin, fmax ),
-            KOKKOS_LAMBDA( const long i, const long j ) {
+            KOKKOS_LAMBDA( const long b, const long i, const long j ) {
                 Scalar ctmp[ncons];
                 Scalar ptmp[nprim];
                 Scalar pL_sten[S][nprim];
@@ -155,7 +155,7 @@ void computeEulerFluxDir( FaceFieldType& flux_field, const CellFieldType& state,
                     const long ic = i + ( Dir == 0 ? offL[s] : 0 );
                     const long jc = j + ( Dir == 1 ? offL[s] : 0 );
                     for ( int m = 0; m < ncons; ++m )
-                        ctmp[m] = u_view( ic, jc, m );
+                        ctmp[m] = u_view( b, ic, jc, m );
                     ModelType::consToPrim( ctmp, ptmp, params );
                     for ( int m = 0; m < nprim; ++m )
                         pL_sten[s][m] = ptmp[m];
@@ -166,7 +166,7 @@ void computeEulerFluxDir( FaceFieldType& flux_field, const CellFieldType& state,
                     const long ic = i + ( Dir == 0 ? offR[s] : 0 );
                     const long jc = j + ( Dir == 1 ? offR[s] : 0 );
                     for ( int m = 0; m < ncons; ++m )
-                        ctmp[m] = u_view( ic, jc, m );
+                        ctmp[m] = u_view( b, ic, jc, m );
                     ModelType::consToPrim( ctmp, ptmp, params );
                     for ( int m = 0; m < nprim; ++m )
                         pR_sten[s][m] = ptmp[m];
@@ -184,7 +184,7 @@ void computeEulerFluxDir( FaceFieldType& flux_field, const CellFieldType& state,
 
                 RiemannType::solve( params, PL, PR, Dir, flux );
                 for ( int m = 0; m < ncons; ++m )
-                    f_view( i, j, m ) = flux[m];
+                    f_view( b, i, j, m ) = flux[m];
             } );
     }
 }
@@ -211,10 +211,17 @@ void computeEulerRHS( CellFieldType& rhs, const CellFieldType& state,
             face_flux.template flux<2>(), state, params );
     }
 
-    const auto inv_dx = mesh.invCellSizes();
+    // Collective across MPI ranks even when a rank owns zero local blocks.
+    face_flux.synchronize();
+
     auto owned = rhs.indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
-    auto r_view = rhs.view();
+    if ( owned.size() == 0 )
+        return;
+
     using exec_space = typename CellFieldType::execution_space;
+    using mem_space = typename CellFieldType::memory_space;
+    const auto inv_dx = mesh.template blockInvCellSizes<mem_space>();
+    auto r_view = rhs.view();
 
     if constexpr ( NSD == 3 )
     {
@@ -225,12 +232,15 @@ void computeEulerRHS( CellFieldType& rhs, const CellFieldType& state,
         Kokkos::parallel_for(
             "euler_flux_divergence",
             Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
-            KOKKOS_LAMBDA( const int i, const int j, const int k,
+            KOKKOS_LAMBDA( const int b, const int i, const int j, const int k,
                            const int c ) {
-                r_view( i, j, k, c ) = -(
-                    ( fx( i + 1, j, k, c ) - fx( i, j, k, c ) ) * inv_dx[0] +
-                    ( fy( i, j + 1, k, c ) - fy( i, j, k, c ) ) * inv_dx[1] +
-                    ( fz( i, j, k + 1, c ) - fz( i, j, k, c ) ) * inv_dx[2] );
+                r_view( b, i, j, k, c ) =
+                    -( ( fx( b, i + 1, j, k, c ) - fx( b, i, j, k, c ) ) *
+                           inv_dx( b, 0 ) +
+                       ( fy( b, i, j + 1, k, c ) - fy( b, i, j, k, c ) ) *
+                           inv_dx( b, 1 ) +
+                       ( fz( b, i, j, k + 1, c ) - fz( b, i, j, k, c ) ) *
+                           inv_dx( b, 2 ) );
             } );
     }
     else
@@ -241,10 +251,13 @@ void computeEulerRHS( CellFieldType& rhs, const CellFieldType& state,
         Kokkos::parallel_for(
             "euler_flux_divergence",
             Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
-            KOKKOS_LAMBDA( const int i, const int j, const int c ) {
-                r_view( i, j, c ) =
-                    -( ( fx( i + 1, j, c ) - fx( i, j, c ) ) * inv_dx[0] +
-                       ( fy( i, j + 1, c ) - fy( i, j, c ) ) * inv_dx[1] );
+            KOKKOS_LAMBDA( const int b, const int i, const int j,
+                           const int c ) {
+                r_view( b, i, j, c ) =
+                    -( ( fx( b, i + 1, j, c ) - fx( b, i, j, c ) ) *
+                           inv_dx( b, 0 ) +
+                       ( fy( b, i, j + 1, c ) - fy( b, i, j, c ) ) *
+                           inv_dx( b, 1 ) );
             } );
     }
 }

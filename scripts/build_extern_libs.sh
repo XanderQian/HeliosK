@@ -12,9 +12,11 @@ KOKKOS_REPO="https://github.com/kokkos/kokkos.git"
 KOKKOS_BRANCH="${KOKKOS_BRANCH:-develop}"
 KOKKOS_SOURCE="${SOURCE_DIR}/kokkos"
 
-CABANA_REPO="https://github.com/ECP-copa/Cabana.git"
-CABANA_BRANCH="${CABANA_BRANCH:-master}"
 CABANA_SOURCE="${SOURCE_DIR}/Cabana"
+
+INDICATORS_REPO="https://github.com/p-ranav/indicators.git"
+INDICATORS_BRANCH="${INDICATORS_BRANCH:-master}"
+INDICATORS_SOURCE="${SOURCE_DIR}/indicators"
 
 YAML_VERSION="0.9.0"
 YAML_ARCHIVE="yaml-cpp-${YAML_VERSION}.tar.gz"
@@ -60,25 +62,14 @@ clone_or_update() {
     echo "==> cloning ${repo} (${branch})"
     git clone --depth 1 --branch "${branch}" "${repo}" "${directory}"
   else
-    echo "==> updating ${directory##*/} from ${branch}"
-    git -C "${directory}" fetch --depth 1 origin "${branch}"
-    git -C "${directory}" checkout "${branch}"
-    git -C "${directory}" merge --ff-only "origin/${branch}"
-  fi
-}
-
-apply_patch_if_needed() {
-  local directory="$1"
-  local patch_file="$2"
-  if git -C "${directory}" apply --check "${patch_file}" 2>/dev/null; then
-    echo "==> applying ${patch_file##*/}"
-    git -C "${directory}" apply "${patch_file}"
-  elif git -C "${directory}" apply --reverse --check "${patch_file}" 2>/dev/null; then
-    echo "==> ${patch_file##*/} already applied"
-  else
-    echo "error: cannot apply ${patch_file##*/} cleanly in ${directory}" >&2
-    echo "hint: upstream may have diverged; inspect the patch in extern_libs/patches" >&2
-    exit 1
+    if [[ "${KOKKOS_UPDATE:-1}" == "0" ]]; then
+      echo "==> keeping existing ${directory##*/} checkout (KOKKOS_UPDATE=0)"
+    else
+      echo "==> updating ${directory##*/} from ${branch}"
+      git -C "${directory}" fetch --depth 1 origin "${branch}"
+      git -C "${directory}" checkout "${branch}"
+      git -C "${directory}" merge --ff-only "origin/${branch}"
+    fi
   fi
 }
 
@@ -115,13 +106,16 @@ need_command sha256sum
 
 if [[ "${1:-}" == "clean" ]]; then
   echo "==> removing external-library build trees"
-  rm -rf "${BUILD_DIR}/kokkos" "${BUILD_DIR}/yaml-cpp" "${BUILD_DIR}/silo" "${BUILD_DIR}/cabana" \
-         "${INSTALL_DIR}/kokkos" "${INSTALL_DIR}/yaml-cpp" "${INSTALL_DIR}/silo" "${INSTALL_DIR}/cabana"
+  rm -rf "${BUILD_DIR}/kokkos" "${BUILD_DIR}/yaml-cpp" "${BUILD_DIR}/silo" "${BUILD_DIR}/cabana" "${BUILD_DIR}/indicators" \
+         "${INSTALL_DIR}/kokkos" "${INSTALL_DIR}/yaml-cpp" "${INSTALL_DIR}/silo" "${INSTALL_DIR}/cabana" "${INSTALL_DIR}/indicators"
 fi
 
 clone_or_update "${KOKKOS_REPO}" "${KOKKOS_BRANCH}" "${KOKKOS_SOURCE}"
-clone_or_update "${CABANA_REPO}" "${CABANA_BRANCH}" "${CABANA_SOURCE}"
-apply_patch_if_needed "${CABANA_SOURCE}" "${EXTERN_DIR}/patches/cabana_halo_periodic_wrap.patch"
+if [[ ! -f "${CABANA_SOURCE}/CMakeLists.txt" ]]; then
+  echo "error: vendored Cabana source not found at ${CABANA_SOURCE}" >&2
+  exit 1
+fi
+clone_or_update "${INDICATORS_REPO}" "${INDICATORS_BRANCH}" "${INDICATORS_SOURCE}"
 download_if_missing "${YAML_URL}" "${DOWNLOAD_DIR}/${YAML_ARCHIVE}"
 verify_sha256 "${DOWNLOAD_DIR}/${YAML_ARCHIVE}" "${YAML_SHA256}"
 extract_if_missing "${DOWNLOAD_DIR}/${YAML_ARCHIVE}" "${YAML_SOURCE}"
@@ -189,7 +183,7 @@ echo "==> building and installing Silo"
 cmake --build "${BUILD_DIR}/silo" --parallel "${JOBS}"
 cmake --install "${BUILD_DIR}/silo"
 
-echo "==> configuring Cabana ${CABANA_BRANCH}"
+echo "==> configuring vendored Cabana"
 cmake -S "${CABANA_SOURCE}" -B "${BUILD_DIR}/cabana" -G Ninja \
   -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
   -DCMAKE_INSTALL_PREFIX="${INSTALL_DIR}/cabana" \
@@ -212,8 +206,22 @@ echo "==> building and installing Cabana"
 cmake --build "${BUILD_DIR}/cabana" --parallel "${JOBS}"
 cmake --install "${BUILD_DIR}/cabana"
 
+echo "==> configuring indicators ${INDICATORS_BRANCH}"
+cmake -S "${INDICATORS_SOURCE}" -B "${BUILD_DIR}/indicators" -G Ninja \
+  -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
+  -DCMAKE_INSTALL_PREFIX="${INSTALL_DIR}/indicators" \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+  -DINDICATORS_BUILD_TESTS=OFF \
+  -DINDICATORS_SAMPLES=OFF \
+  -DINDICATORS_DEMO=OFF
+
+echo "==> building and installing indicators"
+cmake --build "${BUILD_DIR}/indicators" --parallel "${JOBS}"
+cmake --install "${BUILD_DIR}/indicators"
+
 echo "==> external libraries installed"
-echo "    Kokkos:   ${INSTALL_DIR}/kokkos ($(git -C "${KOKKOS_SOURCE}" rev-parse --short=12 HEAD))"
-echo "    yaml-cpp: ${INSTALL_DIR}/yaml-cpp"
-echo "    Silo:     ${INSTALL_DIR}/silo (${SILO_VERSION})"
-echo "    Cabana:   ${INSTALL_DIR}/cabana ($(git -C "${CABANA_SOURCE}" rev-parse --short=12 HEAD))"
+echo "    Kokkos:     ${INSTALL_DIR}/kokkos ($(git -C "${KOKKOS_SOURCE}" rev-parse --short=12 HEAD))"
+echo "    yaml-cpp:   ${INSTALL_DIR}/yaml-cpp"
+echo "    Silo:       ${INSTALL_DIR}/silo (${SILO_VERSION})"
+echo "    Cabana:     ${INSTALL_DIR}/cabana (vendored in-tree)"
+echo "    indicators: ${INSTALL_DIR}/indicators ($(git -C "${INDICATORS_SOURCE}" rev-parse --short=12 HEAD))"

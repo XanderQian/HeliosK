@@ -12,7 +12,7 @@ The environment provides the conda-forge GCC toolchain, CMake, Ninja, OpenMPI, a
 
 ## External libraries
 
-Kokkos (`develop`), Cabana (`master`), Silo 4.12.1 (static PDB driver + PMPIO), and yaml-cpp 0.9.0 are built by `scripts/build_extern_libs.sh` and installed below `extern_libs/install/`. Rebuild them with:
+Kokkos (`develop`), vendored Cabana (forked from upstream `master` commit `2e52143b6c06`), Silo 4.12.1 (static PDB driver + PMPIO), yaml-cpp 0.9.0, and indicators (`master`) are built by `scripts/build_extern_libs.sh` and installed below `extern_libs/install/`. Rebuild them with:
 
 ```bash
 conda activate hpc
@@ -21,12 +21,22 @@ conda activate hpc
 
 Kokkos is built with the SERIAL and OPENMP host backends. The default CPU architecture setting is `KOKKOS_ARCH=NATIVE`; override it when building for a different machine, for example `KOKKOS_ARCH=BDW ./scripts/build_extern_libs.sh` or `KOKKOS_ARCH=NONE ./scripts/build_extern_libs.sh`.
 
-### Patched Cabana
+### Vendored & Patched Cabana
 
-The Cabana clone in `extern_libs/src/Cabana` carries a local patch (stored in `extern_libs/patches/cabana_halo_periodic_wrap.patch`, applied idempotently by `build_extern_libs.sh`):
+`extern_libs/src/Cabana` is tracked directly in-tree in the HeliosK repository (forked from upstream `master` commit `2e52143b6c06`). `scripts/build_extern_libs.sh` builds and installs it directly without cloning or re-patching; it already carries the `AdaptiveMesh` extensions plus the two local patches archived under `extern_libs/patches/`:
 
-1. **Periodic single-rank dimensions work for any width**: in a periodic dimension living on one rank (`dimNumBlock == 1`), halo send-side indices wrap modulo the owned extent, so ghost layers are exact even when the halo width exceeds the dimension's cell count (quasi-1D/2D degenerate directions).
-2. **Multi-rank narrow dimensions fail loudly**: halo construction throws `std::runtime_error` if any dimension decomposed over multiple ranks has fewer owned cells per rank than the halo width (previously silent corruption). Pairwise halo exchange can never support that case, by architecture.
+1. **`cabana_halo_periodic_wrap.patch`**:
+   - **Periodic single-rank dimensions work for any width**: in a periodic dimension living on one rank (`dimNumBlock == 1`), halo send-side indices wrap modulo the owned extent, so ghost layers are exact even when the halo width exceeds the dimension's cell count (quasi-1D/2D degenerate directions).
+   - **Multi-rank narrow dimensions fail loudly**: halo construction throws `std::runtime_error` if any dimension decomposed over multiple ranks has fewer owned cells per rank than the halo width (previously silent corruption). Pairwise halo exchange can never support that case, by architecture.
+2. **`cabana_indexspace_rank5.patch`**: adds Rank-5 `createView` and `createSubview` specializations to `Cabana_Grid_IndexSpace.hpp` so 3D block-packed AMR fields `(block, i, j, k, comp)` share the same `IndexSpace` and time-integrator abstractions as single-grid `Field`s.
+
+### Block-based AMR in `Cabana::Grid` (`AdaptiveMesh`) and `src/amr/`
+
+HeliosK runs a single unified block-parallel solver pipeline built on `Cabana::Grid::AdaptiveMesh<Scalar, Dim>` (`extern_libs/src/Cabana/grid/src/Cabana_Grid_AdaptiveMesh.hpp`, `Cabana_Grid_AdaptiveArray.hpp`, `Cabana_Grid_AdaptiveHalo.hpp`):
+- **Cabana infrastructure**: `GlobalMesh<AdaptiveMesh>`, `GlobalGrid<AdaptiveMesh>` (2:1-balanced octree/quadtree with Morton SFC MPI partitioning, `resolveAdaptiveBlockShape` fixed small-block tiling, and `refine_ratio[d] == 1` unrefined degenerate axes), `LocalGrid<AdaptiveMesh>` (block-packed `(block, i, j[, k])` index spaces and cached per-block device geometry), `ArrayLayout`/`Array<..., AdaptiveMesh>` (Rank-5 in 3D, Rank-4 in 2D), `AdaptiveHalo` (`createHalo` overload with two-phase same-level + fine-to-coarse restriction and positivity-admissible TVD MinMod prolongation), `AdaptiveFluxSync`, and `transferAdaptiveArrayOnRegrid`.
+- **Single unified solver path**: `amr.enable: true/false` (default `false`) toggles `max_level > 0` vs `max_level == 0` on the same `Mesh`/`Field`/`FaceFlux`/`Solver` pipeline (zero dual-code branches; fixed small-block tiling is used even at `max_level == 0`, and `AdaptiveFluxSync` is an O(1) no-op).
+- **`src/amr/` (physics criteria & config only)**: holds `AmrConfig` (`amr_config.hpp`) plus the Euler positivity admissibility predicate (`isAdmissibleState`) and dimensionless Lohner density/pressure indicator (`refinement_indicator.hpp`).
+- **Multi-block Silo output (`src/io/silo_writer.hpp`)**: writes `/block_<gid>/mesh`, policy variables, and `amr_level`; `tools/extract_silo_1d.cpp` reads block paths from the root `multimesh`.
 
 ### Mesh decomposition
 

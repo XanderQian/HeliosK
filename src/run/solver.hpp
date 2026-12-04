@@ -2,9 +2,12 @@
 #define HELIOSK_RUN_SOLVER_HPP
 
 #include <string>
+#include <vector>
 
+#include <Cabana_Grid.hpp>
 #include <mpi.h>
 
+#include "amr/amr_config.hpp"
 #include "boundary/boundary_set.hpp"
 #include "config.hpp"
 #include "equation/face_flux.hpp"
@@ -21,12 +24,12 @@ namespace run
 //---------------------------------------------------------------------------//
 /*!
   \file solver.hpp
-  \brief Non-templated time-marching driver configured via config.hpp + YAML.
+  \brief Unified block-parallel time-marching solver driver.
 
   Physics, reconstruction, Riemann solver, time integrator, and output policy
   are selected at compile time in config.hpp; problem case selection, mesh
-  sizing, boundary conditions, CFL/stop limits, and output schedule are loaded
-  at runtime from YAML via io::SimulationInput.
+  sizing, boundary conditions, adaptive refinement parameters, CFL/stop limits,
+  and output schedule are loaded at runtime from YAML via io::SimulationInput.
 */
 class Solver
 {
@@ -42,7 +45,8 @@ class Solver
 
     //! Construct directly from an existing mesh (programmatic / unit tests).
     Solver( const mesh_type& mesh, const params_type& params,
-            const boundary_set_type& boundaries = {} );
+            const boundary_set_type& boundaries = {},
+            const amr::AmrConfig& amr_cfg = {} );
 
     //! Construct mesh, boundaries, and case initial state from parsed YAML.
     Solver( MPI_Comm comm, const io::SimulationInput& input );
@@ -55,39 +59,45 @@ class Solver
     const field_type& state() const { return _state; }
     const mesh_type& mesh() const { return _mesh; }
     const params_type& params() const { return _params; }
+    const amr::AmrConfig& amrConfig() const { return _amr_cfg; }
     const io::SiloConfig& outputConfig() const { return _output_cfg; }
 
     Scalar time() const { return _time; }
     int stepCount() const { return _step; }
 
-    //! Synchronize MPI ghosts and physical boundaries on a conservative field.
+    //! Synchronize sibling/cross-rank ghosts and physical boundaries on u.
     void prepareGhosts( field_type& u ) const;
 
     //! Compute stable time step from the current state.
     Scalar computeDt( Scalar cfl ) const;
 
-    //! Advance one step with a caller-supplied dt.
-    void advanceTimeStep( Scalar dt );
+    //! Evaluate Lohner indicator and conservatively regrid if topology changed.
+    bool regrid();
 
-    //! Advance until t_end (clamping the final step to land on t_end).
-    void advanceTo( Scalar t_end, Scalar cfl, int max_steps = 1000000 );
+    //! Adapt using caller-supplied per-local-block refinement flags.
+    bool
+    regridWithFlags( const std::vector<Cabana::Grid::RefineFlag>& local_flags );
 
     //! Write a plotfile snapshot of the current owned state via WritePolicy.
     std::string writePlotFile( const io::SiloConfig& io_cfg = {} ) const;
 
-    //! Advance until t_end while writing plotfiles every io_cfg.plot_interval
+    //! Evolve until t_end while writing plotfiles every io_cfg.plot_interval
     //! steps (plus step 0 and the final step when plot_interval > 0).
-    void advanceToWithOutput( Scalar t_end, Scalar cfl,
-                              const io::SiloConfig& io_cfg,
-                              int max_steps = 1000000 );
+    void evolve( Scalar t_end, Scalar cfl, const io::SiloConfig& io_cfg = {},
+                 int max_steps = 1000000 );
 
     //! Execute the full simulation configured by YAML / SimulationInput.
     void run();
 
   private:
+    void allocateFieldsForMesh( bool allocate_state );
+    bool
+    applyAdaptation( const std::vector<Cabana::Grid::RefineFlag>& local_flags );
+
+    params_type _params{};
+    boundary_set_type _boundaries{};
+    amr::AmrConfig _amr_cfg{};
     mesh_type _mesh;
-    params_type _params;
-    boundary_set_type _boundaries;
     field_type _state;
     field_type _stage;
     field_type _rhs;

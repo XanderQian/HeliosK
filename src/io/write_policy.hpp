@@ -289,9 +289,10 @@ concept OutputPolicy =
 /*!
   \brief Sample WritePolicy on owned cells into an unghosted LayoutLeft buffer.
 
-  LayoutLeft places spatial index i fastest in memory for each component slice
-  subview( ..., ALL, ALL, [ALL,] comp ), matching Silo's zone-centered
-  Fortran-order array layout while stripping ghost layers in a single pass.
+  LayoutLeft places spatial index i fastest in memory for each block/component
+  slice subview( ..., ALL, ALL, [ALL,] comp, block ), matching Silo's
+  zone-centered Fortran-order array layout while stripping ghost layers in a
+  single pass.
 */
 template <class Policy, class FieldType>
     requires OutputPolicy<Policy, typename Policy::ModelType>
@@ -300,9 +301,9 @@ auto sampleOwnedOutput( const FieldType& state,
     // nvcc forbids an extended device lambda inside a function with deduced
     // return type, so the view type is spelled out explicitly here.
     -> std::conditional_t<FieldType::num_space_dim == 3,
-                          Kokkos::View<Scalar****, Kokkos::LayoutLeft,
+                          Kokkos::View<Scalar*****, Kokkos::LayoutLeft,
                                        typename FieldType::memory_space>,
-                          Kokkos::View<Scalar***, Kokkos::LayoutLeft,
+                          Kokkos::View<Scalar****, Kokkos::LayoutLeft,
                                        typename FieldType::memory_space>>
 {
     using M = typename Policy::ModelType;
@@ -321,58 +322,68 @@ auto sampleOwnedOutput( const FieldType& state,
 
     if constexpr ( NSD == 3 )
     {
-        const long nx = owned.extent( 0 );
-        const long ny = owned.extent( 1 );
-        const long nz = owned.extent( 2 );
-        const long i0 = owned.min( 0 );
-        const long j0 = owned.min( 1 );
-        const long k0 = owned.min( 2 );
+        const long nblocks = owned.extent( 0 );
+        const long nx = owned.extent( 1 );
+        const long ny = owned.extent( 2 );
+        const long nz = owned.extent( 3 );
+        const long i0 = owned.min( 1 );
+        const long j0 = owned.min( 2 );
+        const long k0 = owned.min( 3 );
 
-        Kokkos::View<Scalar****, Kokkos::LayoutLeft, mem_space> out(
+        Kokkos::View<Scalar*****, Kokkos::LayoutLeft, mem_space> out(
             Kokkos::ViewAllocateWithoutInitializing( "sampled_output" ), nx, ny,
-            nz, nout );
+            nz, nout, nblocks );
 
-        using policy_t = Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<3>,
-                                               Kokkos::IndexType<long>>;
-        Kokkos::parallel_for(
-            "io_sample_owned", policy_t( { 0, 0, 0 }, { nx, ny, nz } ),
-            KOKKOS_LAMBDA( const long ii, const long jj, const long kk ) {
-                Scalar U[ncons];
-                Scalar Q[nout];
-                for ( int m = 0; m < ncons; ++m )
-                    U[m] = u_view( i0 + ii, j0 + jj, k0 + kk, m );
-                Policy::evaluate( U, Q, params );
-                for ( int n = 0; n < nout; ++n )
-                    out( ii, jj, kk, n ) = Q[n];
-            } );
-        Kokkos::fence();
+        if ( nblocks > 0 )
+        {
+            using policy_t = Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<4>,
+                                                   Kokkos::IndexType<long>>;
+            Kokkos::parallel_for(
+                "io_sample_owned",
+                policy_t( { 0, 0, 0, 0 }, { nblocks, nx, ny, nz } ),
+                KOKKOS_LAMBDA( const long b, const long ii, const long jj,
+                               const long kk ) {
+                    Scalar U[ncons];
+                    Scalar Q[nout];
+                    for ( int m = 0; m < ncons; ++m )
+                        U[m] = u_view( b, i0 + ii, j0 + jj, k0 + kk, m );
+                    Policy::evaluate( U, Q, params );
+                    for ( int n = 0; n < nout; ++n )
+                        out( ii, jj, kk, n, b ) = Q[n];
+                } );
+            Kokkos::fence();
+        }
         return out;
     }
     else
     {
-        const long nx = owned.extent( 0 );
-        const long ny = owned.extent( 1 );
-        const long i0 = owned.min( 0 );
-        const long j0 = owned.min( 1 );
+        const long nblocks = owned.extent( 0 );
+        const long nx = owned.extent( 1 );
+        const long ny = owned.extent( 2 );
+        const long i0 = owned.min( 1 );
+        const long j0 = owned.min( 2 );
 
-        Kokkos::View<Scalar***, Kokkos::LayoutLeft, mem_space> out(
+        Kokkos::View<Scalar****, Kokkos::LayoutLeft, mem_space> out(
             Kokkos::ViewAllocateWithoutInitializing( "sampled_output" ), nx, ny,
-            nout );
+            nout, nblocks );
 
-        using policy_t = Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<2>,
-                                               Kokkos::IndexType<long>>;
-        Kokkos::parallel_for(
-            "io_sample_owned", policy_t( { 0, 0 }, { nx, ny } ),
-            KOKKOS_LAMBDA( const long ii, const long jj ) {
-                Scalar U[ncons];
-                Scalar Q[nout];
-                for ( int m = 0; m < ncons; ++m )
-                    U[m] = u_view( i0 + ii, j0 + jj, m );
-                Policy::evaluate( U, Q, params );
-                for ( int n = 0; n < nout; ++n )
-                    out( ii, jj, n ) = Q[n];
-            } );
-        Kokkos::fence();
+        if ( nblocks > 0 )
+        {
+            using policy_t = Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<3>,
+                                                   Kokkos::IndexType<long>>;
+            Kokkos::parallel_for(
+                "io_sample_owned", policy_t( { 0, 0, 0 }, { nblocks, nx, ny } ),
+                KOKKOS_LAMBDA( const long b, const long ii, const long jj ) {
+                    Scalar U[ncons];
+                    Scalar Q[nout];
+                    for ( int m = 0; m < ncons; ++m )
+                        U[m] = u_view( b, i0 + ii, j0 + jj, m );
+                    Policy::evaluate( U, Q, params );
+                    for ( int n = 0; n < nout; ++n )
+                        out( ii, jj, n, b ) = Q[n];
+                } );
+            Kokkos::fence();
+        }
         return out;
     }
 }

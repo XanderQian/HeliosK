@@ -49,82 +49,102 @@ struct SSPRK3
         auto u0 = state.view();
         auto u1 = stage.view();
         auto r = rhs.view();
+        static_assert( decltype( u0 )::rank == NSD + 2,
+                       "SSPRK3: expected block-packed field view" );
 
         // Stage 1: u1 = u0 + dt * L( u0, t ).
         compute_rhs( state, rhs, time );
-        if constexpr ( NSD == 3 )
+        if ( owned.size() > 0 )
         {
-            Kokkos::parallel_for(
-                "ssprk3_stage1",
-                Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
-                KOKKOS_LAMBDA( const int i, const int j, const int k,
-                               const int c ) {
-                    u1( i, j, k, c ) = u0( i, j, k, c ) + dt * r( i, j, k, c );
-                } );
-        }
-        else
-        {
-            Kokkos::parallel_for(
-                "ssprk3_stage1",
-                Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
-                KOKKOS_LAMBDA( const int i, const int j, const int c ) {
-                    u1( i, j, c ) = u0( i, j, c ) + dt * r( i, j, c );
-                } );
+            if constexpr ( NSD == 3 )
+            {
+                Kokkos::parallel_for(
+                    "ssprk3_stage1",
+                    Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
+                    KOKKOS_LAMBDA( const int b, const int i, const int j,
+                                   const int k, const int c ) {
+                        u1( b, i, j, k, c ) =
+                            u0( b, i, j, k, c ) + dt * r( b, i, j, k, c );
+                    } );
+            }
+            else
+            {
+                Kokkos::parallel_for(
+                    "ssprk3_stage1",
+                    Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
+                    KOKKOS_LAMBDA( const int b, const int i, const int j,
+                                   const int c ) {
+                        u1( b, i, j, c ) =
+                            u0( b, i, j, c ) + dt * r( b, i, j, c );
+                    } );
+            }
         }
 
         // Stage 2: u1 = (3/4) u0 + (1/4) u1 + (1/4) dt * L( u1, t + dt ).
         compute_rhs( stage, rhs, time + dt );
-        if constexpr ( NSD == 3 )
+        if ( owned.size() > 0 )
         {
-            Kokkos::parallel_for(
-                "ssprk3_stage2",
-                Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
-                KOKKOS_LAMBDA( const int i, const int j, const int k,
-                               const int c ) {
-                    u1( i, j, k, c ) =
-                        Scalar( 0.75 ) * u0( i, j, k, c ) +
-                        Scalar( 0.25 ) *
-                            ( u1( i, j, k, c ) + dt * r( i, j, k, c ) );
-                } );
-        }
-        else
-        {
-            Kokkos::parallel_for(
-                "ssprk3_stage2",
-                Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
-                KOKKOS_LAMBDA( const int i, const int j, const int c ) {
-                    u1( i, j, c ) =
-                        Scalar( 0.75 ) * u0( i, j, c ) +
-                        Scalar( 0.25 ) * ( u1( i, j, c ) + dt * r( i, j, c ) );
-                } );
+            if constexpr ( NSD == 3 )
+            {
+                Kokkos::parallel_for(
+                    "ssprk3_stage2",
+                    Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
+                    KOKKOS_LAMBDA( const int b, const int i, const int j,
+                                   const int k, const int c ) {
+                        u1( b, i, j, k, c ) =
+                            Scalar( 0.75 ) * u0( b, i, j, k, c ) +
+                            Scalar( 0.25 ) * ( u1( b, i, j, k, c ) +
+                                               dt * r( b, i, j, k, c ) );
+                    } );
+            }
+            else
+            {
+                Kokkos::parallel_for(
+                    "ssprk3_stage2",
+                    Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
+                    KOKKOS_LAMBDA( const int b, const int i, const int j,
+                                   const int c ) {
+                        u1( b, i, j, c ) =
+                            Scalar( 0.75 ) * u0( b, i, j, c ) +
+                            Scalar( 0.25 ) *
+                                ( u1( b, i, j, c ) + dt * r( b, i, j, c ) );
+                    } );
+            }
         }
 
         // Stage 3: u0 = (1/3) u0 + (2/3) u1 + (2/3) dt * L( u1, t + dt/2 ).
         compute_rhs( stage, rhs, time + Scalar( 0.5 ) * dt );
-        if constexpr ( NSD == 3 )
+        if ( owned.size() > 0 )
         {
-            Kokkos::parallel_for(
-                "ssprk3_stage3",
-                Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
-                KOKKOS_LAMBDA( const int i, const int j, const int k,
-                               const int c ) {
-                    u0( i, j, k, c ) =
-                        ( Scalar( 1.0 ) / Scalar( 3.0 ) ) * u0( i, j, k, c ) +
-                        ( Scalar( 2.0 ) / Scalar( 3.0 ) ) *
-                            ( u1( i, j, k, c ) + dt * r( i, j, k, c ) );
-                } );
-        }
-        else
-        {
-            Kokkos::parallel_for(
-                "ssprk3_stage3",
-                Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
-                KOKKOS_LAMBDA( const int i, const int j, const int c ) {
-                    u0( i, j, c ) =
-                        ( Scalar( 1.0 ) / Scalar( 3.0 ) ) * u0( i, j, c ) +
-                        ( Scalar( 2.0 ) / Scalar( 3.0 ) ) *
-                            ( u1( i, j, c ) + dt * r( i, j, c ) );
-                } );
+            if constexpr ( NSD == 3 )
+            {
+                Kokkos::parallel_for(
+                    "ssprk3_stage3",
+                    Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
+                    KOKKOS_LAMBDA( const int b, const int i, const int j,
+                                   const int k, const int c ) {
+                        u0( b, i, j, k, c ) =
+                            ( Scalar( 1.0 ) / Scalar( 3.0 ) ) *
+                                u0( b, i, j, k, c ) +
+                            ( Scalar( 2.0 ) / Scalar( 3.0 ) ) *
+                                ( u1( b, i, j, k, c ) +
+                                  dt * r( b, i, j, k, c ) );
+                    } );
+            }
+            else
+            {
+                Kokkos::parallel_for(
+                    "ssprk3_stage3",
+                    Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
+                    KOKKOS_LAMBDA( const int b, const int i, const int j,
+                                   const int c ) {
+                        u0( b, i, j, c ) =
+                            ( Scalar( 1.0 ) / Scalar( 3.0 ) ) *
+                                u0( b, i, j, c ) +
+                            ( Scalar( 2.0 ) / Scalar( 3.0 ) ) *
+                                ( u1( b, i, j, c ) + dt * r( b, i, j, c ) );
+                    } );
+            }
         }
     }
 };

@@ -72,10 +72,16 @@ std::array<int, NumDim> resolveRanksPerDimension(
     {
         // Pinned dimensions are fixed at one rank; MPI_Dims_create only
         // redistributes the remaining (zero) entries in a balanced way.
+        bool any_free = false;
         for ( std::size_t d = 0; d < NumDim; ++d )
+        {
             ranks[d] = pinned[d] ? 1 : 0;
-        MPI_Dims_create( comm_size, static_cast<int>( NumDim ),
-                         ranks.data() );
+            if ( !pinned[d] )
+                any_free = true;
+        }
+        if ( !any_free )
+            break;
+        MPI_Dims_create( comm_size, static_cast<int>( NumDim ), ranks.data() );
 
         // Pin free dimensions whose decomposition is infeasible. A width of
         // exactly halo_width cells per rank is sufficient.
@@ -112,9 +118,10 @@ std::array<int, NumDim> resolveRanksPerDimension(
   Arguments and semantics as in resolveRanksPerDimension.
 */
 template <std::size_t NumDim>
-Cabana::Grid::ManualBlockPartitioner<NumDim> makeBlockPartitioner(
-    MPI_Comm comm, const std::array<int, NumDim>& num_cells,
-    const int halo_width, const std::array<bool, NumDim>& decompose )
+Cabana::Grid::ManualBlockPartitioner<NumDim>
+makeBlockPartitioner( MPI_Comm comm, const std::array<int, NumDim>& num_cells,
+                      const int halo_width,
+                      const std::array<bool, NumDim>& decompose )
 {
     return Cabana::Grid::ManualBlockPartitioner<NumDim>(
         resolveRanksPerDimension<NumDim>( comm, num_cells, halo_width,

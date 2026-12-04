@@ -43,17 +43,21 @@ struct ExplicitEuler
         using exec_space = typename FieldType::execution_space;
         auto owned =
             state.indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
+        if ( owned.size() == 0 )
+            return;
         auto u = state.view();
         auto r = rhs.view();
+        static_assert( decltype( u )::rank == NSD + 2,
+                       "ExplicitEuler: expected block-packed field view" );
 
         if constexpr ( NSD == 3 )
         {
             Kokkos::parallel_for(
                 "explicit_euler_update",
                 Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
-                KOKKOS_LAMBDA( const int i, const int j, const int k,
-                               const int c ) {
-                    u( i, j, k, c ) += dt * r( i, j, k, c );
+                KOKKOS_LAMBDA( const int b, const int i, const int j,
+                               const int k, const int c ) {
+                    u( b, i, j, k, c ) += dt * r( b, i, j, k, c );
                 } );
         }
         else
@@ -61,8 +65,9 @@ struct ExplicitEuler
             Kokkos::parallel_for(
                 "explicit_euler_update",
                 Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
-                KOKKOS_LAMBDA( const int i, const int j, const int c ) {
-                    u( i, j, c ) += dt * r( i, j, c );
+                KOKKOS_LAMBDA( const int b, const int i, const int j,
+                               const int c ) {
+                    u( b, i, j, c ) += dt * r( b, i, j, c );
                 } );
         }
     }

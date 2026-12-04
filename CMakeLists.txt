@@ -18,6 +18,7 @@ list(PREPEND CMAKE_PREFIX_PATH
   "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/cabana"
   "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/silo"
   "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/yaml-cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/indicators"
 )
 if(DEFINED ENV{CONDA_PREFIX})
   list(PREPEND CMAKE_PREFIX_PATH "$ENV{CONDA_PREFIX}")
@@ -27,6 +28,7 @@ find_package(Kokkos REQUIRED CONFIG)
 find_package(Cabana REQUIRED CONFIG)
 find_package(Silo REQUIRED CONFIG)
 find_package(yaml-cpp REQUIRED CONFIG)
+find_package(indicators REQUIRED CONFIG)
 find_package(MPI REQUIRED COMPONENTS CXX)
 
 # Project headers are included relative to src/, e.g. "model/euler_model.hpp",
@@ -39,7 +41,7 @@ target_include_directories(heliosk_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src"
 target_include_directories(heliosk_core SYSTEM PUBLIC "${SILO_INCLUDE_DIR}")
 target_link_libraries(
   heliosk_core
-  PUBLIC Cabana::Core Kokkos::kokkos MPI::MPI_CXX silo yaml-cpp::yaml-cpp
+  PUBLIC Cabana::Core Kokkos::kokkos MPI::MPI_CXX silo yaml-cpp::yaml-cpp indicators::indicators
 )
 target_compile_features(heliosk_core PUBLIC cxx_std_20)
 target_compile_definitions(heliosk_core PUBLIC HELIOSK_DIM=${HELIOSK_DIM})
@@ -61,7 +63,7 @@ if(MPIEXEC_EXECUTABLE)
   add_test(NAME mpi_smoke COMMAND ${MPIEXEC_EXECUTABLE} -np 2 $<TARGET_FILE:heliosk>)
   add_test(
     NAME mpi_solver
-    COMMAND ${MPIEXEC_EXECUTABLE} -np 2 $<TARGET_FILE:heliosk_tests> "[field],[equation],[run],[io],[case]" --order decl
+    COMMAND ${MPIEXEC_EXECUTABLE} -np 2 $<TARGET_FILE:heliosk_tests> "[field],[equation],[run],[io],[case],[amr]" --order decl
   )
   set_tests_properties(mpi_smoke mpi_solver PROPERTIES ENVIRONMENT "OMP_PROC_BIND=false")
 endif()

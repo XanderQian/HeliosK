@@ -1,6 +1,7 @@
 #ifndef HELIOSK_EQUATION_FACE_FLUX_HPP
 #define HELIOSK_EQUATION_FACE_FLUX_HPP
 
+#include <array>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -18,7 +19,7 @@ namespace equation
 //---------------------------------------------------------------------------//
 /*!
   \file face_flux.hpp
-  \brief Reusable face-centered flux storage across spatial directions.
+  \brief Reusable face-centered flux storage with coarse-fine flux sync.
 */
 template <class CellFieldType>
 class FaceFlux
@@ -38,6 +39,8 @@ class FaceFlux
                      Cabana::Grid::Face<Dir>, layout_type, memory_space,
                      mesh_type>;
 
+    FaceFlux() = default;
+
     explicit FaceFlux(
         const std::shared_ptr<Cabana::Grid::LocalGrid<mesh_type>>& local_grid )
         : FaceFlux( local_grid, std::make_index_sequence<num_space_dim>{} )
@@ -56,6 +59,25 @@ class FaceFlux
         return std::get<Dir>( _fluxes );
     }
 
+    //! Synchronize fine face fluxes onto coarse-fine interfaces (no-op when
+    //! max_level == 0).
+    void synchronize() const
+    {
+        using face_view_t = typename face_field_type<0>::view_type;
+        if constexpr ( num_space_dim == 3 )
+        {
+            std::array<face_view_t, 3> views = {
+                flux<0>().view(), flux<1>().view(), flux<2>().view() };
+            _flux_sync.synchronize( views );
+        }
+        else
+        {
+            std::array<face_view_t, 2> views = { flux<0>().view(),
+                                                 flux<1>().view() };
+            _flux_sync.synchronize( views );
+        }
+    }
+
   private:
     template <std::size_t... Dirs>
     static auto makeTupleType( std::index_sequence<Dirs...> )
@@ -70,10 +92,12 @@ class FaceFlux
         std::index_sequence<Dirs...> )
         : _fluxes( face_field_type<(int)Dirs>(
               "face_flux_" + std::to_string( Dirs ), local_grid )... )
+        , _flux_sync( *local_grid, num_components )
     {
     }
 
     tuple_type _fluxes;
+    Cabana::Grid::AdaptiveFluxSync<scalar_type, mesh_type> _flux_sync;
 };
 
 } // namespace equation

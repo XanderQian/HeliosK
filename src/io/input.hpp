@@ -4,6 +4,7 @@
 #include <array>
 #include <string>
 
+#include "amr/amr_config.hpp"
 #include "boundary/boundary_set.hpp"
 #include "config.hpp"
 #include "io/io_config.hpp"
@@ -46,6 +47,7 @@ struct SimulationInput
     int max_steps = 1000000;
 
     SiloConfig output{};
+    amr::AmrConfig amr{};
 
     SimulationInput()
     {

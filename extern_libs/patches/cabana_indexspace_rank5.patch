@@ -1,0 +1,75 @@
+diff --git a/grid/src/Cabana_Grid_IndexSpace.hpp b/grid/src/Cabana_Grid_IndexSpace.hpp
+index fc9fe60..9f085ea 100644
+--- a/grid/src/Cabana_Grid_IndexSpace.hpp
++++ b/grid/src/Cabana_Grid_IndexSpace.hpp
+@@ -360,6 +360,42 @@ createView( const IndexSpace<4>& index_space, Scalar* data )
+         index_space.extent( 2 ), index_space.extent( 3 ) );
+ }
+ 
++//---------------------------------------------------------------------------//
++/*!
++  \brief Given an index space create a view over the extent of that index space.
++  \return Uninitialized Kokkos::View
++
++  Rank-5 specialization (block-packed structured fields).
++*/
++template <class Scalar, class... Params>
++Kokkos::View<Scalar*****, Params...>
++createView( const std::string& label, const IndexSpace<5>& index_space )
++{
++    return Kokkos::View<Scalar*****, Params...>(
++        Kokkos::ViewAllocateWithoutInitializing( label ),
++        index_space.extent( 0 ), index_space.extent( 1 ),
++        index_space.extent( 2 ), index_space.extent( 3 ),
++        index_space.extent( 4 ) );
++}
++
++//---------------------------------------------------------------------------//
++/*!
++  \brief Given an index space and a data pointer create an unmanaged view over
++  the extent of that index space.
++  \return Unmanaged Kokkos::View
++
++  Rank-5 specialization (block-packed structured fields).
++*/
++template <class Scalar, class... Params>
++Kokkos::View<Scalar*****, Params..., Kokkos::MemoryUnmanaged>
++createView( const IndexSpace<5>& index_space, Scalar* data )
++{
++    return Kokkos::View<Scalar*****, Params..., Kokkos::MemoryUnmanaged>(
++        data, index_space.extent( 0 ), index_space.extent( 1 ),
++        index_space.extent( 2 ), index_space.extent( 3 ),
++        index_space.extent( 4 ) );
++}
++
+ //---------------------------------------------------------------------------//
+ /*!
+   \brief Given a view create a subview over the given index space.
+@@ -434,6 +470,27 @@ KOKKOS_INLINE_FUNCTION auto createSubview( const ViewType& view,
+                             index_space.range( 3 ) );
+ }
+ 
++//---------------------------------------------------------------------------//
++/*!
++  \brief Given a view create a subview over the given index space.
++  \return subview of the original Kokkos::View
++
++  Rank-5 specialization (block-packed structured fields).
++*/
++template <class ViewType>
++KOKKOS_INLINE_FUNCTION auto createSubview( const ViewType& view,
++                                           const IndexSpace<5>& index_space )
++    -> decltype( Kokkos::subview(
++        view, index_space.range( 0 ), index_space.range( 1 ),
++        index_space.range( 2 ), index_space.range( 3 ),
++        index_space.range( 4 ) ) )
++{
++    static_assert( 5 == ViewType::rank, "Incorrect view rank" );
++    return Kokkos::subview( view, index_space.range( 0 ),
++                            index_space.range( 1 ), index_space.range( 2 ),
++                            index_space.range( 3 ), index_space.range( 4 ) );
++}
++
+ //---------------------------------------------------------------------------//
+ /*!
+   \brief Given an N-dimensional index space append an additional dimension with

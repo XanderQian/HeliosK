@@ -2,7 +2,8 @@ build/
 extern_libs/build/
 extern_libs/downloads/
 extern_libs/install/
-extern_libs/src/
+extern_libs/src/*
+!extern_libs/src/Cabana/
 CMakeUserPresets.json
 
 # Runtime output (Silo plotfiles, VisIt artifacts)

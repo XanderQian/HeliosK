@@ -1,3 +1,5 @@
+#include <stdexcept>
+
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
@@ -5,9 +7,9 @@
 #include "field/field.hpp"
 #include "mesh/mesh.hpp"
 using heliosk::Dim;
-using heliosk::test::at3;
-using heliosk::test::kmax3;
-using heliosk::test::kmin3;
+using heliosk::test::blockAt3;
+using heliosk::test::kmaxBlock3;
+using heliosk::test::kminBlock3;
 
 using heliosk::field::Field;
 using heliosk::mesh::Mesh;
@@ -27,10 +29,8 @@ long wrapGlobal( const long g, const long n )
 } // end anonymous namespace
 
 // Degenerate periodic directions (fewer global cells than the halo width)
-// living on a single rank must be filled exactly: every ghost layer is the
-// periodic image of an owned cell. The exchanged indices wrap modulo the
-// owned extent, so the correct value at any local index is a pure function
-// of the global cell coordinates, independent of the MPI rank count.
+// living on a single block along that axis must be filled exactly: every ghost
+// layer is the periodic image of an owned cell via modulo index wrapping.
 TEST_CASE( "Halo fills degenerate periodic dimensions exactly",
            "[field][halo_wrap]" )
 {
@@ -39,35 +39,53 @@ TEST_CASE( "Halo fills degenerate periodic dimensions exactly",
     std::array<double, Dim> high;
     high.fill( 1.0 );
     std::array<int, Dim> ncells;
-    ncells.fill( 8 );
+    ncells.fill( 1 );
+    ncells[0] = 8;
+    ncells[1] = 2;
     std::array<bool, Dim> periodic;
     periodic.fill( true );
+    std::array<int, Dim> block_hint;
+    block_hint.fill( 1 );
+    block_hint[0] = 4;
+    block_hint[1] = 2;
 
-    Mesh<double, Dim> mesh( MPI_COMM_WORLD, low, high, ncells, periodic, hw );
+    Mesh<double, Dim> mesh( MPI_COMM_WORLD, low, high, ncells, periodic, hw, 0,
+                            block_hint );
     Field<double, Dim, 1> f( "u", mesh.localGrid() );
 
-    auto global_grid = mesh.globalGrid();
-    std::array<long, 3> n = { ncells[0], ncells[1], ncells[2] };
-    std::array<long, 3> offset = { global_grid->globalOffset( 0 ),
-                                   global_grid->globalOffset( 1 ),
-                                   global_grid->globalOffset( 2 ) };
+    const auto& ggrid = *mesh.globalGrid();
+    const auto& bc = mesh.blockCells();
+    std::array<long, 3> n = { ncells[0], ncells[1],
+                              ( Dim == 3 ) ? ncells[2] : 1L };
 
     // Encode the global cell coordinates of each owned cell:
     // value = 1 + gi + 10*gj + 100*gk, unique per global cell.
     auto view = f.view();
     auto own =
         f.layout()->indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
-    Kokkos::parallel_for(
-        "fill",
-        Cabana::Grid::createExecutionPolicy( own,
-                                             Kokkos::DefaultExecutionSpace() ),
-        KOKKOS_LAMBDA( const int i, const int j, const int k, const int c ) {
-            (void)c;
-            long g0 = i - hw + offset[0];
-            long g1 = j - hw + offset[1];
-            long g2 = k - hw + offset[2];
-            view( i, j, k, 0 ) = 1.0 + g0 + 10.0 * g1 + 100.0 * g2;
-        } );
+    {
+        auto h_init = Kokkos::create_mirror_view( view );
+        for ( long b = own.min( 0 ); b < own.max( 0 ); ++b )
+        {
+            const auto& blk = ggrid.localLeaf( static_cast<int>( b ) );
+            const long ox = static_cast<long>( blk.coord[0] ) * bc[0];
+            const long oy = static_cast<long>( blk.coord[1] ) * bc[1];
+            const long oz =
+                ( Dim == 3 ) ? static_cast<long>( blk.coord[2] ) * bc[2] : 0L;
+            for ( long i = own.min( 1 ); i < own.max( 1 ); ++i )
+                for ( long j = own.min( 2 ); j < own.max( 2 ); ++j )
+                    for ( long k = kminBlock3( own ); k < kmaxBlock3( own );
+                          ++k )
+                    {
+                        const long g0 = ( i - hw ) + ox;
+                        const long g1 = ( j - hw ) + oy;
+                        const long g2 = ( Dim == 3 ) ? ( ( k - hw ) + oz ) : 0L;
+                        blockAt3( h_init, b, i, j, k, 0 ) =
+                            1.0 + g0 + 10.0 * g1 + 100.0 * g2;
+                    }
+        }
+        Kokkos::deep_copy( view, h_init );
+    }
     Kokkos::fence();
 
     f.fillGhosts();
@@ -80,29 +98,36 @@ TEST_CASE( "Halo fills degenerate periodic dimensions exactly",
     auto host =
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), view );
     int bad = 0;
-    for ( long i = ghosted.min( 0 ); i < ghosted.max( 0 ); ++i )
-        for ( long j = ghosted.min( 1 ); j < ghosted.max( 1 ); ++j )
-            for ( long k = kmin3( ghosted ); k < kmax3( ghosted ); ++k )
-            {
-                long g0 =
-                    wrapGlobal( i - hw + global_grid->globalOffset( 0 ), n[0] );
-                long g1 =
-                    wrapGlobal( j - hw + global_grid->globalOffset( 1 ), n[1] );
-                long g2 =
-                    wrapGlobal( k - hw + global_grid->globalOffset( 2 ), n[2] );
-                double expect = 1.0 + g0 + 10.0 * g1 + 100.0 * g2;
-                if ( host( i, j, k, 0 ) != Catch::Approx( expect ) )
-                    ++bad;
-            }
+    for ( long b = ghosted.min( 0 ); b < ghosted.max( 0 ); ++b )
+    {
+        const auto& blk = ggrid.localLeaf( static_cast<int>( b ) );
+        const long ox = static_cast<long>( blk.coord[0] ) * bc[0];
+        const long oy = static_cast<long>( blk.coord[1] ) * bc[1];
+        const long oz =
+            ( Dim == 3 ) ? static_cast<long>( blk.coord[2] ) * bc[2] : 0L;
+        for ( long i = ghosted.min( 1 ); i < ghosted.max( 1 ); ++i )
+            for ( long j = ghosted.min( 2 ); j < ghosted.max( 2 ); ++j )
+                for ( long k = kminBlock3( ghosted ); k < kmaxBlock3( ghosted );
+                      ++k )
+                {
+                    const long g0 = wrapGlobal( ( i - hw ) + ox, n[0] );
+                    const long g1 = wrapGlobal( ( j - hw ) + oy, n[1] );
+                    const long g2 =
+                        ( Dim == 3 ) ? wrapGlobal( ( k - hw ) + oz, n[2] ) : 0L;
+                    const double expect = 1.0 + g0 + 10.0 * g1 + 100.0 * g2;
+                    if ( blockAt3( host, b, i, j, k, 0 ) !=
+                         Catch::Approx( expect ) )
+                    {
+                        ++bad;
+                    }
+                }
+    }
     REQUIRE( bad == 0 );
 }
 
-// A dimension decomposed over multiple ranks cannot source ghost data
-// deeper than the neighbor block is wide. Constructing a halo whose width
-// exceeds the narrowest per-rank block must fail loudly instead of
-// silently exchanging stale memory.
-TEST_CASE( "Halo construction rejects decomposed dimensions narrower than "
-           "the halo width",
+// Splitting an axis into multiple blocks whose width is smaller than halo_width
+// must fail loudly rather than silently corrupting neighbor stencils.
+TEST_CASE( "Mesh rejects multi-block split on axis narrower than halo width",
            "[field][halo_wrap]" )
 {
     constexpr int hw = 3;
@@ -110,27 +135,16 @@ TEST_CASE( "Halo construction rejects decomposed dimensions narrower than "
     std::array<double, Dim> high;
     high.fill( 1.0 );
     std::array<int, Dim> ncells;
-    ncells.fill( 8 );
+    ncells.fill( 1 );
+    ncells[0] = 8;
+    ncells[1] = 2;
     std::array<bool, Dim> periodic;
     periodic.fill( true );
+    std::array<int, Dim> block_hint;
+    block_hint.fill( 1 );
+    block_hint[0] = 8;
 
-    // Pin x and z so every rank lands in the y direction: with two or more
-    // ranks each block is a single cell wide in y, narrower than hw = 3.
-    Cabana::Grid::DimBlockPartitioner<3> partitioner( 0, 2 );
-    Mesh<double, Dim> mesh( MPI_COMM_WORLD, low, high, ncells, periodic, hw,
-                          partitioner );
-    Field<double, Dim, 1> f( "u", mesh.localGrid() );
-
-    int size = 1;
-    MPI_Comm_size( MPI_COMM_WORLD, &size );
-    if ( size > 1 )
-    {
-        REQUIRE_THROWS_AS( f.fillGhosts(), std::runtime_error );
-    }
-    else
-    {
-        // A single rank owns the whole periodic direction: the modulo wrap
-        // makes any width exact, so construction must succeed.
-        REQUIRE_NOTHROW( f.fillGhosts() );
-    }
+    REQUIRE_THROWS_AS( ( Mesh<double, Dim>( MPI_COMM_WORLD, low, high, ncells,
+                                            periodic, hw, 0, block_hint ) ),
+                       std::runtime_error );
 }

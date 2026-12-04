@@ -1,0 +1,34 @@
+case: sod
+
+mesh:
+  low: [0.0, 0.0, 0.0]
+  high: [1.0, 1.0, 1.0]
+  ncells: [64, 1, 1]
+  periodic: [false, true, true]
+
+eos:
+  gamma: 1.4
+
+boundary:
+  lo: [zero_gradient, periodic, periodic]
+  hi: [zero_gradient, periodic, periodic]
+
+time:
+  cfl: 0.4
+  max_time: 0.2
+  max_steps: 100000
+
+amr:
+  enable: true
+  max_level: 3
+  block_cells: [8, 1, 1]
+  regrid_interval: 4
+  refine_threshold: 0.12
+  derefine_threshold: 0.03
+  safety_zone: 1
+
+output:
+  dir: output/sod_amr_l3
+  prefix: plt
+  plot_interval: 100
+  num_groups: 1

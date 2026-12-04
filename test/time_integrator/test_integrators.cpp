@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 
 #include <catch2/catch_approx.hpp>
@@ -13,9 +14,9 @@ using heliosk::Dim;
 using heliosk::Scalar;
 using heliosk::field::Field;
 using heliosk::mesh::Mesh;
-using heliosk::test::at3;
-using heliosk::test::kmax3;
-using heliosk::test::kmin3;
+using heliosk::test::blockAt3;
+using heliosk::test::kmaxBlock3;
+using heliosk::test::kminBlock3;
 using heliosk::time_integrator::ExplicitEuler;
 using heliosk::time_integrator::SSPRK3;
 
@@ -29,11 +30,14 @@ Scalar solveDecay( const int nsteps )
     std::array<Scalar, Dim> high;
     high.fill( 1.0 );
     std::array<int, Dim> ncells;
-    ncells.fill( 4 );
+    ncells.fill( 8 );
     std::array<bool, Dim> periodic;
     periodic.fill( true );
+    std::array<int, Dim> block_hint;
+    block_hint.fill( 4 );
 
-    Mesh<Scalar, Dim> mesh( MPI_COMM_WORLD, low, high, ncells, periodic, 1 );
+    Mesh<Scalar, Dim> mesh( MPI_COMM_WORLD, low, high, ncells, periodic, 1, 0,
+                            block_hint );
     using FieldT = Field<Scalar, Dim, 1>;
     FieldT u( "u", mesh.localGrid() );
     FieldT stage( "stage", mesh.localGrid() );
@@ -43,16 +47,19 @@ Scalar solveDecay( const int nsteps )
     auto uv = u.view();
     {
         auto host = Kokkos::create_mirror_view( uv );
-        for ( long i = own.min( 0 ); i < own.max( 0 ); ++i )
-            for ( long j = own.min( 1 ); j < own.max( 1 ); ++j )
-                for ( long k = kmin3( own ); k < kmax3( own ); ++k )
-                    for ( int c = 0; c < 1; ++c )
-                        at3( host, i, j, k, c ) = 1.0;
+        for ( long b = own.min( 0 ); b < own.max( 0 ); ++b )
+            for ( long i = own.min( 1 ); i < own.max( 1 ); ++i )
+                for ( long j = own.min( 2 ); j < own.max( 2 ); ++j )
+                    for ( long k = kminBlock3( own ); k < kmaxBlock3( own );
+                          ++k )
+                        blockAt3( host, b, i, j, k, 0 ) = 1.0;
         Kokkos::deep_copy( uv, host );
     }
 
     auto decay_rhs = [own]( auto& state_in, auto& rhs_out, Scalar )
     {
+        if ( own.size() == 0 )
+            return;
         auto sv = state_in.view();
         auto rv = rhs_out.view();
         if constexpr ( Dim == 3 )
@@ -61,9 +68,9 @@ Scalar solveDecay( const int nsteps )
                 "decay_rhs",
                 Cabana::Grid::createExecutionPolicy(
                     own, Kokkos::DefaultExecutionSpace() ),
-                KOKKOS_LAMBDA( const int i, const int j, const int k,
-                               const int c ) {
-                    rv( i, j, k, c ) = -sv( i, j, k, c );
+                KOKKOS_LAMBDA( const int b, const int i, const int j,
+                               const int k, const int c ) {
+                    rv( b, i, j, k, c ) = -sv( b, i, j, k, c );
                 } );
         }
         else
@@ -72,8 +79,9 @@ Scalar solveDecay( const int nsteps )
                 "decay_rhs",
                 Cabana::Grid::createExecutionPolicy(
                     own, Kokkos::DefaultExecutionSpace() ),
-                KOKKOS_LAMBDA( const int i, const int j, const int c ) {
-                    rv( i, j, c ) = -sv( i, j, c );
+                KOKKOS_LAMBDA( const int b, const int i, const int j,
+                               const int c ) {
+                    rv( b, i, j, c ) = -sv( b, i, j, c );
                 } );
         }
     };
@@ -90,8 +98,19 @@ Scalar solveDecay( const int nsteps )
     auto host =
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), u.view() );
     const Scalar exact = std::exp( -1.0 );
-    return std::abs( at3( host, own.min( 0 ), own.min( 1 ), kmin3( own ), 0 ) -
-                     exact );
+    Scalar local_err = 0.0;
+    for ( long b = own.min( 0 ); b < own.max( 0 ); ++b )
+        for ( long i = own.min( 1 ); i < own.max( 1 ); ++i )
+            for ( long j = own.min( 2 ); j < own.max( 2 ); ++j )
+                for ( long k = kminBlock3( own ); k < kmaxBlock3( own ); ++k )
+                    local_err = std::max(
+                        local_err,
+                        std::abs( blockAt3( host, b, i, j, k, 0 ) - exact ) );
+
+    Scalar global_err = 0.0;
+    MPI_Allreduce( &local_err, &global_err, 1, MPI_DOUBLE, MPI_MAX,
+                   MPI_COMM_WORLD );
+    return global_err;
 }
 } // namespace
 

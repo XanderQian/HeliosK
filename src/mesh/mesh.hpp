@@ -4,8 +4,13 @@
 #include <array>
 #include <cstddef>
 #include <memory>
+#include <stdexcept>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 #include <Cabana_Grid.hpp>
+#include <Kokkos_Core.hpp>
 #include <mpi.h>
 
 namespace heliosk
@@ -16,28 +21,26 @@ namespace mesh
 //---------------------------------------------------------------------------//
 /*!
   \file mesh.hpp
-  \brief Structured mesh block: geometry, decomposition, and local grid.
+  \brief Block-based octree/quadtree structured mesh wrapper.
 
-  Wraps the three Cabana::Grid infrastructure layers as one object:
+  Wraps Cabana::Grid's AdaptiveMesh hierarchy:
 
-    1. GlobalMesh - the physical geometry: domain extents and cell counts;
-    2. GlobalGrid - the MPI decomposition of that mesh over ranks;
-    3. LocalGrid  - this rank's block, sized with the ghost (halo) layer.
+    1. GlobalMesh<AdaptiveMesh> - domain bounds, block tiling, refinement ratio;
+    2. GlobalGrid<AdaptiveMesh> - 2:1-balanced Morton octree & MPI ownership;
+    3. LocalGrid<AdaptiveMesh>  - local leaf block index spaces and geometry.
 
-  The object is deliberately thin: it builds the chain once at simulation
-  setup and then hands out access. Its essential product is localGrid(),
-  which every Field of the simulation is constructed from, so that all
-  fields share one decomposition and one ghost geometry.
-
-  Physics is absent here as it is in Field: boundary conditions, mesh
-  metrics, and coordinate transformations belong to higher layers.
+  Whether max_level == 0 (single-level tiled blocks) or max_level > 0 (adaptive
+  multi-level hierarchy), the solver consumes one unified multi-block layout
+  and caches per-block device geometry views on construction and after adapt().
 */
 template <class Scalar, std::size_t NumDim,
-          class MeshType = Cabana::Grid::UniformMesh<Scalar, NumDim>>
+          class MeshType = Cabana::Grid::AdaptiveMesh<Scalar, NumDim>>
 class Mesh
 {
     static_assert( NumDim == 2 || NumDim == 3,
                    "Mesh: only 2D and 3D are supported" );
+    static_assert( Cabana::Grid::isAdaptiveMesh<MeshType>::value,
+                   "Mesh: requires Cabana::Grid::AdaptiveMesh" );
 
   public:
     using scalar_type = Scalar;
@@ -48,92 +51,274 @@ class Mesh
     using global_mesh_type = Cabana::Grid::GlobalMesh<MeshType>;
     using global_grid_type = Cabana::Grid::GlobalGrid<MeshType>;
     using local_grid_type = Cabana::Grid::LocalGrid<MeshType>;
+    using block_shape_type = Cabana::Grid::AdaptiveBlockShape<NumDim>;
+    using block_id_type = Cabana::Grid::AdaptiveBlockId<NumDim>;
+    using default_memory_space = Kokkos::DefaultExecutionSpace::memory_space;
+
+    static constexpr std::array<bool, NumDim> defaultRefineDim() noexcept
+    {
+        std::array<bool, NumDim> a{};
+        a.fill( true );
+        return a;
+    }
 
     //-----------------------------------------------------------------------//
     /*!
-      \brief Build the full mesh chain in one step.
+      \brief Construct an adaptive multi-block mesh chain.
 
-      \param comm        MPI communicator over which the mesh is decomposed.
-      \param low_corner  Physical coordinates of the domain low corner.
-      \param high_corner Physical coordinates of the domain high corner.
-      \param num_cells   Number of cells in each dimension (global).
-      \param periodic    Periodicity of each logical dimension. Non-periodic
-                         dimensions get no cross-rank wraparound; their
-                         physical boundary conditions are the solver layer's
-                         business, not this module's.
-      \param halo_width  Number of ghost cell layers. Sized by the widest
-                         stencil of the numerical scheme (e.g. 1 for
-                         second-order central, 2 for MUSCL, 3 for WENO5).
-      \param partitioner Block partitioner. Defaults to Cabana's dimension-
-                         balanced partitioning. For shape-aware resolution
-                         (thin dimensions pinned to a single rank) build a
-                         partitioner with mesh::makeBlockPartitioner from
-                         partitioner.hpp instead.
+      \param comm             MPI communicator over which blocks are
+      partitioned.
+      \param low_corner       Physical coordinates of the domain low corner.
+      \param high_corner      Physical coordinates of the domain high corner.
+      \param num_cells        Root-level global cell count in each dimension.
+      \param periodic         Periodicity of each spatial dimension.
+      \param halo_width       Number of ghost cell layers per block face.
+      \param max_level        Maximum refinement depth (0 = uniform blocks).
+      \param block_cells_hint Optional per-axis block size (0 = auto tile).
+      \param refine_dim       Per-axis permission to refine by 2x per level.
     */
     Mesh( MPI_Comm comm, const std::array<Scalar, NumDim>& low_corner,
           const std::array<Scalar, NumDim>& high_corner,
           const std::array<int, NumDim>& num_cells,
           const std::array<bool, NumDim>& periodic, const int halo_width,
-          const Cabana::Grid::BlockPartitioner<NumDim>& partitioner =
-              Cabana::Grid::DimBlockPartitioner<NumDim>() )
-        : _global_mesh( Cabana::Grid::createUniformGlobalMesh(
-              low_corner, high_corner, num_cells ) )
-        , _global_grid( Cabana::Grid::createGlobalGrid(
-              comm, _global_mesh, periodic, partitioner ) )
-        , _local_grid(
-              Cabana::Grid::createLocalGrid( _global_grid, halo_width ) )
+          const int max_level = 0,
+          const std::array<int, NumDim>& block_cells_hint = {},
+          const std::array<bool, NumDim>& refine_dim = defaultRefineDim() )
     {
+        const auto shape = Cabana::Grid::resolveAdaptiveBlockShape<NumDim>(
+            num_cells, halo_width, max_level, block_cells_hint, refine_dim );
+        _global_mesh = Cabana::Grid::createAdaptiveGlobalMesh(
+            low_corner, high_corner, shape, max_level );
+        _global_grid = Cabana::Grid::createAdaptiveGlobalGrid(
+            comm, _global_mesh, periodic );
+        _local_grid = Cabana::Grid::createLocalGrid( _global_grid, halo_width );
+        cacheDeviceGeometry();
+    }
+
+    //! Wrap an existing Cabana::Grid::LocalGrid<AdaptiveMesh>.
+    explicit Mesh( std::shared_ptr<local_grid_type> local_grid )
+        : _local_grid( std::move( local_grid ) )
+    {
+        if ( !_local_grid )
+        {
+            throw std::invalid_argument( "Mesh: local_grid must not be null" );
+        }
+        _global_grid = _local_grid->globalGridPtr();
+        _global_mesh = _global_grid->globalMeshPtr();
+        cacheDeviceGeometry();
     }
 
     //-----------------------------------------------------------------------//
-    //! The decomposed local mesh block. This is the object every Field is
-    //! constructed from.
     std::shared_ptr<local_grid_type> localGrid() const { return _local_grid; }
 
-    //! The global decomposition, for rank-neighbor and global-index queries.
     std::shared_ptr<global_grid_type> globalGrid() const
     {
         return _global_grid;
     }
 
-    //! The physical mesh geometry, for cell sizes and coordinates.
     std::shared_ptr<global_mesh_type> globalMesh() const
     {
         return _global_mesh;
     }
 
-    //! Number of ghost cell layers.
     int haloWidth() const { return _local_grid->haloCellWidth(); }
+    int numLocalBlocks() const { return _local_grid->numLocalBlocks(); }
+    int numGlobalBlocks() const { return _global_grid->numGlobalLeaves(); }
+    int maxLevel() const { return _global_grid->maxLevel(); }
 
-    //! Uniform cell size in spatial dimension dim.
+    const block_shape_type& blockShape() const { return _global_grid->shape(); }
+
+    const std::array<int, NumDim>& blockCells() const
+    {
+        return _local_grid->blockCells();
+    }
+
+    //! Root-level cell size along spatial dimension dim.
     Scalar cellSize( const std::size_t dim ) const
     {
         return _global_mesh->cellSize( dim );
     }
 
-    //! Inverse cell sizes 1/dx in every spatial dimension.
-    Kokkos::Array<Scalar, NumDim> invCellSizes() const
+    //! Cell size along spatial dimension dim at refinement level.
+    Scalar cellSize( const int level, const std::size_t dim ) const
     {
-        Kokkos::Array<Scalar, NumDim> inv_dx;
-        for ( std::size_t d = 0; d < NumDim; ++d )
-            inv_dx[d] = Scalar( 1.0 ) / _global_mesh->cellSize( d );
-        return inv_dx;
+        return _global_mesh->cellSize( level, dim );
     }
 
-    //! Whether this rank touches the physical domain boundary on (dim, side)
-    //! with side 0 = low, 1 = high. Periodic dimensions return false because
-    //! wraparound neighbors handle them via fillGhosts().
-    bool isPhysicalBoundary( const int dim, const int side ) const
+    //! Cached device view (numLocalBlocks, NumDim) of 1/dx per local block.
+    template <class MemorySpace = default_memory_space>
+    Kokkos::View<Scalar**, Kokkos::LayoutRight, MemorySpace>
+    blockInvCellSizes() const
     {
-        std::array<int, NumDim> off{};
-        off[dim] = ( side == 0 ) ? -1 : 1;
-        return _local_grid->neighborRank( off ) == -1;
+        if constexpr ( std::is_same_v<MemorySpace, default_memory_space> )
+        {
+            return _block_inv_dx;
+        }
+        else
+        {
+            Kokkos::View<Scalar**, Kokkos::LayoutRight, MemorySpace> out(
+                "mesh_block_inv_dx", _block_inv_dx.extent( 0 ), NumDim );
+            Kokkos::deep_copy( out, _block_inv_dx );
+            return out;
+        }
+    }
+
+    //! Cached device view (numLocalBlocks, NumDim) of dx per local block.
+    template <class MemorySpace = default_memory_space>
+    Kokkos::View<Scalar**, Kokkos::LayoutRight, MemorySpace>
+    blockCellSizes() const
+    {
+        if constexpr ( std::is_same_v<MemorySpace, default_memory_space> )
+        {
+            return _block_dx;
+        }
+        else
+        {
+            Kokkos::View<Scalar**, Kokkos::LayoutRight, MemorySpace> out(
+                "mesh_block_dx", _block_dx.extent( 0 ), NumDim );
+            Kokkos::deep_copy( out, _block_dx );
+            return out;
+        }
+    }
+
+    //! Cached device view (numLocalBlocks, NumDim) of block low corners.
+    template <class MemorySpace = default_memory_space>
+    Kokkos::View<Scalar**, Kokkos::LayoutRight, MemorySpace>
+    blockLowCorners() const
+    {
+        if constexpr ( std::is_same_v<MemorySpace, default_memory_space> )
+        {
+            return _block_low_corner;
+        }
+        else
+        {
+            Kokkos::View<Scalar**, Kokkos::LayoutRight, MemorySpace> out(
+                "mesh_block_x0", _block_low_corner.extent( 0 ), NumDim );
+            Kokkos::deep_copy( out, _block_low_corner );
+            return out;
+        }
+    }
+
+    //! Cached device view (numLocalBlocks) of leaf refinement levels.
+    template <class MemorySpace = default_memory_space>
+    Kokkos::View<int*, MemorySpace> blockLevels() const
+    {
+        if constexpr ( std::is_same_v<MemorySpace, default_memory_space> )
+        {
+            return _block_levels;
+        }
+        else
+        {
+            Kokkos::View<int*, MemorySpace> out( "mesh_block_levels",
+                                                 _block_levels.extent( 0 ) );
+            Kokkos::deep_copy( out, _block_levels );
+            return out;
+        }
+    }
+
+    //! Cached device mask (numLocalBlocks, 2*NumDim) for physical boundaries.
+    template <class MemorySpace = default_memory_space>
+    Kokkos::View<int**, Kokkos::LayoutRight, MemorySpace>
+    physicalBoundaryMasks() const
+    {
+        if constexpr ( std::is_same_v<MemorySpace, default_memory_space> )
+        {
+            return _phys_bc_masks;
+        }
+        else
+        {
+            Kokkos::View<int**, Kokkos::LayoutRight, MemorySpace> out(
+                "mesh_phys_bc_masks", _phys_bc_masks.extent( 0 ), 2 * NumDim );
+            Kokkos::deep_copy( out, _phys_bc_masks );
+            return out;
+        }
+    }
+
+    //! Whether any local block on this rank touches physical boundary (dim,
+    //! side).
+    bool hasPhysicalBoundary( const int dim, const int side ) const
+    {
+        return _has_phys_bc[2 * dim + side];
+    }
+
+    //-----------------------------------------------------------------------//
+    /*!
+      \brief Adapt the octree topology using per-local-block refinement flags.
+
+      Replaces globalGrid() and localGrid() atomically if topology changed,
+      leaving any previously fetched localGrid() shared_ptr intact for state
+      transfer.
+    */
+    bool adapt( const std::vector<Cabana::Grid::RefineFlag>& local_flags,
+                const int safety_zone = 1 )
+    {
+        auto next_ggrid = std::make_shared<global_grid_type>( *_global_grid );
+        if ( !next_ggrid->adapt( local_flags, safety_zone ) )
+            return false;
+
+        _global_grid = std::move( next_ggrid );
+        _local_grid = Cabana::Grid::createLocalGrid(
+            _global_grid, _local_grid->haloCellWidth() );
+        cacheDeviceGeometry();
+        return true;
     }
 
   private:
+    void cacheDeviceGeometry()
+    {
+        _block_inv_dx =
+            _local_grid->template blockInvCellSizes<default_memory_space>();
+        _block_dx =
+            _local_grid->template blockCellSizes<default_memory_space>();
+        _block_low_corner =
+            _local_grid->template blockLowCorners<default_memory_space>();
+
+        const int nlocal = _global_grid->numLocalLeaves();
+        _block_levels = Kokkos::View<int*, default_memory_space>(
+            "mesh_block_levels", nlocal );
+        _phys_bc_masks =
+            Kokkos::View<int**, Kokkos::LayoutRight, default_memory_space>(
+                "mesh_phys_bc_masks", nlocal, 2 * NumDim );
+
+        auto h_levels = Kokkos::create_mirror_view( _block_levels );
+        auto h_masks = Kokkos::create_mirror_view( _phys_bc_masks );
+        _has_phys_bc.fill( false );
+
+        for ( int b = 0; b < nlocal; ++b )
+        {
+            const auto& blk = _global_grid->localLeaf( b );
+            h_levels( b ) = blk.level;
+            for ( int d = 0; d < static_cast<int>( NumDim ); ++d )
+            {
+                for ( int side = 0; side < 2; ++side )
+                {
+                    const int f = 2 * d + side;
+                    const bool touches =
+                        _global_grid->isPhysicalBoundary( blk, d, side );
+                    h_masks( b, f ) = touches ? 1 : 0;
+                    if ( touches )
+                        _has_phys_bc[f] = true;
+                }
+            }
+        }
+
+        Kokkos::deep_copy( _block_levels, h_levels );
+        Kokkos::deep_copy( _phys_bc_masks, h_masks );
+    }
+
     std::shared_ptr<global_mesh_type> _global_mesh;
     std::shared_ptr<global_grid_type> _global_grid;
     std::shared_ptr<local_grid_type> _local_grid;
+
+    Kokkos::View<Scalar**, Kokkos::LayoutRight, default_memory_space>
+        _block_inv_dx;
+    Kokkos::View<Scalar**, Kokkos::LayoutRight, default_memory_space> _block_dx;
+    Kokkos::View<Scalar**, Kokkos::LayoutRight, default_memory_space>
+        _block_low_corner;
+    Kokkos::View<int*, default_memory_space> _block_levels;
+    Kokkos::View<int**, Kokkos::LayoutRight, default_memory_space>
+        _phys_bc_masks;
+    std::array<bool, 2 * NumDim> _has_phys_bc{};
 };
 
 } // namespace mesh

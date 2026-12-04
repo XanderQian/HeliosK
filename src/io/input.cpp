@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include <Cabana_Grid.hpp>
 #include <yaml-cpp/yaml.h>
 
 #include "case/case_registry.hpp"
@@ -275,6 +276,91 @@ SimulationInput parseNode( const YAML::Node& root )
         throw std::runtime_error(
             "Enabled plot output requires non-empty output.dir and "
             "output.prefix" );
+    }
+
+    // 7. Optional octree block-based AMR configuration (disabled by default).
+    if ( const YAML::Node amr_node = root["amr"] )
+    {
+        if ( amr_node.IsScalar() )
+        {
+            cfg.amr.enabled = amr_node.as<bool>();
+        }
+        else if ( amr_node.IsMap() )
+        {
+            if ( amr_node["enable"] )
+                cfg.amr.enabled = amr_node["enable"].as<bool>();
+            else if ( amr_node["enabled"] )
+                cfg.amr.enabled = amr_node["enabled"].as<bool>();
+
+            if ( amr_node["max_level"] )
+                cfg.amr.max_level = amr_node["max_level"].as<int>();
+            if ( amr_node["block_cells"] )
+            {
+                readFixedSequence( amr_node["block_cells"], "amr.block_cells",
+                                   cfg.amr.block_cells );
+            }
+            if ( amr_node["refine_dim"] )
+            {
+                readFixedSequence( amr_node["refine_dim"], "amr.refine_dim",
+                                   cfg.amr.refine_dim );
+            }
+            if ( amr_node["regrid_interval"] )
+            {
+                cfg.amr.regrid_interval = amr_node["regrid_interval"].as<int>();
+            }
+            if ( amr_node["refine_threshold"] )
+            {
+                cfg.amr.refine_threshold =
+                    amr_node["refine_threshold"].as<Scalar>();
+            }
+            if ( amr_node["derefine_threshold"] )
+            {
+                cfg.amr.derefine_threshold =
+                    amr_node["derefine_threshold"].as<Scalar>();
+            }
+            if ( amr_node["lohner_eps"] )
+                cfg.amr.lohner_eps = amr_node["lohner_eps"].as<Scalar>();
+            if ( amr_node["safety_zone"] )
+                cfg.amr.safety_zone = amr_node["safety_zone"].as<int>();
+        }
+        else
+        {
+            throw std::runtime_error(
+                "YAML key 'amr' must be a boolean or a mapping" );
+        }
+    }
+
+    if ( cfg.amr.enabled )
+    {
+        if ( cfg.amr.regrid_interval < 0 )
+        {
+            throw std::runtime_error(
+                "amr.regrid_interval must be non-negative" );
+        }
+        if ( cfg.amr.safety_zone < 0 )
+            throw std::runtime_error( "amr.safety_zone must be non-negative" );
+        if ( !( std::isfinite( cfg.amr.refine_threshold ) &&
+                cfg.amr.refine_threshold > Scalar( 0.0 ) &&
+                cfg.amr.refine_threshold < Scalar( 1.0 ) ) )
+        {
+            throw std::runtime_error(
+                "amr.refine_threshold must lie in (0, 1)" );
+        }
+        if ( !( std::isfinite( cfg.amr.derefine_threshold ) &&
+                cfg.amr.derefine_threshold >= Scalar( 0.0 ) &&
+                cfg.amr.derefine_threshold <= cfg.amr.refine_threshold ) )
+        {
+            throw std::runtime_error(
+                "amr.derefine_threshold must lie in [0, refine_threshold]" );
+        }
+        if ( !( std::isfinite( cfg.amr.lohner_eps ) &&
+                cfg.amr.lohner_eps > Scalar( 0.0 ) ) )
+        {
+            throw std::runtime_error( "amr.lohner_eps must be positive" );
+        }
+        (void)Cabana::Grid::resolveAdaptiveBlockShape<Dim>(
+            cfg.num_cells, ReconstructorType::requiredNumGhost(),
+            cfg.amr.max_level, cfg.amr.block_cells, cfg.amr.refine_dim );
     }
 
     return cfg;

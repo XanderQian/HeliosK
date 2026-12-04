@@ -18,9 +18,9 @@ using heliosk::boundary::BoundarySet;
 using heliosk::boundary::Type;
 using heliosk::mesh::Mesh;
 using heliosk::run::Solver;
-using heliosk::test::at3;
-using heliosk::test::kmax3;
-using heliosk::test::kmin3;
+using heliosk::test::blockAt3;
+using heliosk::test::kmaxBlock3;
+using heliosk::test::kminBlock3;
 
 TEST_CASE( "HyperbolicCFL matches analytical wave rate", "[run][cfl]" )
 {
@@ -37,8 +37,8 @@ TEST_CASE( "HyperbolicCFL matches analytical wave rate", "[run][cfl]" )
                             ReconstructorType::requiredNumGhost() );
     Solver solver( mesh, params );
 
-    // rho = 1.4, p = 1.0 => c = 1.0; u = (1, 0, 0), dx = 0.1.
-    // sigma = (|1|+1)/0.1 + (0+1)/0.1 + (0+1)/0.1 = 40 => dt(cfl=0.4) = 0.01.
+    // rho = 1.4, p = 1.0 => c = 1.0; u = (1, 0[, 0]), dx = 0.1.
+    // sigma = (|1|+1)/0.1 + (Dim-1)*(0+1)/0.1 = (Dim+1)*10.
     Scalar P[ModelType::PIdx::nprim]{};
     P[ModelType::PIdx::rho] = 1.4;
     P[ModelType::PIdx::u] = 1.0;
@@ -54,16 +54,20 @@ TEST_CASE( "HyperbolicCFL matches analytical wave rate", "[run][cfl]" )
     auto uv = solver.state().view();
     {
         auto host = Kokkos::create_mirror_view( uv );
-        for ( long i = own.min( 0 ); i < own.max( 0 ); ++i )
-            for ( long j = own.min( 1 ); j < own.max( 1 ); ++j )
-                for ( long k = kmin3( own ); k < kmax3( own ); ++k )
-                    for ( int c = 0; c < ModelType::CIdx::ncons; ++c )
-                        at3( host, i, j, k, c ) = c_init[c];
+        for ( long b = own.min( 0 ); b < own.max( 0 ); ++b )
+            for ( long i = own.min( 1 ); i < own.max( 1 ); ++i )
+                for ( long j = own.min( 2 ); j < own.max( 2 ); ++j )
+                    for ( long k = kminBlock3( own ); k < kmaxBlock3( own );
+                          ++k )
+                        for ( int c = 0; c < ModelType::CIdx::ncons; ++c )
+                            blockAt3( host, b, i, j, k, c ) = c_init[c];
         Kokkos::deep_copy( uv, host );
     }
     Kokkos::fence();
 
-    REQUIRE( solver.computeDt( 0.4 ) == Catch::Approx( 0.01 ) );
+    const Scalar expected_dt =
+        0.4 / ( static_cast<Scalar>( Dim + 1 ) * Scalar( 10.0 ) );
+    REQUIRE( solver.computeDt( 0.4 ) == Catch::Approx( expected_dt ) );
 }
 
 TEST_CASE(
@@ -74,17 +78,22 @@ TEST_CASE(
     std::array<Scalar, Dim> low{};
     std::array<Scalar, Dim> high;
     high.fill( 1.0 );
-    std::array<int, Dim> ncells;
+    std::array<int, Dim> ncells, block_hint;
     const int nc3[3] = { 32, 4, 4 };
+    const int bh3[3] = { 8, 4, 4 };
     for ( std::size_t d = 0; d < Dim; ++d )
+    {
         ncells[d] = nc3[d];
+        block_hint[d] = bh3[d];
+    }
     std::array<bool, Dim> periodic;
     const bool pd3[3] = { false, true, true };
     for ( std::size_t d = 0; d < Dim; ++d )
         periodic[d] = pd3[d];
 
     Mesh<Scalar, Dim> mesh( MPI_COMM_WORLD, low, high, ncells, periodic,
-                            ReconstructorType::requiredNumGhost() );
+                            ReconstructorType::requiredNumGhost(), 0,
+                            block_hint );
 
     BoundarySet<ModelType> bc;
     bc.setFace( 0, 0, Type::Symmetry );
@@ -94,64 +103,54 @@ TEST_CASE(
 
     auto own_cells = mesh.localGrid()->indexSpace(
         Cabana::Grid::Own(), Cabana::Grid::Cell(), Cabana::Grid::Local() );
-    auto global_cells = mesh.localGrid()->indexSpace(
-        Cabana::Grid::Own(), Cabana::Grid::Cell(), Cabana::Grid::Global() );
-    const long off_i = global_cells.min( 0 ) - own_cells.min( 0 );
-    const Scalar dx = mesh.cellSize( 0 );
+    const auto& ggrid = *mesh.globalGrid();
+    const int ng = mesh.haloWidth();
 
     auto uv = solver.state().view();
     {
         auto host = Kokkos::create_mirror_view( uv );
-        for ( long i = own_cells.min( 0 ); i < own_cells.max( 0 ); ++i )
-            for ( long j = own_cells.min( 1 ); j < own_cells.max( 1 ); ++j )
-                for ( long k = kmin3( own_cells ); k < kmax3( own_cells ); ++k )
-                {
-                    const Scalar x = ( ( i + off_i ) + 0.5 ) * dx;
-                    Scalar P[ModelType::PIdx::nprim]{};
-                    if ( x < 0.5 )
+        for ( long b = own_cells.min( 0 ); b < own_cells.max( 0 ); ++b )
+        {
+            const auto& blk = ggrid.localLeaf( static_cast<int>( b ) );
+            const auto x0 = ggrid.blockLowCorner( blk );
+            const Scalar dx = ggrid.cellSize( blk.level, 0 );
+            for ( long i = own_cells.min( 1 ); i < own_cells.max( 1 ); ++i )
+                for ( long j = own_cells.min( 2 ); j < own_cells.max( 2 ); ++j )
+                    for ( long k = kminBlock3( own_cells );
+                          k < kmaxBlock3( own_cells ); ++k )
                     {
-                        P[ModelType::PIdx::rho] = 1.0;
-                        P[ModelType::PIdx::p] = 1.0;
+                        const Scalar x = x0[0] + ( ( i - ng ) + 0.5 ) * dx;
+                        Scalar P[ModelType::PIdx::nprim]{};
+                        if ( x < 0.5 )
+                        {
+                            P[ModelType::PIdx::rho] = 1.0;
+                            P[ModelType::PIdx::p] = 1.0;
+                        }
+                        else
+                        {
+                            P[ModelType::PIdx::rho] = 0.125;
+                            P[ModelType::PIdx::p] = 0.1;
+                        }
+                        Scalar C[ModelType::CIdx::ncons];
+                        ModelType::primToCons( P, C, params );
+                        for ( int m = 0; m < ModelType::CIdx::ncons; ++m )
+                            blockAt3( host, b, i, j, k, m ) = C[m];
                     }
-                    else
-                    {
-                        P[ModelType::PIdx::rho] = 0.125;
-                        P[ModelType::PIdx::p] = 0.1;
-                    }
-                    Scalar C[ModelType::CIdx::ncons];
-                    ModelType::primToCons( P, C, params );
-                    for ( int m = 0; m < ModelType::CIdx::ncons; ++m )
-                        at3( host, i, j, k, m ) = C[m];
-                }
+        }
         Kokkos::deep_copy( uv, host );
     }
     Kokkos::fence();
 
-    auto sumConserved = [&]()
-    {
-        auto own = solver.state().indexSpace( Cabana::Grid::Own(),
-                                              Cabana::Grid::Local() );
-        auto h = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                      solver.state().view() );
-        std::array<Scalar, ModelType::CIdx::ncons> loc{}, glob{};
-        for ( long i = own.min( 0 ); i < own.max( 0 ); ++i )
-            for ( long j = own.min( 1 ); j < own.max( 1 ); ++j )
-                for ( long k = kmin3( own ); k < kmax3( own ); ++k )
-                    for ( int m = 0; m < ModelType::CIdx::ncons; ++m )
-                        loc[m] += at3( h, i, j, k, m );
-        MPI_Allreduce( loc.data(), glob.data(), ModelType::CIdx::ncons,
-                       MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );
-        return glob;
-    };
+    const auto total0 = heliosk::test::conservedVolumeIntegral<ModelType>(
+        solver.mesh(), solver.state() );
 
-    const auto total0 = sumConserved();
-
-    solver.advanceTo( 0.1, 0.3 );
+    solver.evolve( 0.1, 0.3 );
 
     REQUIRE( solver.time() == Catch::Approx( 0.1 ) );
     REQUIRE( solver.stepCount() > 0 );
 
-    const auto total1 = sumConserved();
+    const auto total1 = heliosk::test::conservedVolumeIntegral<ModelType>(
+        solver.mesh(), solver.state() );
     REQUIRE( total1[ModelType::CIdx::rho] ==
              Catch::Approx( total0[ModelType::CIdx::rho] ).epsilon( 1e-12 ) );
     REQUIRE( total1[ModelType::CIdx::E] ==
@@ -162,22 +161,29 @@ TEST_CASE(
                                                   solver.state().view() );
     Scalar local_max_right_rho = 0.0;
     int non_positive = 0;
-    for ( long i = own_cells.min( 0 ); i < own_cells.max( 0 ); ++i )
-        for ( long j = own_cells.min( 1 ); j < own_cells.max( 1 ); ++j )
-            for ( long k = kmin3( own_cells ); k < kmax3( own_cells ); ++k )
-            {
-                Scalar C[ModelType::CIdx::ncons], P[ModelType::PIdx::nprim];
-                for ( int m = 0; m < ModelType::CIdx::ncons; ++m )
-                    C[m] = at3( h, i, j, k, m );
-                ModelType::consToPrim( C, P, params );
-                if ( !( P[ModelType::PIdx::rho] > 0.0 &&
-                        P[ModelType::PIdx::p] > 0.0 ) )
-                    ++non_positive;
-                const Scalar x = ( ( i + off_i ) + 0.5 ) * dx;
-                if ( x > 0.55 && x < 0.70 )
-                    local_max_right_rho = std::max( local_max_right_rho,
-                                                    P[ModelType::PIdx::rho] );
-            }
+    for ( long b = own_cells.min( 0 ); b < own_cells.max( 0 ); ++b )
+    {
+        const auto& blk = ggrid.localLeaf( static_cast<int>( b ) );
+        const auto x0 = ggrid.blockLowCorner( blk );
+        const Scalar dx = ggrid.cellSize( blk.level, 0 );
+        for ( long i = own_cells.min( 1 ); i < own_cells.max( 1 ); ++i )
+            for ( long j = own_cells.min( 2 ); j < own_cells.max( 2 ); ++j )
+                for ( long k = kminBlock3( own_cells );
+                      k < kmaxBlock3( own_cells ); ++k )
+                {
+                    Scalar C[ModelType::CIdx::ncons], P[ModelType::PIdx::nprim];
+                    for ( int m = 0; m < ModelType::CIdx::ncons; ++m )
+                        C[m] = blockAt3( h, b, i, j, k, m );
+                    ModelType::consToPrim( C, P, params );
+                    if ( !( P[ModelType::PIdx::rho] > 0.0 &&
+                            P[ModelType::PIdx::p] > 0.0 ) )
+                        ++non_positive;
+                    const Scalar x = x0[0] + ( ( i - ng ) + 0.5 ) * dx;
+                    if ( x > 0.55 && x < 0.70 )
+                        local_max_right_rho = std::max(
+                            local_max_right_rho, P[ModelType::PIdx::rho] );
+                }
+    }
 
     int global_non_positive = 0;
     Scalar global_max_right_rho = 0.0;
