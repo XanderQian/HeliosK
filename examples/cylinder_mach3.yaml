@@ -1,0 +1,40 @@
+case: mach3_flow
+
+mesh:
+  low: [-2.0, -2.0]
+  high: [6.0, 2.0]
+  ncells: [1024, 512]
+  periodic: [false, false]
+
+eos:
+  gamma: 1.4
+
+boundary:
+  x_lo: fixed_value
+  x_lo_prim: [1.4, 3.0, 0.0, 1.0]
+  x_hi: zero_gradient
+  y_lo: zero_gradient
+  y_hi: zero_gradient
+
+amr:
+  enable: false
+  block_cells: [32, 32]
+
+ibm:
+  enable: true
+  mix_threshold: 0.5
+  extrapolation_order: linear
+  spheres:
+    - center: [0.0, 0.0]
+      radius: 0.5
+
+time:
+  cfl: 0.4
+  max_time: 6.0
+  max_steps: 20000
+
+output:
+  dir: output/cylinder_mach3
+  prefix: cyl_m3
+  plot_interval: 200
+  num_groups: 4

@@ -13,7 +13,7 @@
 
 ## Overview
 
-HeliosK is a dimension-aware finite-volume hydrodynamics solver built on Kokkos, Cabana, MPI, Silo, and yaml-cpp. It supports compile-time 2D or 3D binaries, structured single-grid simulations, and dynamically enabled octree/quadtree block-based adaptive mesh refinement.
+HeliosK is a dimension-aware finite-volume hydrodynamics solver built on Kokkos, Cabana, ArborX, MPI, Silo, and yaml-cpp. It supports compile-time 2D or 3D binaries, structured single-grid simulations, dynamically enabled octree/quadtree block-based adaptive mesh refinement, and cut-cell immersed boundaries for analytic geometries and arbitrary STL surfaces.
 
 ## Highlights
 
@@ -21,6 +21,7 @@ HeliosK is a dimension-aware finite-volume hydrodynamics solver built on Kokkos,
 - HLL, HLLE, and HLLC Riemann solvers with multiple wave-speed estimates
 - Explicit Euler and SSPRK3 time integration
 - Runtime-selectable block AMR with 2:1 balancing, flux synchronization, and conservative regridding
+- Cut-cell immersed boundary method (IBM) via Kokkos-native ArborX, Marching Tetrahedra/Triangles, exact rigid-wall Riemann flux, layer-by-layer solid ghost extrapolation, and GPU-friendly conservative mixing
 - MPI mesh decomposition with YAML-driven simulation configuration
 - Multiblock Silo output for visualization and analysis
 
@@ -61,6 +62,20 @@ from 256 to 18,769 blocks — 19.2M cells, 7.2% of an equivalent uniform 16384×
 density field; right: dynamic quadtree refinement levels (L0–L5) tracking the primary vortex
 roll-up and fine shear-layer filaments.
 
+## Cut-cell immersed boundary
+
+<p align="center">
+  <img src="assets/cylinder-mach3-ibm.png" alt="Mach 3.0 supersonic flow past a cylinder solved with cut-cell IBM on a 1024x512 grid" width="880">
+</p>
+
+Mach 3.0 supersonic flow past a 2D circular cylinder (*R* = 0.5, *γ* = 1.4) at *t* = 6.0 on a
+uniform 1024×512 grid (524k cells, 128 cells across the cylinder diameter, WENO5-JS + HLLC +
+SSPRK3 + cut-cell IBM with linear solid ghost extrapolation and conservative mixing), computed
+with 48 MPI ranks (12,710 steps in 3.98 minutes). The cut-cell method captures the crisp detached
+bow shock (stagnation pressure *p*<sub>max</sub> = 12.063 vs. theoretical Rayleigh Pitot 12.061,
+0.02% error; stagnation density *ρ*<sub>max</sub> = 6.026 vs. 6.012, 0.23% error), Prandtl–Meyer
+expansion fans, tail recompression shocks, and unsteady wake vortex shedding.
+
 ## Build
 
 Use the project conda environment and build the external dependencies first:
@@ -98,6 +113,7 @@ Example configurations include:
 - `examples/riemann2d.yaml` — two-dimensional Riemann problem
 - `examples/kh.yaml` — Kelvin–Helmholtz instability
 - `examples/sod_amr.yaml` — Sod shock tube with block AMR enabled
+- `examples/cylinder_mach3.yaml` — Mach 3.0 supersonic flow past a 2D cylinder with cut-cell IBM
 
 ## Test
 

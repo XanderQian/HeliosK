@@ -7,6 +7,7 @@
 #include <string_view>
 
 #include "case/kh_instability.hpp"
+#include "case/mach3_flow.hpp"
 #include "case/riemann2d.hpp"
 #include "case/sod.hpp"
 
@@ -44,7 +45,8 @@ inline bool isKnownCase( std::string_view name )
 {
     const std::string key = normalizeCaseName( name );
     return key == "sod" || key == "kh_instability" || key == "kh" ||
-           key == "riemann2d" || key == "riemann_2d";
+           key == "riemann2d" || key == "riemann_2d" || key == "mach3" ||
+           key == "mach3_flow" || key == "supersonic_cylinder";
 }
 
 template <class M, class MeshType, class FieldType>
@@ -67,6 +69,12 @@ void initializeCaseByName( std::string_view name, const MeshType& mesh,
         if ( key == "riemann2d" || key == "riemann_2d" )
         {
             initializeCase( mesh, state, params, Riemann2D<M>{} );
+            return;
+        }
+        if ( key == "mach3" || key == "mach3_flow" ||
+             key == "supersonic_cylinder" )
+        {
+            initializeCase( mesh, state, params, Mach3Flow<M>{} );
             return;
         }
     }
