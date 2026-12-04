@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "amr/amr_config.hpp"
+#include "ibm/cut_cell_mesh.hpp"
 #include "model/euler_model.hpp"
 #include "types.hpp"
 
@@ -46,7 +47,8 @@ KOKKOS_INLINE_FUNCTION Scalar lohner1D( const Scalar qm, const Scalar q0,
 
 //! Team-per-block device functor reducing Lohner indicator over owned cells.
 template <class ModelType, class ExecutionSpace, class ViewType,
-          class LevelsView, class FlagsView, std::size_t NSD>
+          class LevelsView, class FlagsView, class BlockClassView,
+          class BlockToCutView, class AlphaView, std::size_t NSD>
 struct LohnerBlockEvaluator
 {
     static constexpr int ncons = ModelType::ncons();
@@ -58,6 +60,10 @@ struct LohnerBlockEvaluator
     ViewType u;
     LevelsView levels;
     FlagsView flags;
+    BlockClassView block_classes;
+    BlockToCutView block_to_cut;
+    AlphaView alpha;
+    bool has_ibm = false;
     typename ModelType::Params params;
     int ng = 0;
     int max_lvl = 0;
@@ -98,6 +104,24 @@ struct LohnerBlockEvaluator
         const int rem = c / nx;
         const int j = ng + ( rem % ny );
         const int k = ( NSD == 3 ) ? ( ng + ( rem / ny ) ) : 0;
+
+        if ( has_ibm )
+        {
+            const int cb = block_to_cut( lid );
+            if ( cb >= 0 )
+            {
+                if constexpr ( NSD == 3 )
+                {
+                    if ( alpha( cb, i, j, k ) <= Scalar( 0.0 ) )
+                        return Scalar( 0.0 );
+                }
+                else
+                {
+                    if ( alpha( cb, i, j ) <= Scalar( 0.0 ) )
+                        return Scalar( 0.0 );
+                }
+            }
+        }
 
         Scalar rho0 = Scalar( 0.0 );
         Scalar p0 = Scalar( 0.0 );
@@ -164,10 +188,31 @@ struct LohnerBlockEvaluator
         }
     };
 
+    struct PureSolidFlagWriter
+    {
+        const LohnerBlockEvaluator* eval = nullptr;
+        int lid = 0;
+
+        KOKKOS_INLINE_FUNCTION void operator()() const noexcept
+        {
+            eval->flags( lid ) =
+                ( eval->levels( lid ) > 0 )
+                    ? static_cast<int>( Cabana::Grid::RefineFlag::Derefine )
+                    : static_cast<int>( Cabana::Grid::RefineFlag::Keep );
+        }
+    };
+
     KOKKOS_INLINE_FUNCTION void
     operator()( const member_type& team ) const noexcept
     {
         const int lid = team.league_rank();
+        if ( has_ibm && block_classes( lid ) ==
+                            static_cast<int>( ibm::BlockClass::PureSolid ) )
+        {
+            Kokkos::single( Kokkos::PerTeam( team ),
+                            PureSolidFlagWriter{ this, lid } );
+            return;
+        }
         const int ncells =
             ( NSD == 3 ) ? ( bc[0] * bc[1] * bc[2] ) : ( bc[0] * bc[1] );
         Scalar max_chi = Scalar( 0.0 );
@@ -223,10 +268,12 @@ struct AdmissibleStatePred
 //! Evaluate per-local-block Lohner refinement flags across density & pressure.
 template <class ModelType, class MeshType, class FieldType>
     requires model::IsEulerModel<ModelType>::value
-std::vector<Cabana::Grid::RefineFlag>
-evaluateLohnerFlags( const MeshType& mesh, const FieldType& state,
-                     const typename ModelType::Params& params,
-                     const AmrConfig& cfg )
+std::vector<Cabana::Grid::RefineFlag> evaluateLohnerFlags(
+    const MeshType& mesh, const FieldType& state,
+    const typename ModelType::Params& params, const AmrConfig& cfg,
+    const ibm::CutCellMesh<Scalar, FieldType::num_space_dim,
+                           typename FieldType::memory_space>* cut_mesh =
+        nullptr )
 {
     constexpr std::size_t NSD = FieldType::num_space_dim;
     using mem_space = typename FieldType::memory_space;
@@ -244,15 +291,30 @@ evaluateLohnerFlags( const MeshType& mesh, const FieldType& state,
     auto d_levels = mesh.template blockLevels<mem_space>();
     Kokkos::View<int*, mem_space> d_flags( "amr_lohner_flags", nlocal );
 
+    const bool has_ibm = ( cut_mesh != nullptr && cut_mesh->isActive() );
+    using cut_mesh_t = ibm::CutCellMesh<Scalar, NSD, mem_space>;
+    using block_class_view_t = Kokkos::View<int*, mem_space>;
+    using block_to_cut_view_t = Kokkos::View<int*, mem_space>;
+    using alpha_view_t = typename cut_mesh_t::scalar_cell_view;
+
     const auto& shape = ggrid.shape();
     using evaluator_t =
         impl::LohnerBlockEvaluator<ModelType, exec_space, decltype( d_u ),
                                    decltype( d_levels ), decltype( d_flags ),
-                                   NSD>;
+                                   block_class_view_t, block_to_cut_view_t,
+                                   alpha_view_t, NSD>;
     evaluator_t evaluator;
     evaluator.u = d_u;
     evaluator.levels = d_levels;
     evaluator.flags = d_flags;
+    if ( has_ibm )
+    {
+        evaluator.has_ibm = true;
+        evaluator.block_classes = cut_mesh->blockClasses();
+        evaluator.block_to_cut = cut_mesh->blockToCutIndex();
+        if ( cut_mesh->numCutBlocks() > 0 )
+            evaluator.alpha = cut_mesh->volumeFraction();
+    }
     evaluator.params = params;
     evaluator.ng = mesh.haloWidth();
     evaluator.max_lvl = max_lvl;

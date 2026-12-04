@@ -3,12 +3,14 @@
 
 #include <cmath>
 #include <concepts>
+#include <stdexcept>
 #include <type_traits>
 
 #include <Cabana_Grid.hpp>
 #include <Kokkos_Core.hpp>
 #include <mpi.h>
 
+#include "ibm/cut_cell_mesh.hpp"
 #include "model/model.hpp"
 #include "types.hpp"
 
@@ -48,8 +50,12 @@ struct HyperbolicCFL
     }
 
     template <class FieldType, class MeshType>
-    static Scalar computeDt( const FieldType& state, const MeshType& mesh,
-                             const Params& params, const Scalar cfl )
+    static Scalar computeDt(
+        const FieldType& state, const MeshType& mesh, const Params& params,
+        const Scalar cfl,
+        const ibm::CutCellMesh<Scalar, FieldType::num_space_dim,
+                               typename FieldType::memory_space>* cut_mesh =
+            nullptr )
     {
         constexpr std::size_t NSD = FieldType::num_space_dim;
         constexpr int ncons = M::ncons();
@@ -61,6 +67,20 @@ struct HyperbolicCFL
         auto owned = mesh.localGrid()->indexSpace(
             Cabana::Grid::Own(), Cabana::Grid::Cell(), Cabana::Grid::Local() );
         auto u_view = state.view();
+
+        const bool has_cut = ( cut_mesh != nullptr && cut_mesh->isActive() );
+        Kokkos::View<int*, mem_space> blk_class;
+        Kokkos::View<int*, mem_space> to_cut;
+        typename ibm::CutCellMesh<Scalar, NSD, mem_space>::scalar_cell_view
+            alpha_v;
+        if ( has_cut )
+        {
+            blk_class = cut_mesh->blockClasses();
+            to_cut = cut_mesh->blockToCutIndex();
+            alpha_v = cut_mesh->volumeFraction();
+        }
+        constexpr int pure_solid_val =
+            static_cast<int>( ibm::BlockClass::PureSolid );
 
         Scalar local_max_rate = 0.0;
         if ( owned.size() > 0 )
@@ -81,6 +101,15 @@ struct HyperbolicCFL
                     "hyperbolic_cfl", policy_t( cmin, cmax ),
                     KOKKOS_LAMBDA( const long b, const long i, const long j,
                                    const long k, Scalar& max_rate ) {
+                        if ( has_cut )
+                        {
+                            if ( blk_class( b ) == pure_solid_val )
+                                return;
+                            const int cb = to_cut( b );
+                            if ( cb >= 0 &&
+                                 alpha_v( cb, i, j, k ) <= Scalar( 0.0 ) )
+                                return;
+                        }
                         Scalar C[ncons], P[nprim];
                         for ( int m = 0; m < ncons; ++m )
                             C[m] = u_view( b, i, j, k, m );
@@ -100,6 +129,15 @@ struct HyperbolicCFL
                     "hyperbolic_cfl", policy_t( cmin, cmax ),
                     KOKKOS_LAMBDA( const long b, const long i, const long j,
                                    Scalar& max_rate ) {
+                        if ( has_cut )
+                        {
+                            if ( blk_class( b ) == pure_solid_val )
+                                return;
+                            const int cb = to_cut( b );
+                            if ( cb >= 0 &&
+                                 alpha_v( cb, i, j ) <= Scalar( 0.0 ) )
+                                return;
+                        }
                         Scalar C[ncons], P[nprim];
                         for ( int m = 0; m < ncons; ++m )
                             C[m] = u_view( b, i, j, m );
@@ -120,6 +158,12 @@ struct HyperbolicCFL
             std::is_same_v<Scalar, double> ? MPI_DOUBLE : MPI_FLOAT;
         MPI_Allreduce( &local_max_rate, &global_max_rate, 1, mpi_scalar,
                        MPI_MAX, mesh.globalGrid()->comm() );
+
+        if ( global_max_rate <= Scalar( 0.0 ) )
+        {
+            throw std::runtime_error(
+                "HyperbolicCFL::computeDt: zero active fluid signal speed" );
+        }
 
         return cfl / global_max_rate;
     }

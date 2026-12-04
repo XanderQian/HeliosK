@@ -1,0 +1,322 @@
+#ifndef HELIOSK_IBM_CUT_CELL_RHS_HPP
+#define HELIOSK_IBM_CUT_CELL_RHS_HPP
+
+#include <Kokkos_Core.hpp>
+
+#include "equation/euler_rhs.hpp"
+#include "equation/face_flux.hpp"
+#include "hydro/riemann/riemann.hpp"
+#include "ibm/conservative_mixing.hpp"
+#include "ibm/cut_cell_mesh.hpp"
+#include "ibm/wall_riemann.hpp"
+#include "model/euler_model.hpp"
+#include "types.hpp"
+
+namespace heliosk
+{
+namespace ibm
+{
+
+//---------------------------------------------------------------------------//
+/*!
+  \file cut_cell_rhs.hpp
+  \brief Unified cut-cell finite-volume spatial discretization for Euler.
+
+  Evaluates high-order non-degrading face fluxes once across all blocks using
+  the extrapolated solid ghost cells, computes standard flux divergence on
+  PureFluid blocks, zeros PureSolid blocks, accumulates aperture-weighted
+  fluxes plus exact closed-form rigid-wall Riemann fluxes on CutBlocks, and
+  stabilizes small cut cells via atomic-free gather Conservative Mixing.
+*/
+template <class ModelType, class ReconstructorType, class RiemannType,
+          class SoundSpeedType, class CellFieldType, class MeshType,
+          class CutMeshType>
+    requires( model::IsEulerModel<ModelType>::value &&
+              riemann::RiemannSolver<RiemannType, ModelType> )
+void computeCutCellEulerRHS( CellFieldType& rhs, const CellFieldType& state,
+                             equation::FaceFlux<CellFieldType>& face_flux,
+                             CellFieldType& tentative_w, const MeshType& mesh,
+                             const CutMeshType& cut_mesh,
+                             const typename ModelType::Params& params,
+                             const Scalar dt, const Scalar mix_threshold )
+{
+    constexpr std::size_t NSD = CellFieldType::num_space_dim;
+    constexpr int dim_int = static_cast<int>( NSD );
+    constexpr int ncons = ModelType::ncons();
+    constexpr int nprim = ModelType::nprim();
+    using exec_space = typename CellFieldType::execution_space;
+    using mem_space = typename CellFieldType::memory_space;
+
+    // 1. Evaluate non-degrading high-order Riemann face fluxes across all
+    // blocks.
+    equation::computeEulerFluxDir<0, ModelType, ReconstructorType, RiemannType>(
+        face_flux.template flux<0>(), state, params );
+    equation::computeEulerFluxDir<1, ModelType, ReconstructorType, RiemannType>(
+        face_flux.template flux<1>(), state, params );
+    if constexpr ( NSD == 3 )
+    {
+        equation::computeEulerFluxDir<2, ModelType, ReconstructorType,
+                                      RiemannType>(
+            face_flux.template flux<2>(), state, params );
+    }
+    face_flux.synchronize();
+
+    const int ng = cut_mesh.haloWidth();
+    const auto& block_cells = cut_mesh.blockCells();
+    Kokkos::Array<int, dim_int> bc{};
+    for ( int d = 0; d < dim_int; ++d )
+        bc[d] = block_cells[d];
+
+    const auto inv_dx = mesh.template blockInvCellSizes<mem_space>();
+    const auto dx_view = mesh.template blockCellSizes<mem_space>();
+    const auto u_view = state.view();
+    const auto w_view = tentative_w.view();
+    const auto r_view = rhs.view();
+
+    // 2. PureFluid blocks: standard high-order divergence fast path.
+    const int npf = cut_mesh.numPureFluidBlocks();
+    if ( npf > 0 )
+    {
+        const auto pf_ids = cut_mesh.pureFluidBlockIds();
+        if constexpr ( NSD == 3 )
+        {
+            const auto fx = face_flux.template flux<0>().view();
+            const auto fy = face_flux.template flux<1>().view();
+            const auto fz = face_flux.template flux<2>().view();
+            Kokkos::parallel_for(
+                "ibm_pure_fluid_div_3d",
+                Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<4>>(
+                    { 0, ng, ng, ng },
+                    { npf, ng + bc[0], ng + bc[1], ng + bc[2] } ),
+                KOKKOS_LAMBDA( const int pb, const int i, const int j,
+                               const int k ) {
+                    const int b = pf_ids( pb );
+                    for ( int c = 0; c < ncons; ++c )
+                    {
+                        const Scalar div = -(
+                            ( fx( b, i + 1, j, k, c ) - fx( b, i, j, k, c ) ) *
+                                inv_dx( b, 0 ) +
+                            ( fy( b, i, j + 1, k, c ) - fy( b, i, j, k, c ) ) *
+                                inv_dx( b, 1 ) +
+                            ( fz( b, i, j, k + 1, c ) - fz( b, i, j, k, c ) ) *
+                                inv_dx( b, 2 ) );
+                        r_view( b, i, j, k, c ) = div;
+                        w_view( b, i, j, k, c ) =
+                            u_view( b, i, j, k, c ) + dt * div;
+                    }
+                } );
+        }
+        else
+        {
+            const auto fx = face_flux.template flux<0>().view();
+            const auto fy = face_flux.template flux<1>().view();
+            Kokkos::parallel_for(
+                "ibm_pure_fluid_div_2d",
+                Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<3>>(
+                    { 0, ng, ng }, { npf, ng + bc[0], ng + bc[1] } ),
+                KOKKOS_LAMBDA( const int pb, const int i, const int j ) {
+                    const int b = pf_ids( pb );
+                    for ( int c = 0; c < ncons; ++c )
+                    {
+                        const Scalar div =
+                            -( ( fx( b, i + 1, j, c ) - fx( b, i, j, c ) ) *
+                                   inv_dx( b, 0 ) +
+                               ( fy( b, i, j + 1, c ) - fy( b, i, j, c ) ) *
+                                   inv_dx( b, 1 ) );
+                        r_view( b, i, j, c ) = div;
+                        w_view( b, i, j, c ) = u_view( b, i, j, c ) + dt * div;
+                    }
+                } );
+        }
+    }
+
+    // 3. PureSolid blocks: zero RHS and zero tentative conserved mass.
+    const int nps = cut_mesh.numPureSolidBlocks();
+    if ( nps > 0 )
+    {
+        const auto ps_ids = cut_mesh.pureSolidBlockIds();
+        if constexpr ( NSD == 3 )
+        {
+            Kokkos::parallel_for(
+                "ibm_pure_solid_zero_3d",
+                Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<4>>(
+                    { 0, ng, ng, ng },
+                    { nps, ng + bc[0], ng + bc[1], ng + bc[2] } ),
+                KOKKOS_LAMBDA( const int sb, const int i, const int j,
+                               const int k ) {
+                    const int b = ps_ids( sb );
+                    for ( int c = 0; c < ncons; ++c )
+                    {
+                        r_view( b, i, j, k, c ) = Scalar( 0.0 );
+                        w_view( b, i, j, k, c ) = Scalar( 0.0 );
+                    }
+                } );
+        }
+        else
+        {
+            Kokkos::parallel_for(
+                "ibm_pure_solid_zero_2d",
+                Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<3>>(
+                    { 0, ng, ng }, { nps, ng + bc[0], ng + bc[1] } ),
+                KOKKOS_LAMBDA( const int sb, const int i, const int j ) {
+                    const int b = ps_ids( sb );
+                    for ( int c = 0; c < ncons; ++c )
+                    {
+                        r_view( b, i, j, c ) = Scalar( 0.0 );
+                        w_view( b, i, j, c ) = Scalar( 0.0 );
+                    }
+                } );
+        }
+    }
+
+    // 4. CutBlocks: compute aperture-weighted divergence + exact wall Riemann
+    // flux into tentative_w = alpha * U + dt * R_vol.
+    const int ncb = cut_mesh.numCutBlocks();
+    if ( ncb > 0 )
+    {
+        const auto cut_ids = cut_mesh.cutBlockIds();
+        const auto alpha_v = cut_mesh.volumeFraction();
+        const auto warea_v = cut_mesh.wallArea();
+        const auto wnorm_v = cut_mesh.wallNormal();
+        const auto ap_v = cut_mesh.faceAperture();
+
+        if constexpr ( NSD == 3 )
+        {
+            const auto fx = face_flux.template flux<0>().view();
+            const auto fy = face_flux.template flux<1>().view();
+            const auto fz = face_flux.template flux<2>().view();
+
+            Kokkos::parallel_for(
+                "ibm_cut_block_vol_rhs_3d",
+                Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<4>>(
+                    { 0, ng, ng, ng },
+                    { ncb, ng + bc[0], ng + bc[1], ng + bc[2] } ),
+                KOKKOS_LAMBDA( const int cb, const int i, const int j,
+                               const int k ) {
+                    const int b = cut_ids( cb );
+                    const Scalar alpha = alpha_v( cb, i, j, k );
+                    if ( alpha <= Scalar( 0.0 ) )
+                    {
+                        for ( int c = 0; c < ncons; ++c )
+                        {
+                            r_view( b, i, j, k, c ) = Scalar( 0.0 );
+                            w_view( b, i, j, k, c ) = Scalar( 0.0 );
+                        }
+                        return;
+                    }
+
+                    const Scalar sw = warea_v( cb, i, j, k );
+                    Scalar F_wall[ncons]{};
+                    if ( sw > Scalar( 0.0 ) )
+                    {
+                        Scalar C[ncons], P[nprim], nw[3];
+                        for ( int c = 0; c < ncons; ++c )
+                            C[c] = u_view( b, i, j, k, c );
+                        ModelType::consToPrim( C, P, params );
+                        nw[0] = wnorm_v( cb, i, j, k, 0 );
+                        nw[1] = wnorm_v( cb, i, j, k, 1 );
+                        nw[2] = wnorm_v( cb, i, j, k, 2 );
+                        ExactWallRiemann<ModelType, SoundSpeedType>::
+                            template wallFlux<3>( P, nw, params, F_wall );
+                    }
+
+                    const Scalar inv_vol =
+                        Scalar( 1.0 ) /
+                        ( dx_view( b, 0 ) * dx_view( b, 1 ) * dx_view( b, 2 ) );
+                    const Scalar wall_fac = sw * inv_vol;
+                    const Scalar bx_lo = ap_v( cb, i, j, k, 0 );
+                    const Scalar bx_hi = ap_v( cb, i + 1, j, k, 0 );
+                    const Scalar by_lo = ap_v( cb, i, j, k, 1 );
+                    const Scalar by_hi = ap_v( cb, i, j + 1, k, 1 );
+                    const Scalar bz_lo = ap_v( cb, i, j, k, 2 );
+                    const Scalar bz_hi = ap_v( cb, i, j, k + 1, 2 );
+
+                    for ( int c = 0; c < ncons; ++c )
+                    {
+                        const Scalar div =
+                            -( ( bx_hi * fx( b, i + 1, j, k, c ) -
+                                 bx_lo * fx( b, i, j, k, c ) ) *
+                                   inv_dx( b, 0 ) +
+                               ( by_hi * fy( b, i, j + 1, k, c ) -
+                                 by_lo * fy( b, i, j, k, c ) ) *
+                                   inv_dx( b, 1 ) +
+                               ( bz_hi * fz( b, i, j, k + 1, c ) -
+                                 bz_lo * fz( b, i, j, k, c ) ) *
+                                   inv_dx( b, 2 ) );
+                        const Scalar r_vol = div + wall_fac * F_wall[c];
+                        w_view( b, i, j, k, c ) =
+                            alpha * u_view( b, i, j, k, c ) + dt * r_vol;
+                    }
+                } );
+        }
+        else
+        {
+            const auto fx = face_flux.template flux<0>().view();
+            const auto fy = face_flux.template flux<1>().view();
+
+            Kokkos::parallel_for(
+                "ibm_cut_block_vol_rhs_2d",
+                Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<3>>(
+                    { 0, ng, ng }, { ncb, ng + bc[0], ng + bc[1] } ),
+                KOKKOS_LAMBDA( const int cb, const int i, const int j ) {
+                    const int b = cut_ids( cb );
+                    const Scalar alpha = alpha_v( cb, i, j );
+                    if ( alpha <= Scalar( 0.0 ) )
+                    {
+                        for ( int c = 0; c < ncons; ++c )
+                        {
+                            r_view( b, i, j, c ) = Scalar( 0.0 );
+                            w_view( b, i, j, c ) = Scalar( 0.0 );
+                        }
+                        return;
+                    }
+
+                    const Scalar sw = warea_v( cb, i, j );
+                    Scalar F_wall[ncons]{};
+                    if ( sw > Scalar( 0.0 ) )
+                    {
+                        Scalar C[ncons], P[nprim], nw[2];
+                        for ( int c = 0; c < ncons; ++c )
+                            C[c] = u_view( b, i, j, c );
+                        ModelType::consToPrim( C, P, params );
+                        nw[0] = wnorm_v( cb, i, j, 0 );
+                        nw[1] = wnorm_v( cb, i, j, 1 );
+                        ExactWallRiemann<ModelType, SoundSpeedType>::
+                            template wallFlux<2>( P, nw, params, F_wall );
+                    }
+
+                    const Scalar inv_vol =
+                        Scalar( 1.0 ) / ( dx_view( b, 0 ) * dx_view( b, 1 ) );
+                    const Scalar wall_fac = sw * inv_vol;
+                    const Scalar bx_lo = ap_v( cb, i, j, 0 );
+                    const Scalar bx_hi = ap_v( cb, i + 1, j, 0 );
+                    const Scalar by_lo = ap_v( cb, i, j, 1 );
+                    const Scalar by_hi = ap_v( cb, i, j + 1, 1 );
+
+                    for ( int c = 0; c < ncons; ++c )
+                    {
+                        const Scalar div = -( ( bx_hi * fx( b, i + 1, j, c ) -
+                                                bx_lo * fx( b, i, j, c ) ) *
+                                                  inv_dx( b, 0 ) +
+                                              ( by_hi * fy( b, i, j + 1, c ) -
+                                                by_lo * fy( b, i, j, c ) ) *
+                                                  inv_dx( b, 1 ) );
+                        const Scalar r_vol = div + wall_fac * F_wall[c];
+                        w_view( b, i, j, c ) =
+                            alpha * u_view( b, i, j, c ) + dt * r_vol;
+                    }
+                } );
+        }
+    }
+
+    // 5. Collective 1-layer halo sync of tentative_w across CutBlocks / MPI,
+    // followed by atomic-free gather conservative mixing.
+    tentative_w.fillGhosts();
+    applyConservativeMixing<ModelType>( rhs, state, tentative_w, mesh, cut_mesh,
+                                        params, dt, mix_threshold );
+}
+
+} // namespace ibm
+} // namespace heliosk
+
+#endif // end HELIOSK_IBM_CUT_CELL_RHS_HPP

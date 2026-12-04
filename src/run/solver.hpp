@@ -1,6 +1,7 @@
 #ifndef HELIOSK_RUN_SOLVER_HPP
 #define HELIOSK_RUN_SOLVER_HPP
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -12,6 +13,9 @@
 #include "config.hpp"
 #include "equation/face_flux.hpp"
 #include "field/field.hpp"
+#include "ibm/cut_cell_mesh.hpp"
+#include "ibm/geometry_scene.hpp"
+#include "ibm/ibm_config.hpp"
 #include "io/input.hpp"
 #include "io/io_config.hpp"
 #include "mesh/mesh.hpp"
@@ -46,7 +50,10 @@ class Solver
     //! Construct directly from an existing mesh (programmatic / unit tests).
     Solver( const mesh_type& mesh, const params_type& params,
             const boundary_set_type& boundaries = {},
-            const amr::AmrConfig& amr_cfg = {} );
+            const amr::AmrConfig& amr_cfg = {},
+            const ibm::IbmConfig& ibm_cfg = {},
+            std::shared_ptr<ibm::GeometryScene<Dim, MemorySpace>> ibm_scene =
+                nullptr );
 
     //! Construct mesh, boundaries, and case initial state from parsed YAML.
     Solver( MPI_Comm comm, const io::SimulationInput& input );
@@ -60,13 +67,23 @@ class Solver
     const mesh_type& mesh() const { return _mesh; }
     const params_type& params() const { return _params; }
     const amr::AmrConfig& amrConfig() const { return _amr_cfg; }
+    const ibm::IbmConfig& ibmConfig() const { return _ibm_cfg; }
     const io::SiloConfig& outputConfig() const { return _output_cfg; }
+    bool hasIbm() const noexcept { return _cut_mesh && _cut_mesh->isActive(); }
+    const ibm::CutCellMesh<Scalar, Dim, MemorySpace>*
+    cutCellMesh() const noexcept
+    {
+        return _cut_mesh.get();
+    }
 
     Scalar time() const { return _time; }
     int stepCount() const { return _step; }
 
     //! Synchronize sibling/cross-rank ghosts and physical boundaries on u.
     void prepareGhosts( field_type& u ) const;
+
+    //! Prepare ghosts and extrapolate solid-wall ghost layers for RHS.
+    void prepareStateForRhs( field_type& u ) const;
 
     //! Compute stable time step from the current state.
     Scalar computeDt( Scalar cfl ) const;
@@ -90,17 +107,27 @@ class Solver
     void run();
 
   private:
+    bool useIbm() const noexcept
+    {
+        return _ibm_cfg.enable && _ibm_scene && !_ibm_scene->empty();
+    }
     void allocateFieldsForMesh( bool allocate_state );
+    void rebuildCutCells();
+    void sanitizeSolidCells( field_type& u ) const;
     bool
     applyAdaptation( const std::vector<Cabana::Grid::RefineFlag>& local_flags );
 
     params_type _params{};
     boundary_set_type _boundaries{};
     amr::AmrConfig _amr_cfg{};
+    ibm::IbmConfig _ibm_cfg{};
+    std::shared_ptr<ibm::GeometryScene<Dim, MemorySpace>> _ibm_scene;
     mesh_type _mesh;
+    std::unique_ptr<ibm::CutCellMesh<Scalar, Dim, MemorySpace>> _cut_mesh;
     field_type _state;
     field_type _stage;
     field_type _rhs;
+    field_type _tentative_state;
     face_flux_type _face_flux;
     Scalar _cfl = 0.4;
     Scalar _max_time = 0.0;

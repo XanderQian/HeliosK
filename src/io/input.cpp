@@ -1,5 +1,7 @@
 #include "io/input.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <stdexcept>
 #include <vector>
@@ -361,6 +363,177 @@ SimulationInput parseNode( const YAML::Node& root )
         (void)Cabana::Grid::resolveAdaptiveBlockShape<Dim>(
             cfg.num_cells, ReconstructorType::requiredNumGhost(),
             cfg.amr.max_level, cfg.amr.block_cells, cfg.amr.refine_dim );
+    }
+
+    // 8. Optional cut-cell immersed boundary geometry & solver settings.
+    if ( const YAML::Node ibm_node = root["ibm"] )
+    {
+        if ( ibm_node.IsScalar() )
+        {
+            cfg.ibm.enable = ibm_node.as<bool>();
+        }
+        else if ( ibm_node.IsMap() )
+        {
+            if ( ibm_node["enable"] )
+                cfg.ibm.enable = ibm_node["enable"].as<bool>();
+            else if ( ibm_node["enabled"] )
+                cfg.ibm.enable = ibm_node["enabled"].as<bool>();
+
+            if ( ibm_node["mix_threshold"] )
+                cfg.ibm.mix_threshold = ibm_node["mix_threshold"].as<Scalar>();
+
+            if ( ibm_node["extrapolation_order"] )
+            {
+                std::string ord =
+                    ibm_node["extrapolation_order"].as<std::string>();
+                for ( char& ch : ord )
+                    ch = static_cast<char>(
+                        std::tolower( static_cast<unsigned char>( ch ) ) );
+                if ( ord == "constant" )
+                    cfg.ibm.extrapolation_order =
+                        ibm::ExtrapolationOrder::Constant;
+                else if ( ord == "linear" )
+                    cfg.ibm.extrapolation_order =
+                        ibm::ExtrapolationOrder::Linear;
+                else
+                    throw std::runtime_error(
+                        "ibm.extrapolation_order must be 'constant' or "
+                        "'linear'" );
+            }
+
+            if ( const YAML::Node stls = ibm_node["stl_surfaces"] )
+            {
+                if ( !stls.IsSequence() )
+                    throw std::runtime_error(
+                        "ibm.stl_surfaces must be a sequence" );
+                for ( const auto& item : stls )
+                {
+                    if ( !item.IsMap() || !item["path"] )
+                        throw std::runtime_error(
+                            "Each ibm.stl_surfaces entry requires 'path'" );
+                    ibm::StlSurfaceConfig sc;
+                    sc.path = item["path"].as<std::string>();
+                    if ( sc.path.empty() )
+                        throw std::runtime_error(
+                            "ibm.stl_surfaces path must not be empty" );
+                    if ( item["scale"] )
+                        sc.scale = item["scale"].as<Scalar>();
+                    if ( !( std::isfinite( sc.scale ) &&
+                            sc.scale != Scalar( 0.0 ) ) )
+                        throw std::runtime_error(
+                            "ibm.stl_surfaces scale must be finite and "
+                            "non-zero" );
+                    if ( item["translate"] )
+                        readFixedSequence( item["translate"],
+                                           "ibm.stl_surfaces.translate",
+                                           sc.translate );
+                    if ( item["invert"] )
+                        sc.invert = item["invert"].as<bool>();
+                    if ( item["slice_z"] )
+                        sc.slice_z = item["slice_z"].as<Scalar>();
+                    if ( item["ray_sign_fallback"] )
+                        sc.ray_sign_fallback =
+                            item["ray_sign_fallback"].as<bool>();
+                    cfg.ibm.stl_surfaces.push_back( sc );
+                }
+            }
+
+            if ( const YAML::Node sps = ibm_node["spheres"] )
+            {
+                if ( !sps.IsSequence() )
+                    throw std::runtime_error(
+                        "ibm.spheres must be a sequence" );
+                for ( const auto& item : sps )
+                {
+                    if ( !item.IsMap() || !item["center"] || !item["radius"] )
+                        throw std::runtime_error(
+                            "Each ibm.spheres entry requires 'center' and "
+                            "'radius'" );
+                    ibm::SphereConfig sp;
+                    readFixedSequence( item["center"], "ibm.spheres.center",
+                                       sp.center );
+                    sp.radius = item["radius"].as<Scalar>();
+                    if ( !( std::isfinite( sp.radius ) &&
+                            sp.radius > Scalar( 0.0 ) ) )
+                        throw std::runtime_error(
+                            "ibm.spheres radius must be finite and positive" );
+                    if ( item["invert"] )
+                        sp.invert = item["invert"].as<bool>();
+                    cfg.ibm.spheres.push_back( sp );
+                }
+            }
+
+            if ( const YAML::Node bxs = ibm_node["boxes"] )
+            {
+                if ( !bxs.IsSequence() )
+                    throw std::runtime_error( "ibm.boxes must be a sequence" );
+                for ( const auto& item : bxs )
+                {
+                    if ( !item.IsMap() || !item["low"] || !item["high"] )
+                        throw std::runtime_error(
+                            "Each ibm.boxes entry requires 'low' and 'high'" );
+                    ibm::BoxConfig bx;
+                    readFixedSequence( item["low"], "ibm.boxes.low", bx.low );
+                    readFixedSequence( item["high"], "ibm.boxes.high",
+                                       bx.high );
+                    for ( std::size_t d = 0; d < Dim; ++d )
+                    {
+                        if ( !( std::isfinite( bx.low[d] ) &&
+                                std::isfinite( bx.high[d] ) &&
+                                bx.high[d] > bx.low[d] ) )
+                            throw std::runtime_error(
+                                "ibm.boxes high must exceed low" );
+                    }
+                    if ( item["invert"] )
+                        bx.invert = item["invert"].as<bool>();
+                    cfg.ibm.boxes.push_back( bx );
+                }
+            }
+
+            if ( const YAML::Node cys = ibm_node["cylinders"] )
+            {
+                if ( !cys.IsSequence() )
+                    throw std::runtime_error(
+                        "ibm.cylinders must be a sequence" );
+                for ( const auto& item : cys )
+                {
+                    if ( !item.IsMap() || !item["center"] || !item["radius"] )
+                        throw std::runtime_error(
+                            "Each ibm.cylinders entry requires 'center' and "
+                            "'radius'" );
+                    ibm::CylinderConfig cy;
+                    readFixedSequence( item["center"], "ibm.cylinders.center",
+                                       cy.center );
+                    cy.radius = item["radius"].as<Scalar>();
+                    if ( !( std::isfinite( cy.radius ) &&
+                            cy.radius > Scalar( 0.0 ) ) )
+                        throw std::runtime_error(
+                            "ibm.cylinders radius must be positive" );
+                    if ( item["axis"] )
+                        cy.axis = item["axis"].as<int>();
+                    if ( cy.axis < 0 || cy.axis > 2 )
+                        throw std::runtime_error(
+                            "ibm.cylinders axis must be in [0, 2]" );
+                    if ( item["half_height"] )
+                        cy.half_height = item["half_height"].as<Scalar>();
+                    if ( item["invert"] )
+                        cy.invert = item["invert"].as<bool>();
+                    cfg.ibm.cylinders.push_back( cy );
+                }
+            }
+        }
+        else
+        {
+            throw std::runtime_error(
+                "YAML key 'ibm' must be a boolean or a mapping" );
+        }
+
+        if ( !( std::isfinite( cfg.ibm.mix_threshold ) &&
+                cfg.ibm.mix_threshold > Scalar( 0.0 ) &&
+                cfg.ibm.mix_threshold < Scalar( 1.0 ) ) )
+        {
+            throw std::runtime_error( "ibm.mix_threshold must lie in (0, 1)" );
+        }
     }
 
     return cfg;

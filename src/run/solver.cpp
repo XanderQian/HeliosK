@@ -8,6 +8,8 @@
 #include "amr/refinement_indicator.hpp"
 #include "case/case_registry.hpp"
 #include "equation/rhs.hpp"
+#include "ibm/cut_cell_rhs.hpp"
+#include "ibm/ghost_extrapolation.hpp"
 #include "io/silo_writer.hpp"
 #include "run/cfl.hpp"
 #include "run/progress_display.hpp"
@@ -18,12 +20,16 @@ namespace run
 {
 
 //---------------------------------------------------------------------------//
-Solver::Solver( const mesh_type& mesh, const params_type& params,
-                const boundary_set_type& boundaries,
-                const amr::AmrConfig& amr_cfg )
+Solver::Solver(
+    const mesh_type& mesh, const params_type& params,
+    const boundary_set_type& boundaries, const amr::AmrConfig& amr_cfg,
+    const ibm::IbmConfig& ibm_cfg,
+    std::shared_ptr<ibm::GeometryScene<Dim, MemorySpace>> ibm_scene )
     : _params( params )
     , _boundaries( boundaries )
     , _amr_cfg( amr_cfg )
+    , _ibm_cfg( ibm_cfg )
+    , _ibm_scene( std::move( ibm_scene ) )
     , _mesh( mesh )
     , _state( "conserved_state", _mesh.localGrid() )
     , _stage( "rk_stage", _mesh.localGrid() )
@@ -35,6 +41,14 @@ Solver::Solver( const mesh_type& mesh, const params_type& params,
         throw std::runtime_error( "Solver: mesh halo width is smaller than "
                                   "ReconstructorType::requiredNumGhost()" );
     }
+    if ( useIbm() )
+    {
+        _cut_mesh =
+            std::make_unique<ibm::CutCellMesh<Scalar, Dim, MemorySpace>>();
+        _tentative_state =
+            field_type( "tentative_conserved_state", _mesh.localGrid() );
+        rebuildCutCells();
+    }
 }
 
 //---------------------------------------------------------------------------//
@@ -42,6 +56,7 @@ Solver::Solver( MPI_Comm comm, const io::SimulationInput& input )
     : _params( input.eos_params )
     , _boundaries( input.boundaries )
     , _amr_cfg( input.amr )
+    , _ibm_cfg( input.ibm )
     , _mesh( comm, input.low_corner, input.high_corner, input.num_cells,
              input.periodic, ReconstructorType::requiredNumGhost(),
              input.amr.effectiveMaxLevel(), input.amr.block_cells,
@@ -55,22 +70,48 @@ Solver::Solver( MPI_Comm comm, const io::SimulationInput& input )
     , _max_steps( input.max_steps )
     , _output_cfg( input.output )
 {
+    if ( _ibm_cfg.hasGeometry() )
+    {
+        _ibm_scene = std::make_shared<ibm::GeometryScene<Dim, MemorySpace>>(
+            ibm::GeometryScene<Dim, MemorySpace>::fromConfig( _ibm_cfg ) );
+        _cut_mesh =
+            std::make_unique<ibm::CutCellMesh<Scalar, Dim, MemorySpace>>();
+        _tentative_state =
+            field_type( "tentative_conserved_state", _mesh.localGrid() );
+    }
+
     cases::initializeCaseByName<ModelType>( input.case_name, _mesh, _state,
                                             _params );
-    prepareGhosts( _state );
+    if ( useIbm() )
+    {
+        rebuildCutCells();
+        sanitizeSolidCells( _state );
+    }
+    prepareStateForRhs( _state );
 
     const int max_lvl = _mesh.maxLevel();
     for ( int pass = 0; pass < max_lvl; ++pass )
     {
-        const auto flags = amr::evaluateLohnerFlags<ModelType>(
-            _mesh, _state, _params, _amr_cfg );
+        auto flags = amr::evaluateLohnerFlags<ModelType>(
+            _mesh, _state, _params, _amr_cfg, _cut_mesh.get() );
+        if ( useIbm() )
+        {
+            ibm::CutCellMesh<Scalar, Dim, MemorySpace>::
+                evaluateGeometryRefinementFlags(
+                    _mesh, *_ibm_scene, ReconstructorType::requiredNumGhost(),
+                    flags );
+        }
         if ( !_mesh.adapt( flags, _amr_cfg.safety_zone ) )
             break;
 
         allocateFieldsForMesh( true );
+        if ( useIbm() )
+            rebuildCutCells();
         cases::initializeCaseByName<ModelType>( input.case_name, _mesh, _state,
                                                 _params );
-        prepareGhosts( _state );
+        if ( useIbm() )
+            sanitizeSolidCells( _state );
+        prepareStateForRhs( _state );
     }
 }
 
@@ -88,7 +129,133 @@ void Solver::allocateFieldsForMesh( const bool allocate_state )
         _state = field_type( "conserved_state", lg );
     _stage = field_type( "rk_stage", lg );
     _rhs = field_type( "rhs", lg );
+    if ( useIbm() )
+        _tentative_state = field_type( "tentative_conserved_state", lg );
     _face_flux = face_flux_type( lg );
+}
+
+//---------------------------------------------------------------------------//
+void Solver::rebuildCutCells()
+{
+    if ( useIbm() && _cut_mesh )
+    {
+        _cut_mesh->rebuild( _mesh, *_ibm_scene,
+                            ReconstructorType::requiredNumGhost() );
+    }
+}
+
+namespace
+{
+
+template <std::size_t NSD, int NCons, class ViewType, class CutMeshType>
+void sanitizeSolidCellsImpl( ViewType u_view, const CutMeshType& cut_mesh,
+                             const int ng,
+                             const std::array<int, NSD>& block_cells,
+                             const Kokkos::Array<Scalar, NCons>& c_ref )
+{
+    using exec_space = typename ViewType::execution_space;
+
+    const int nps = cut_mesh.numPureSolidBlocks();
+    if ( nps > 0 )
+    {
+        const auto ps_ids = cut_mesh.pureSolidBlockIds();
+        if constexpr ( NSD == 3 )
+        {
+            const int nx = block_cells[0];
+            const int ny = block_cells[1];
+            const int nz = block_cells[2];
+            Kokkos::parallel_for(
+                "solver_sanitize_pure_solid_3d",
+                Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<4>>(
+                    { 0, ng, ng, ng }, { nps, ng + nx, ng + ny, ng + nz } ),
+                KOKKOS_LAMBDA( const int sb, const int i, const int j,
+                               const int k ) {
+                    const int b = ps_ids( sb );
+                    for ( int m = 0; m < NCons; ++m )
+                        u_view( b, i, j, k, m ) = c_ref[m];
+                } );
+        }
+        else
+        {
+            const int nx = block_cells[0];
+            const int ny = block_cells[1];
+            Kokkos::parallel_for(
+                "solver_sanitize_pure_solid_2d",
+                Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<3>>(
+                    { 0, ng, ng }, { nps, ng + nx, ng + ny } ),
+                KOKKOS_LAMBDA( const int sb, const int i, const int j ) {
+                    const int b = ps_ids( sb );
+                    for ( int m = 0; m < NCons; ++m )
+                        u_view( b, i, j, m ) = c_ref[m];
+                } );
+        }
+    }
+
+    const int ncb = cut_mesh.numCutBlocks();
+    if ( ncb > 0 )
+    {
+        const auto cut_ids = cut_mesh.cutBlockIds();
+        const auto alpha_v = cut_mesh.volumeFraction();
+        if constexpr ( NSD == 3 )
+        {
+            const int nx = block_cells[0];
+            const int ny = block_cells[1];
+            const int nz = block_cells[2];
+            Kokkos::parallel_for(
+                "solver_sanitize_cut_solid_3d",
+                Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<4>>(
+                    { 0, ng, ng, ng }, { ncb, ng + nx, ng + ny, ng + nz } ),
+                KOKKOS_LAMBDA( const int cb, const int i, const int j,
+                               const int k ) {
+                    if ( alpha_v( cb, i, j, k ) <= Scalar( 0.0 ) )
+                    {
+                        const int b = cut_ids( cb );
+                        for ( int m = 0; m < NCons; ++m )
+                            u_view( b, i, j, k, m ) = c_ref[m];
+                    }
+                } );
+        }
+        else
+        {
+            const int nx = block_cells[0];
+            const int ny = block_cells[1];
+            Kokkos::parallel_for(
+                "solver_sanitize_cut_solid_2d",
+                Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<3>>(
+                    { 0, ng, ng }, { ncb, ng + nx, ng + ny } ),
+                KOKKOS_LAMBDA( const int cb, const int i, const int j ) {
+                    if ( alpha_v( cb, i, j ) <= Scalar( 0.0 ) )
+                    {
+                        const int b = cut_ids( cb );
+                        for ( int m = 0; m < NCons; ++m )
+                            u_view( b, i, j, m ) = c_ref[m];
+                    }
+                } );
+        }
+    }
+}
+
+} // namespace
+
+//---------------------------------------------------------------------------//
+void Solver::sanitizeSolidCells( field_type& u ) const
+{
+    if ( !hasIbm() )
+        return;
+
+    constexpr int ncons = ModelType::ncons();
+    constexpr int nprim = ModelType::nprim();
+    Scalar P_ref[nprim]{};
+    P_ref[ModelType::PIdx::rho] = Scalar( 1.0 );
+    P_ref[ModelType::PIdx::p] = Scalar( 1.0 );
+    Scalar C_ref_raw[ncons]{};
+    ModelType::primToCons( P_ref, C_ref_raw, _params );
+    Kokkos::Array<Scalar, ncons> C_ref{};
+    for ( int m = 0; m < ncons; ++m )
+        C_ref[m] = C_ref_raw[m];
+
+    sanitizeSolidCellsImpl<Dim, ncons>( u.view(), *_cut_mesh, _mesh.haloWidth(),
+                                        _mesh.blockCells(), C_ref );
 }
 
 //---------------------------------------------------------------------------//
@@ -103,10 +270,22 @@ void Solver::prepareGhosts( field_type& u ) const
 }
 
 //---------------------------------------------------------------------------//
+void Solver::prepareStateForRhs( field_type& u ) const
+{
+    prepareGhosts( u );
+    if ( hasIbm() )
+    {
+        auto sync_fn = [this]( field_type& fld ) { prepareGhosts( fld ); };
+        ibm::extrapolateSolidGhosts<ModelType>(
+            u, *_cut_mesh, _params, _ibm_cfg.extrapolation_order, sync_fn );
+    }
+}
+
+//---------------------------------------------------------------------------//
 Scalar Solver::computeDt( const Scalar cfl ) const
 {
     using cfl_type = HyperbolicCFL<ModelType, SoundSpeedType>;
-    return cfl_type::computeDt( _state, _mesh, _params, cfl );
+    return cfl_type::computeDt( _state, _mesh, _params, cfl, _cut_mesh.get() );
 }
 
 //---------------------------------------------------------------------------//
@@ -125,7 +304,12 @@ bool Solver::applyAdaptation(
 
     _state = std::move( next_state );
     allocateFieldsForMesh( false );
-    prepareGhosts( _state );
+    if ( useIbm() )
+    {
+        rebuildCutCells();
+        sanitizeSolidCells( _state );
+    }
+    prepareStateForRhs( _state );
     return true;
 }
 
@@ -136,8 +320,15 @@ bool Solver::regrid()
         return false;
 
     prepareGhosts( _state );
-    const auto flags =
-        amr::evaluateLohnerFlags<ModelType>( _mesh, _state, _params, _amr_cfg );
+    auto flags = amr::evaluateLohnerFlags<ModelType>(
+        _mesh, _state, _params, _amr_cfg, _cut_mesh.get() );
+    if ( useIbm() )
+    {
+        ibm::CutCellMesh<Scalar, Dim, MemorySpace>::
+            evaluateGeometryRefinementFlags(
+                _mesh, *_ibm_scene, ReconstructorType::requiredNumGhost(),
+                flags );
+    }
     return applyAdaptation( flags );
 }
 
@@ -156,7 +347,7 @@ bool Solver::regridWithFlags(
 std::string Solver::writePlotFile( const io::SiloConfig& io_cfg ) const
 {
     return io::writeSiloPlotfile<WritePolicy>( _mesh, _state, _params, _step,
-                                               _time, io_cfg );
+                                               _time, io_cfg, _cut_mesh.get() );
 }
 
 //---------------------------------------------------------------------------//
@@ -170,13 +361,26 @@ void Solver::evolve( const Scalar t_end, const Scalar cfl,
     ProgressDisplay progress( _mesh.globalGrid()->commRank(), _time, t_end,
                               _step, max_steps );
     Scalar last_dt = Scalar( 0.0 );
+    Scalar step_dt = Scalar( 0.0 );
 
-    auto rhs_fn = [this]( field_type& stage_state, field_type& rhs_out,
-                          const Scalar /*stage_time*/ )
+    auto rhs_fn = [this, &step_dt]( field_type& stage_state,
+                                    field_type& rhs_out,
+                                    const Scalar /*stage_time*/ )
     {
-        prepareGhosts( stage_state );
-        equation::computeRHS<ModelType, ReconstructorType, RiemannType>(
-            rhs_out, stage_state, _face_flux, _mesh, _params );
+        if ( hasIbm() )
+        {
+            prepareStateForRhs( stage_state );
+            ibm::computeCutCellEulerRHS<ModelType, ReconstructorType,
+                                        RiemannType, SoundSpeedType>(
+                rhs_out, stage_state, _face_flux, _tentative_state, _mesh,
+                *_cut_mesh, _params, step_dt, _ibm_cfg.mix_threshold );
+        }
+        else
+        {
+            prepareGhosts( stage_state );
+            equation::computeRHS<ModelType, ReconstructorType, RiemannType>(
+                rhs_out, stage_state, _face_flux, _mesh, _params );
+        }
     };
 
     while ( _time < t_end && _step < max_steps )
@@ -185,6 +389,7 @@ void Solver::evolve( const Scalar t_end, const Scalar cfl,
         if ( _time + dt > t_end )
             dt = t_end - _time;
         last_dt = dt;
+        step_dt = dt;
 
         IntegratorType::advance( rhs_fn, _state, _stage, _rhs, _time, dt );
         _time += dt;
@@ -204,7 +409,7 @@ void Solver::evolve( const Scalar t_end, const Scalar cfl,
 
         progress.update( _step, _time, dt, _mesh.numGlobalBlocks() );
     }
-    prepareGhosts( _state );
+    prepareStateForRhs( _state );
 
     if ( io_cfg.plot_interval > 0 && _step != last_written_step )
         writePlotFile( io_cfg );

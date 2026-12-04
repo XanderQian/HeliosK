@@ -18,7 +18,7 @@ The environment provides the conda-forge GCC toolchain, CMake, Ninja, OpenMPI, a
 
 ## External libraries
 
-Kokkos (`develop`), vendored Cabana (forked from upstream `master` commit `2e52143b6c06`), Silo 4.12.1 (static PDB driver + PMPIO), yaml-cpp 0.9.0, and indicators (`master`) are built by `scripts/build_extern_libs.sh` and installed below `extern_libs/install/`. Rebuild them with:
+Kokkos (`develop`), vendored Cabana (forked from upstream `master` commit `2e52143b6c06`), ArborX (`master`), Silo 4.12.1 (static PDB driver + PMPIO), yaml-cpp 0.9.0, and indicators (`master`) are built by `scripts/build_extern_libs.sh` and installed below `extern_libs/install/`. Rebuild them with:
 
 ```bash
 conda activate hpc
@@ -42,6 +42,7 @@ HeliosK runs a single unified block-parallel solver pipeline built on `Cabana::G
 - **Cabana infrastructure**: `GlobalMesh<AdaptiveMesh>`, `GlobalGrid<AdaptiveMesh>` (2:1-balanced octree/quadtree with Morton SFC MPI partitioning, `resolveAdaptiveBlockShape` fixed small-block tiling, and `refine_ratio[d] == 1` unrefined degenerate axes), `LocalGrid<AdaptiveMesh>` (block-packed `(block, i, j[, k])` index spaces and cached per-block device geometry), `ArrayLayout`/`Array<..., AdaptiveMesh>` (Rank-5 in 3D, Rank-4 in 2D), `AdaptiveHalo` (`createHalo` overload with two-phase same-level + fine-to-coarse restriction and positivity-admissible TVD MinMod prolongation; executes device-resident pack/unpack kernels directly on the field's memory space, with compact buffer host-staging fallback only when MPI is not device-aware), `AdaptiveFluxSync`, and `transferAdaptiveArrayOnRegrid`.
 - **Single unified solver path**: `amr.enable: true/false` (default `false`) toggles `max_level > 0` vs `max_level == 0` on the same `Mesh`/`Field`/`FaceFlux`/`Solver` pipeline (zero dual-code branches; fixed small-block tiling is used even at `max_level == 0`, and `AdaptiveFluxSync` is an O(1) no-op).
 - **`src/amr/` (physics criteria & config only)**: holds `AmrConfig` (`amr_config.hpp`) plus the Euler positivity admissibility predicate (`isAdmissibleState`) and dimensionless Lohner density/pressure indicator (`refinement_indicator.hpp`).
+- **`src/ibm/` (cut-cell immersed boundary module)**: implements static embedded boundaries via Kokkos-native `ArborX` (analytic particles/shapes + arbitrary ASCII/Binary STL surfaces), Kuhn–Freudenthal Marching Tetrahedra/Triangles, layer-by-layer solid ghost extrapolation matching `ReconstructorType::requiredNumGhost()`, closed-form exact rigid-wall Riemann flux, GPU gather Conservative Mixing, and AMR `max_level` locking around embedded surfaces.
 - **Multi-block Silo output (`src/io/silo_writer.hpp`)**: writes `/block_<gid>/mesh`, policy variables, and `amr_level`; `tools/extract_silo_1d.cpp` reads block paths from the root `multimesh`.
 
 ### Mesh decomposition

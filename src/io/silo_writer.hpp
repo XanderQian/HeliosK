@@ -17,6 +17,7 @@
 #include <pmpio.h>
 #include <silo.h>
 
+#include "ibm/cut_cell_mesh.hpp"
 #include "io/io_config.hpp"
 #include "io/write_policy.hpp"
 #include "types.hpp"
@@ -103,7 +104,8 @@ inline void closeSiloFile( void* file, void* /*user_data*/ )
 }
 
 inline void validateVarNames( const std::vector<std::string>& names,
-                              const int expected_count )
+                              const int expected_count,
+                              const bool reserve_ibm = false )
 {
     if ( static_cast<int>( names.size() ) != expected_count )
     {
@@ -119,7 +121,10 @@ inline void validateVarNames( const std::vector<std::string>& names,
                 "writeSiloPlotfile: variable names must be non-empty and "
                 "unique" );
         }
-        if ( name == "mesh" || name == "amr_level" )
+        if ( name == "mesh" || name == "amr_level" ||
+             ( reserve_ibm &&
+               ( name == "volume_fraction" || name == "signed_distance" ||
+                 name == "ibm_cell_type" ) ) )
         {
             throw std::runtime_error( "writeSiloPlotfile: variable name '" +
                                       name +
@@ -137,18 +142,46 @@ inline void validateVarNames( const std::vector<std::string>& names,
 */
 template <class WritePolicy, class MeshType, class FieldType>
     requires OutputPolicy<WritePolicy, typename WritePolicy::ModelType>
-std::string writeSiloPlotfile( const MeshType& mesh, const FieldType& state,
-                               const typename WritePolicy::Params& params,
-                               const int step, const Scalar time,
-                               const SiloConfig& cfg = {} )
+std::string writeSiloPlotfile(
+    const MeshType& mesh, const FieldType& state,
+    const typename WritePolicy::Params& params, const int step,
+    const Scalar time, const SiloConfig& cfg = {},
+    const ibm::CutCellMesh<Scalar, MeshType::num_space_dim,
+                           typename FieldType::memory_space>* cut_mesh =
+        nullptr )
 {
     constexpr std::size_t NSD = MeshType::num_space_dim;
     constexpr int nout = WritePolicy::ncomp();
     constexpr int silo_dtype =
         impl::SiloTypeTraits<typename FieldType::scalar_type>::value;
+    const bool has_ibm = ( cut_mesh != nullptr && cut_mesh->isActive() );
 
     const auto var_names = WritePolicy::names();
-    impl::validateVarNames( var_names, nout );
+    impl::validateVarNames( var_names, nout, has_ibm );
+
+    using cut_mesh_t =
+        ibm::CutCellMesh<Scalar, NSD, typename FieldType::memory_space>;
+    Kokkos::View<int*, Kokkos::HostSpace> h_blk_cls;
+    Kokkos::View<int*, Kokkos::HostSpace> h_to_cut;
+    typename cut_mesh_t::scalar_cell_view::host_mirror_type h_alpha;
+    typename cut_mesh_t::scalar_cell_view::host_mirror_type h_phi;
+    typename cut_mesh_t::int_cell_view::host_mirror_type h_ccls;
+    if ( has_ibm )
+    {
+        h_blk_cls = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), cut_mesh->blockClasses() );
+        h_to_cut = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), cut_mesh->blockToCutIndex() );
+        if ( cut_mesh->numCutBlocks() > 0 )
+        {
+            h_alpha = Kokkos::create_mirror_view_and_copy(
+                Kokkos::HostSpace(), cut_mesh->volumeFraction() );
+            h_phi = Kokkos::create_mirror_view_and_copy(
+                Kokkos::HostSpace(), cut_mesh->signedDistance() );
+            h_ccls = Kokkos::create_mirror_view_and_copy(
+                Kokkos::HostSpace(), cut_mesh->cellClass() );
+        }
+    }
 
     const auto& ggrid = *mesh.globalGrid();
     MPI_Comm comm = ggrid.comm();
@@ -209,6 +242,16 @@ std::string writeSiloPlotfile( const MeshType& mesh, const FieldType& state,
     }
 
     std::vector<int> level_buf( cells_per_block );
+    std::vector<Scalar> vf_buf;
+    std::vector<Scalar> sdf_buf;
+    std::vector<int> ctype_buf;
+    if ( has_ibm )
+    {
+        vf_buf.resize( cells_per_block );
+        sdf_buf.resize( cells_per_block );
+        ctype_buf.resize( cells_per_block );
+    }
+    const int ng = mesh.haloWidth();
     const int nlocal = ggrid.numLocalLeaves();
     const int gid_begin = ggrid.localBeginGid();
 
@@ -263,6 +306,73 @@ std::string writeSiloPlotfile( const MeshType& mesh, const FieldType& state,
         DBPutQuadvar1( db, "amr_level", "mesh", level_buf.data(), zone_dims,
                        static_cast<int>( NSD ), nullptr, 0, DB_INT, DB_ZONECENT,
                        block_opts );
+
+        if ( has_ibm )
+        {
+            const int bcls = h_blk_cls( lid );
+            if ( bcls == static_cast<int>( ibm::BlockClass::PureFluid ) )
+            {
+                std::fill( vf_buf.begin(), vf_buf.end(), Scalar( 1.0 ) );
+                std::fill( sdf_buf.begin(), sdf_buf.end(), Scalar( 1.0 ) );
+                std::fill( ctype_buf.begin(), ctype_buf.end(),
+                           static_cast<int>( ibm::CellClass::Fluid ) );
+            }
+            else if ( bcls == static_cast<int>( ibm::BlockClass::PureSolid ) )
+            {
+                std::fill( vf_buf.begin(), vf_buf.end(), Scalar( 0.0 ) );
+                std::fill( sdf_buf.begin(), sdf_buf.end(), Scalar( -1.0 ) );
+                std::fill( ctype_buf.begin(), ctype_buf.end(),
+                           static_cast<int>( ibm::CellClass::Solid ) );
+            }
+            else
+            {
+                const int cb = h_to_cut( lid );
+                if constexpr ( NSD == 3 )
+                {
+                    for ( int kk = 0; kk < bc[2]; ++kk )
+                        for ( int jj = 0; jj < bc[1]; ++jj )
+                            for ( int ii = 0; ii < bc[0]; ++ii )
+                            {
+                                const std::size_t idx =
+                                    static_cast<std::size_t>( ii ) +
+                                    static_cast<std::size_t>( bc[0] ) *
+                                        ( static_cast<std::size_t>( jj ) +
+                                          static_cast<std::size_t>( bc[1] ) *
+                                              static_cast<std::size_t>( kk ) );
+                                vf_buf[idx] =
+                                    h_alpha( cb, ng + ii, ng + jj, ng + kk );
+                                sdf_buf[idx] =
+                                    h_phi( cb, ng + ii, ng + jj, ng + kk );
+                                ctype_buf[idx] =
+                                    h_ccls( cb, ng + ii, ng + jj, ng + kk );
+                            }
+                }
+                else
+                {
+                    for ( int jj = 0; jj < bc[1]; ++jj )
+                        for ( int ii = 0; ii < bc[0]; ++ii )
+                        {
+                            const std::size_t idx =
+                                static_cast<std::size_t>( ii ) +
+                                static_cast<std::size_t>( bc[0] ) *
+                                    static_cast<std::size_t>( jj );
+                            vf_buf[idx] = h_alpha( cb, ng + ii, ng + jj );
+                            sdf_buf[idx] = h_phi( cb, ng + ii, ng + jj );
+                            ctype_buf[idx] = h_ccls( cb, ng + ii, ng + jj );
+                        }
+                }
+            }
+
+            DBPutQuadvar1( db, "volume_fraction", "mesh", vf_buf.data(),
+                           zone_dims, static_cast<int>( NSD ), nullptr, 0,
+                           silo_dtype, DB_ZONECENT, block_opts );
+            DBPutQuadvar1( db, "signed_distance", "mesh", sdf_buf.data(),
+                           zone_dims, static_cast<int>( NSD ), nullptr, 0,
+                           silo_dtype, DB_ZONECENT, block_opts );
+            DBPutQuadvar1( db, "ibm_cell_type", "mesh", ctype_buf.data(),
+                           zone_dims, static_cast<int>( NSD ), nullptr, 0,
+                           DB_INT, DB_ZONECENT, block_opts );
+        }
     }
 
     DBSetDir( db, "/" );
@@ -331,6 +441,12 @@ std::string writeSiloPlotfile( const MeshType& mesh, const FieldType& state,
         for ( int c = 0; c < nout; ++c )
             writeMultivar( var_names[c] );
         writeMultivar( "amr_level" );
+        if ( has_ibm )
+        {
+            writeMultivar( "volume_fraction" );
+            writeMultivar( "signed_distance" );
+            writeMultivar( "ibm_cell_type" );
+        }
 
         DBFreeOptlist( multi_opts );
         DBClose( root_db );

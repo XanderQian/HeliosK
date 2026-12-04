@@ -7,6 +7,7 @@
 #include "amr/amr_config.hpp"
 #include "boundary/boundary_set.hpp"
 #include "config.hpp"
+#include "ibm/ibm_config.hpp"
 #include "io/io_config.hpp"
 
 namespace heliosk
@@ -48,6 +49,7 @@ struct SimulationInput
 
     SiloConfig output{};
     amr::AmrConfig amr{};
+    ibm::IbmConfig ibm{};
 
     SimulationInput()
     {
