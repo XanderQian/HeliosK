@@ -1,12 +1,12 @@
 #ifndef HELIOSK_AMR_REFINEMENT_INDICATOR_HPP
 #define HELIOSK_AMR_REFINEMENT_INDICATOR_HPP
 
-#include <algorithm>
-#include <cmath>
-#include <vector>
-
 #include <Cabana_Grid.hpp>
 #include <Kokkos_Core.hpp>
+
+#include <algorithm>
+#include <cstddef>
+#include <vector>
 
 #include "amr/amr_config.hpp"
 #include "model/euler_model.hpp"
@@ -43,6 +43,141 @@ KOKKOS_INLINE_FUNCTION Scalar lohner1D( const Scalar qm, const Scalar q0,
                 Kokkos::fabs( qm ) + Scalar( 1.0e-30 ) );
     return num / den;
 }
+
+//! Team-per-block device functor reducing Lohner indicator over owned cells.
+template <class ModelType, class ExecutionSpace, class ViewType,
+          class LevelsView, class FlagsView, std::size_t NSD>
+struct LohnerBlockEvaluator
+{
+    static constexpr int ncons = ModelType::ncons();
+    static constexpr int nprim = ModelType::nprim();
+    using PIdx = typename ModelType::PIdx;
+    using member_type =
+        typename Kokkos::TeamPolicy<ExecutionSpace>::member_type;
+
+    ViewType u;
+    LevelsView levels;
+    FlagsView flags;
+    typename ModelType::Params params;
+    int ng = 0;
+    int max_lvl = 0;
+    int bc[3] = { 1, 1, 1 };
+    int rr[3] = { 1, 1, 1 };
+    Scalar eps = Scalar( 0.0 );
+    Scalar refine_thr = Scalar( 0.0 );
+    Scalar derefine_thr = Scalar( 0.0 );
+
+    KOKKOS_INLINE_FUNCTION void evalPrim( const int lid, const int i,
+                                          const int j, const int k, Scalar& rho,
+                                          Scalar& p ) const noexcept
+    {
+        Scalar C[ncons];
+        Scalar P[nprim];
+        if constexpr ( NSD == 3 )
+        {
+            for ( int m = 0; m < ncons; ++m )
+                C[m] = u( lid, i, j, k, m );
+        }
+        else
+        {
+            (void)k;
+            for ( int m = 0; m < ncons; ++m )
+                C[m] = u( lid, i, j, m );
+        }
+        ModelType::consToPrim( C, P, params );
+        rho = P[PIdx::rho];
+        p = P[PIdx::p];
+    }
+
+    KOKKOS_INLINE_FUNCTION Scalar evalCellChi( const int lid,
+                                               const int c ) const noexcept
+    {
+        const int nx = bc[0];
+        const int ny = bc[1];
+        const int i = ng + ( c % nx );
+        const int rem = c / nx;
+        const int j = ng + ( rem % ny );
+        const int k = ( NSD == 3 ) ? ( ng + ( rem / ny ) ) : 0;
+
+        Scalar rho0 = Scalar( 0.0 );
+        Scalar p0 = Scalar( 0.0 );
+        evalPrim( lid, i, j, k, rho0, p0 );
+
+        Scalar chi = Scalar( 0.0 );
+        for ( int axis = 0; axis < static_cast<int>( NSD ); ++axis )
+        {
+            if ( rr[axis] != 2 )
+                continue;
+            const int di = ( axis == 0 ) ? 1 : 0;
+            const int dj = ( axis == 1 ) ? 1 : 0;
+            const int dk = ( NSD == 3 && axis == 2 ) ? 1 : 0;
+            Scalar rhm = Scalar( 0.0 );
+            Scalar pm = Scalar( 0.0 );
+            Scalar rhp = Scalar( 0.0 );
+            Scalar pp = Scalar( 0.0 );
+            evalPrim( lid, i - di, j - dj, k - dk, rhm, pm );
+            evalPrim( lid, i + di, j + dj, k + dk, rhp, pp );
+            const Scalar cr = lohner1D( rhm, rho0, rhp, eps );
+            const Scalar cp = lohner1D( pm, p0, pp, eps );
+            if ( cr > chi )
+                chi = cr;
+            if ( cp > chi )
+                chi = cp;
+        }
+        return chi;
+    }
+
+    struct CellChiReducer
+    {
+        const LohnerBlockEvaluator* eval = nullptr;
+        int lid = 0;
+
+        KOKKOS_INLINE_FUNCTION void operator()( const int c,
+                                                Scalar& lmax ) const noexcept
+        {
+            const Scalar val = eval->evalCellChi( lid, c );
+            if ( val > lmax )
+                lmax = val;
+        }
+    };
+
+    struct FlagWriter
+    {
+        const LohnerBlockEvaluator* eval = nullptr;
+        int lid = 0;
+        Scalar max_chi = Scalar( 0.0 );
+
+        KOKKOS_INLINE_FUNCTION void operator()() const noexcept
+        {
+            const Scalar clamped =
+                ( max_chi > Scalar( 0.0 ) ) ? max_chi : Scalar( 0.0 );
+            const int lvl = eval->levels( lid );
+            if ( clamped > eval->refine_thr && lvl < eval->max_lvl )
+                eval->flags( lid ) =
+                    static_cast<int>( Cabana::Grid::RefineFlag::Refine );
+            else if ( clamped < eval->derefine_thr && lvl > 0 )
+                eval->flags( lid ) =
+                    static_cast<int>( Cabana::Grid::RefineFlag::Derefine );
+            else
+                eval->flags( lid ) =
+                    static_cast<int>( Cabana::Grid::RefineFlag::Keep );
+        }
+    };
+
+    KOKKOS_INLINE_FUNCTION void
+    operator()( const member_type& team ) const noexcept
+    {
+        const int lid = team.league_rank();
+        const int ncells =
+            ( NSD == 3 ) ? ( bc[0] * bc[1] * bc[2] ) : ( bc[0] * bc[1] );
+        Scalar max_chi = Scalar( 0.0 );
+        Kokkos::parallel_reduce( Kokkos::TeamThreadRange( team, ncells ),
+                                 CellChiReducer{ this, lid },
+                                 Kokkos::Max<Scalar>( max_chi ) );
+        Kokkos::single( Kokkos::PerTeam( team ),
+                        FlagWriter{ this, lid, max_chi } );
+    }
+};
 
 } // namespace impl
 
@@ -94,9 +229,8 @@ evaluateLohnerFlags( const MeshType& mesh, const FieldType& state,
                      const AmrConfig& cfg )
 {
     constexpr std::size_t NSD = FieldType::num_space_dim;
-    constexpr int ncons = ModelType::ncons();
-    constexpr int nprim = ModelType::nprim();
-    using PIdx = typename ModelType::PIdx;
+    using mem_space = typename FieldType::memory_space;
+    using exec_space = typename FieldType::execution_space;
     using RefineFlag = Cabana::Grid::RefineFlag;
 
     const auto& ggrid = *mesh.globalGrid();
@@ -106,123 +240,39 @@ evaluateLohnerFlags( const MeshType& mesh, const FieldType& state,
     if ( nlocal == 0 || max_lvl == 0 )
         return flags;
 
-    auto dev_view = state.view();
-    auto u =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), dev_view );
+    auto d_u = state.view();
+    auto d_levels = mesh.template blockLevels<mem_space>();
+    Kokkos::View<int*, mem_space> d_flags( "amr_lohner_flags", nlocal );
 
-    const int ng = mesh.haloWidth();
     const auto& shape = ggrid.shape();
-    const Scalar eps = cfg.lohner_eps;
-
-    for ( int lid = 0; lid < nlocal; ++lid )
+    using evaluator_t =
+        impl::LohnerBlockEvaluator<ModelType, exec_space, decltype( d_u ),
+                                   decltype( d_levels ), decltype( d_flags ),
+                                   NSD>;
+    evaluator_t evaluator;
+    evaluator.u = d_u;
+    evaluator.levels = d_levels;
+    evaluator.flags = d_flags;
+    evaluator.params = params;
+    evaluator.ng = mesh.haloWidth();
+    evaluator.max_lvl = max_lvl;
+    for ( std::size_t d = 0; d < NSD; ++d )
     {
-        const auto& blk = ggrid.localLeaf( lid );
-        Scalar max_chi = Scalar( 0.0 );
-
-        if constexpr ( NSD == 3 )
-        {
-            auto evalPrim = [&]( const int i, const int j, const int k,
-                                 Scalar& rho, Scalar& p )
-            {
-                Scalar C[ncons], P[nprim];
-                for ( int m = 0; m < ncons; ++m )
-                    C[m] = u( lid, i, j, k, m );
-                ModelType::consToPrim( C, P, params );
-                rho = P[PIdx::rho];
-                p = P[PIdx::p];
-            };
-
-            for ( int k = ng; k < ng + shape.block_cells[2]; ++k )
-                for ( int j = ng; j < ng + shape.block_cells[1]; ++j )
-                    for ( int i = ng; i < ng + shape.block_cells[0]; ++i )
-                    {
-                        Scalar rho0 = 0.0, p0 = 0.0;
-                        evalPrim( i, j, k, rho0, p0 );
-
-                        if ( shape.refine_ratio[0] == 2 )
-                        {
-                            Scalar rhm, pm, rhp, pp;
-                            evalPrim( i - 1, j, k, rhm, pm );
-                            evalPrim( i + 1, j, k, rhp, pp );
-                            max_chi =
-                                std::max( max_chi, impl::lohner1D( rhm, rho0,
-                                                                   rhp, eps ) );
-                            max_chi = std::max(
-                                max_chi, impl::lohner1D( pm, p0, pp, eps ) );
-                        }
-                        if ( shape.refine_ratio[1] == 2 )
-                        {
-                            Scalar rhm, pm, rhp, pp;
-                            evalPrim( i, j - 1, k, rhm, pm );
-                            evalPrim( i, j + 1, k, rhp, pp );
-                            max_chi =
-                                std::max( max_chi, impl::lohner1D( rhm, rho0,
-                                                                   rhp, eps ) );
-                            max_chi = std::max(
-                                max_chi, impl::lohner1D( pm, p0, pp, eps ) );
-                        }
-                        if ( shape.refine_ratio[2] == 2 )
-                        {
-                            Scalar rhm, pm, rhp, pp;
-                            evalPrim( i, j, k - 1, rhm, pm );
-                            evalPrim( i, j, k + 1, rhp, pp );
-                            max_chi =
-                                std::max( max_chi, impl::lohner1D( rhm, rho0,
-                                                                   rhp, eps ) );
-                            max_chi = std::max(
-                                max_chi, impl::lohner1D( pm, p0, pp, eps ) );
-                        }
-                    }
-        }
-        else
-        {
-            auto evalPrim =
-                [&]( const int i, const int j, Scalar& rho, Scalar& p )
-            {
-                Scalar C[ncons], P[nprim];
-                for ( int m = 0; m < ncons; ++m )
-                    C[m] = u( lid, i, j, m );
-                ModelType::consToPrim( C, P, params );
-                rho = P[PIdx::rho];
-                p = P[PIdx::p];
-            };
-
-            for ( int j = ng; j < ng + shape.block_cells[1]; ++j )
-                for ( int i = ng; i < ng + shape.block_cells[0]; ++i )
-                {
-                    Scalar rho0 = 0.0, p0 = 0.0;
-                    evalPrim( i, j, rho0, p0 );
-
-                    if ( shape.refine_ratio[0] == 2 )
-                    {
-                        Scalar rhm, pm, rhp, pp;
-                        evalPrim( i - 1, j, rhm, pm );
-                        evalPrim( i + 1, j, rhp, pp );
-                        max_chi = std::max(
-                            max_chi, impl::lohner1D( rhm, rho0, rhp, eps ) );
-                        max_chi = std::max( max_chi,
-                                            impl::lohner1D( pm, p0, pp, eps ) );
-                    }
-                    if ( shape.refine_ratio[1] == 2 )
-                    {
-                        Scalar rhm, pm, rhp, pp;
-                        evalPrim( i, j - 1, rhm, pm );
-                        evalPrim( i, j + 1, rhp, pp );
-                        max_chi = std::max(
-                            max_chi, impl::lohner1D( rhm, rho0, rhp, eps ) );
-                        max_chi = std::max( max_chi,
-                                            impl::lohner1D( pm, p0, pp, eps ) );
-                    }
-                }
-        }
-
-        if ( max_chi > cfg.refine_threshold && blk.level < max_lvl )
-            flags[lid] = RefineFlag::Refine;
-        else if ( max_chi < cfg.derefine_threshold && blk.level > 0 )
-            flags[lid] = RefineFlag::Derefine;
-        else
-            flags[lid] = RefineFlag::Keep;
+        evaluator.bc[d] = shape.block_cells[d];
+        evaluator.rr[d] = shape.refine_ratio[d];
     }
+    evaluator.eps = cfg.lohner_eps;
+    evaluator.refine_thr = cfg.refine_threshold;
+    evaluator.derefine_thr = cfg.derefine_threshold;
+
+    Kokkos::parallel_for(
+        "amr_lohner_flags",
+        Kokkos::TeamPolicy<exec_space>( nlocal, Kokkos::AUTO ), evaluator );
+
+    auto h_flags =
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), d_flags );
+    for ( int lid = 0; lid < nlocal; ++lid )
+        flags[lid] = static_cast<RefineFlag>( h_flags( lid ) );
 
     return flags;
 }

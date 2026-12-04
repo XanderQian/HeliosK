@@ -118,8 +118,7 @@ bool Solver::applyAdaptation(
         return false;
 
     field_type next_state( "conserved_state", _mesh.localGrid() );
-    auto is_admissible = [this]( const Scalar* cons ) noexcept
-    { return amr::isAdmissibleState<ModelType>( cons, _params ); };
+    const amr::AdmissibleStatePred<ModelType> is_admissible{ _params };
     Cabana::Grid::transferAdaptiveArrayOnRegrid(
         *old_local_grid, _state.array(), *_mesh.localGrid(), next_state.array(),
         is_admissible );

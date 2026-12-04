@@ -97,7 +97,8 @@ class FaceFlux
     }
 
     tuple_type _fluxes;
-    Cabana::Grid::AdaptiveFluxSync<scalar_type, mesh_type> _flux_sync;
+    Cabana::Grid::AdaptiveFluxSync<scalar_type, mesh_type, memory_space>
+        _flux_sync;
 };
 
 } // namespace equation
