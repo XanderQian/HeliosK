@@ -74,8 +74,7 @@ TEST_CASE( "AdaptiveMesh Halo reproduces smooth linear profiles across 3 "
     FieldT field( "u", mesh.localGrid() );
     BoundarySet<ModelType, Dim> bc;
 
-    auto is_admissible = [&]( const Scalar* cons ) noexcept
-    { return isAdmissibleState<ModelType>( cons, params ); };
+    const heliosk::amr::AdmissibleStatePred<ModelType> is_admissible{ params };
     auto fill_level_bc = [&]( const int level )
     { bc.fillPhysicalBoundaries( mesh, field, level ); };
 

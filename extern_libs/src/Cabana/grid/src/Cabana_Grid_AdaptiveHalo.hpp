@@ -51,12 +51,397 @@ KOKKOS_INLINE_FUNCTION Scalar adaptiveMinmod( const Scalar a,
     return ( Kokkos::fabs( a ) < Kokkos::fabs( b ) ) ? a : b;
 }
 
-inline int wrapOwnedCell( const int raw_idx, const int ng,
-                          const int width ) noexcept
+KOKKOS_INLINE_FUNCTION int wrapOwnedCell( const int raw_idx, const int ng,
+                                          const int width ) noexcept
 {
     const int rel = ( ( raw_idx - ng ) % width + width ) % width;
     return ng + rel;
 }
+
+//---------------------------------------------------------------------------//
+// Device-side halo execution machinery. The host-built PatchTask plans are
+// mirrored into flat device-resident tables once per regrid; pack/unpack
+// kernels then execute the full exchange without any host roundtrip.
+
+//! Device-compatible task descriptor: plain arrays only, no std:: types.
+struct DevicePatchTask
+{
+    int op = 0; //!< 0 = SameCopy, 1 = FineToCoarse, 2 = CoarseToFine
+    int src_gid = -1;
+    int dst_gid = -1;
+    int delta[3] = { 0, 0, 0 };
+    int dst_lo[3] = { 0, 0, 0 };
+    int dst_hi[3] = { 0, 0, 0 };
+    int coarse_pos[3] = { 0, 0, 0 };
+    long buf_offset = 0; //!< scalar offset into target pack buffer
+    long cell_offset =
+        0;          //!< prefix offset in cell units for work decomposition
+    int ncells = 0; //!< number of cells in the destination box
+};
+
+//! Compile-time cap on components per cell for register-resident temporaries.
+inline constexpr int device_halo_max_comp = 8;
+
+//! Geometry/context constants shared by all pack/unpack device kernels.
+struct DeviceHaloCtx
+{
+    int ng = 0;    //!< array halo width of the view (ghosted lower bound)
+    int hw = 0;    //!< active halo width of the exchange
+    int ncomp = 0; //!< components per cell
+    int nchild = 1;
+    int bc[3] = { 0, 0, 0 }; //!< block cells per dim
+    int rr[3] = { 0, 0, 0 }; //!< refine ratio per dim
+    int periodic[3] = { 0, 0, 0 };
+    //! numBlocks per level per dim, layout [level * 3 + d], max_level <= 16.
+    int level_nb[17 * 3] = {};
+};
+
+//! Device-resident mirror of one RankExchangePlan plus persistent buffers.
+template <class Scalar, class MemorySpace>
+struct DevicePlan
+{
+    using memory_space = MemorySpace;
+    template <class T>
+    using view_t = Kokkos::View<T*, MemorySpace>;
+
+    view_t<DevicePatchTask> pack_tasks;   //!< local then send, concatenated
+    view_t<DevicePatchTask> unpack_local; //!< local tasks (scratch sourced)
+    view_t<DevicePatchTask> unpack_recv;  //!< recv tasks (recv_buf sourced)
+    view_t<Scalar> local_scratch;
+    view_t<Scalar> send_buf;
+    view_t<Scalar> recv_buf;
+    int num_send_tasks = 0;    //!< send tasks tail count in pack_tasks
+    long total_pack_cells = 0; //!< work items over all pack tasks
+    long total_unpack_local = 0;
+    long total_unpack_recv = 0;
+    std::size_t send_scalars = 0;
+    std::size_t recv_scalars = 0;
+    bool valid = false;
+};
+
+//! Trivially-true admissibility predicate, device-callable by construction.
+template <class Scalar>
+struct AlwaysAdmissible
+{
+    KOKKOS_INLINE_FUNCTION bool operator()( const Scalar* ) const noexcept
+    {
+        return true;
+    }
+};
+
+//! Locate the task owning flattened work item w: largest t with
+//! cell_offset <= w. Hand-written binary search, no std:: in device code.
+template <class TaskView>
+KOKKOS_INLINE_FUNCTION int
+deviceFindTask( const TaskView& tasks, const int ntasks, const long w ) noexcept
+{
+    int lo = 0;
+    int hi = ntasks - 1;
+    while ( lo < hi )
+    {
+        const int mid = ( lo + hi + 1 ) / 2;
+        if ( tasks( mid ).cell_offset <= w )
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    return lo;
+}
+
+//---------------------------------------------------------------------------//
+//! Pack a single destination cell's components into the output buffer.
+//! Device cell packer: op 0 = SameCopy,
+//! 1 = FineToCoarse restriction, 2 = CoarseToFine minmod-limited prolongation
+//! with admissibility-driven piecewise-constant fallback. One thread handles
+//! all components of the cell in registers (admissibility needs all of them).
+template <std::size_t NSD, class Scalar, class UView, class LevelsView,
+          class Pred>
+KOKKOS_INLINE_FUNCTION void
+devicePackCell( const Impl::DevicePatchTask& t, const int i, const int j,
+                const int k, const Impl::DeviceHaloCtx& ctx,
+                const LevelsView& levels, const UView& u, Scalar* out,
+                const Pred& is_admissible ) noexcept
+{
+    const int ng = ctx.ng;
+    const int hw = ctx.hw;
+    const int ncomp = ctx.ncomp;
+    const int sb = t.src_gid;
+    const int src_lvl = levels( sb );
+    const long base =
+        t.buf_offset +
+        ( ( ( (long)( k - t.dst_lo[2] ) * ( t.dst_hi[1] - t.dst_lo[1] ) +
+              ( j - t.dst_lo[1] ) ) *
+                ( t.dst_hi[0] - t.dst_lo[0] ) +
+            ( i - t.dst_lo[0] ) ) *
+          ncomp );
+
+    if ( t.op == 0 ) // SameCopy
+    {
+        int s[3];
+        for ( std::size_t d = 0; d < 3; ++d )
+        {
+            if ( d >= NSD )
+            {
+                s[d] = 0;
+                continue;
+            }
+            const int p = ( d == 0 ? i : ( d == 1 ? j : k ) ) - t.dst_lo[d];
+            int raw =
+                ( t.delta[d] == -1 ) ? ( ng + ctx.bc[d] - hw + p ) : ( ng + p );
+            if ( ctx.periodic[d] && ctx.level_nb[src_lvl * 3 + d] == 1 )
+                raw = Impl::wrapOwnedCell( raw, ng, ctx.bc[d] );
+            s[d] = raw;
+        }
+        if constexpr ( NSD == 3 )
+        {
+            for ( int m = 0; m < ncomp; ++m )
+                out[base + m] = u( sb, s[0], s[1], s[2], m );
+        }
+        else
+        {
+            for ( int m = 0; m < ncomp; ++m )
+                out[base + m] = u( sb, s[0], s[1], m );
+        }
+        return;
+    }
+
+    if ( t.op == 1 ) // FineToCoarse restriction
+    {
+        const Scalar inv_nchild =
+            Scalar( 1 ) / static_cast<Scalar>( ctx.nchild );
+        int f0[3];
+        for ( std::size_t d = 0; d < 3; ++d )
+        {
+            if ( d >= NSD )
+            {
+                f0[d] = 0;
+                continue;
+            }
+            const int q = ( d == 0 ? i : ( d == 1 ? j : k ) ) - t.dst_lo[d];
+            const int bc = ctx.bc[d];
+            if ( ctx.rr[d] == 2 )
+            {
+                f0[d] = ( t.delta[d] == -1 ) ? ( ng + bc - 2 * hw + 2 * q )
+                                             : ( ng + 2 * q );
+            }
+            else
+            {
+                int raw =
+                    ( t.delta[d] == -1 ) ? ( ng + bc - hw + q ) : ( ng + q );
+                if ( ctx.periodic[d] && ctx.level_nb[src_lvl * 3 + d] == 1 )
+                    raw = Impl::wrapOwnedCell( raw, ng, bc );
+                f0[d] = raw;
+            }
+        }
+        Scalar acc[device_halo_max_comp];
+        for ( int m = 0; m < ncomp; ++m )
+            acc[m] = Scalar( 0 );
+        if constexpr ( NSD == 3 )
+        {
+            for ( int oz = 0; oz < ctx.rr[2]; ++oz )
+                for ( int oy = 0; oy < ctx.rr[1]; ++oy )
+                    for ( int ox = 0; ox < ctx.rr[0]; ++ox )
+                        for ( int m = 0; m < ncomp; ++m )
+                            acc[m] +=
+                                u( sb, f0[0] + ox, f0[1] + oy, f0[2] + oz, m );
+        }
+        else
+        {
+            for ( int oy = 0; oy < ctx.rr[1]; ++oy )
+                for ( int ox = 0; ox < ctx.rr[0]; ++ox )
+                    for ( int m = 0; m < ncomp; ++m )
+                        acc[m] += u( sb, f0[0] + ox, f0[1] + oy, m );
+        }
+        for ( int m = 0; m < ncomp; ++m )
+            out[base + m] = acc[m] * inv_nchild;
+        return;
+    }
+
+    // CoarseToFine: minmod-limited linear prolongation with fallback.
+    int c[3];
+    Scalar sign[3];
+    for ( std::size_t d = 0; d < 3; ++d )
+    {
+        if ( d >= NSD )
+        {
+            c[d] = 0;
+            sign[d] = Scalar( 0 );
+            continue;
+        }
+        const int p = ( d == 0 ? i : ( d == 1 ? j : k ) ) - t.dst_lo[d];
+        const int bc = ctx.bc[d];
+        const int qf = ( t.delta[d] == -1 ) ? ( bc - hw + p ) : p;
+        if ( ctx.rr[d] == 2 )
+        {
+            c[d] = ng + t.coarse_pos[d] * ( bc / 2 ) + ( qf / 2 );
+            sign[d] = ( qf % 2 == 0 ) ? Scalar( -1 ) : Scalar( 1 );
+        }
+        else
+        {
+            int raw = ( t.delta[d] == -1 ) ? ( ng + bc - hw + p ) : ( ng + p );
+            if ( ctx.periodic[d] && ctx.level_nb[src_lvl * 3 + d] == 1 )
+                raw = Impl::wrapOwnedCell( raw, ng, bc );
+            c[d] = raw;
+            sign[d] = Scalar( 0 );
+        }
+    }
+
+    Scalar uc[device_halo_max_comp];
+    Scalar gx[device_halo_max_comp];
+    Scalar gy[device_halo_max_comp];
+    Scalar gz[device_halo_max_comp];
+    Scalar utest[device_halo_max_comp];
+
+    if constexpr ( NSD == 3 )
+    {
+        for ( int m = 0; m < ncomp; ++m )
+        {
+            uc[m] = u( sb, c[0], c[1], c[2], m );
+            gx[m] = ( ctx.rr[0] == 2 )
+                        ? Impl::adaptiveMinmod(
+                              u( sb, c[0] + 1, c[1], c[2], m ) - uc[m],
+                              uc[m] - u( sb, c[0] - 1, c[1], c[2], m ) )
+                        : Scalar( 0 );
+            gy[m] = ( ctx.rr[1] == 2 )
+                        ? Impl::adaptiveMinmod(
+                              u( sb, c[0], c[1] + 1, c[2], m ) - uc[m],
+                              uc[m] - u( sb, c[0], c[1] - 1, c[2], m ) )
+                        : Scalar( 0 );
+            gz[m] = ( ctx.rr[2] == 2 )
+                        ? Impl::adaptiveMinmod(
+                              u( sb, c[0], c[1], c[2] + 1, m ) - uc[m],
+                              uc[m] - u( sb, c[0], c[1], c[2] - 1, m ) )
+                        : Scalar( 0 );
+        }
+
+        bool ok = true;
+        for ( int tz = -1; tz <= 1 && ok; tz += 2 )
+            for ( int ty = -1; ty <= 1 && ok; ty += 2 )
+                for ( int tx = -1; tx <= 1 && ok; tx += 2 )
+                {
+                    for ( int m = 0; m < ncomp; ++m )
+                        utest[m] =
+                            uc[m] + Scalar( 0.25 ) * ( Scalar( tx ) * gx[m] +
+                                                       Scalar( ty ) * gy[m] +
+                                                       Scalar( tz ) * gz[m] );
+                    if ( !is_admissible( utest ) )
+                        ok = false;
+                }
+
+        for ( int m = 0; m < ncomp; ++m )
+            out[base + m] =
+                ok ? ( uc[m] +
+                       Scalar( 0.25 ) * ( sign[0] * gx[m] + sign[1] * gy[m] +
+                                          sign[2] * gz[m] ) )
+                   : uc[m];
+    }
+    else
+    {
+        for ( int m = 0; m < ncomp; ++m )
+        {
+            uc[m] = u( sb, c[0], c[1], m );
+            gx[m] =
+                ( ctx.rr[0] == 2 )
+                    ? Impl::adaptiveMinmod( u( sb, c[0] + 1, c[1], m ) - uc[m],
+                                            uc[m] - u( sb, c[0] - 1, c[1], m ) )
+                    : Scalar( 0 );
+            gy[m] =
+                ( ctx.rr[1] == 2 )
+                    ? Impl::adaptiveMinmod( u( sb, c[0], c[1] + 1, m ) - uc[m],
+                                            uc[m] - u( sb, c[0], c[1] - 1, m ) )
+                    : Scalar( 0 );
+            gz[m] = Scalar( 0 );
+        }
+
+        bool ok = true;
+        for ( int ty = -1; ty <= 1 && ok; ty += 2 )
+            for ( int tx = -1; tx <= 1 && ok; tx += 2 )
+            {
+                for ( int m = 0; m < ncomp; ++m )
+                    utest[m] =
+                        uc[m] + Scalar( 0.25 ) * ( Scalar( tx ) * gx[m] +
+                                                   Scalar( ty ) * gy[m] );
+                if ( !is_admissible( utest ) )
+                    ok = false;
+            }
+
+        for ( int m = 0; m < ncomp; ++m )
+            out[base + m] =
+                ok ? ( uc[m] +
+                       Scalar( 0.25 ) * ( sign[0] * gx[m] + sign[1] * gy[m] ) )
+                   : uc[m];
+    }
+}
+
+//---------------------------------------------------------------------------//
+//! Flattened pack kernel: one thread per (task, cell), comp loop inside.
+template <std::size_t NSD, class Scalar, class TaskView, class UView,
+          class LevelsView, class Pred>
+struct DevicePackFunctor
+{
+    TaskView tasks;
+    int ntasks = 0;
+    DeviceHaloCtx ctx;
+    LevelsView levels;
+    UView u;
+    Scalar* scratch;   //!< local destination buffer
+    Scalar* send;      //!< send destination buffer
+    int num_local = 0; //!< tasks below this index pack into scratch
+    Pred is_admissible;
+
+    KOKKOS_INLINE_FUNCTION void operator()( const long w ) const
+    {
+        const int ti = deviceFindTask( tasks, ntasks, w );
+        const DevicePatchTask& t = tasks( ti );
+        long c = w - t.cell_offset;
+        const int nx = t.dst_hi[0] - t.dst_lo[0];
+        const int ny = t.dst_hi[1] - t.dst_lo[1];
+        const int i = t.dst_lo[0] + static_cast<int>( c % nx );
+        c /= nx;
+        const int j = t.dst_lo[1] + static_cast<int>( c % ny );
+        c /= ny;
+        const int k = ( NSD == 3 ) ? t.dst_lo[2] + static_cast<int>( c ) : 0;
+        Scalar* out = ( ti < num_local ) ? scratch : send;
+        devicePackCell<NSD, Scalar>( t, i, j, k, ctx, levels, u, out,
+                                     is_admissible );
+    }
+};
+
+//! Flattened unpack kernel: writes packed cell data into destination ghosts.
+template <std::size_t NSD, class Scalar, class TaskView, class UView>
+struct DeviceUnpackFunctor
+{
+    TaskView tasks;
+    int ntasks = 0;
+    int ncomp = 0;
+    UView u;
+    const Scalar* in;
+
+    KOKKOS_INLINE_FUNCTION void operator()( const long w ) const
+    {
+        const int ti = deviceFindTask( tasks, ntasks, w );
+        const DevicePatchTask& t = tasks( ti );
+        long c = w - t.cell_offset;
+        const int nx = t.dst_hi[0] - t.dst_lo[0];
+        const int ny = t.dst_hi[1] - t.dst_lo[1];
+        const int i = t.dst_lo[0] + static_cast<int>( c % nx );
+        c /= nx;
+        const int j = t.dst_lo[1] + static_cast<int>( c % ny );
+        c /= ny;
+        const int k = ( NSD == 3 ) ? t.dst_lo[2] + static_cast<int>( c ) : 0;
+        const long base = t.buf_offset + ( w - t.cell_offset ) * ncomp;
+        if constexpr ( NSD == 3 )
+        {
+            for ( int m = 0; m < ncomp; ++m )
+                u( t.dst_gid, i, j, k, m ) = in[base + m];
+        }
+        else
+        {
+            for ( int m = 0; m < ncomp; ++m )
+                u( t.dst_gid, i, j, m ) = in[base + m];
+        }
+    }
+};
 
 } // namespace Impl
 
@@ -243,15 +628,16 @@ class AdaptiveHalo
         finalizePlan( ggrid, p1_raw, _phase1_plan );
         for ( int lvl = 1; lvl <= _max_level; ++lvl )
             finalizePlan( ggrid, c2f_raw[lvl], _coarse_to_fine_plans[lvl] );
+
+        buildDevicePlans();
     }
 
     //! Standard Cabana Halo::gather interface (unconstrained TVD slopes).
     template <class ExecutionSpace>
     void gather( const ExecutionSpace&, ArrayType& array ) const
     {
-        exchangeWithBoundaries(
-            array, []( const value_type* ) { return true; },
-            []( const int ) {} );
+        exchangeWithBoundaries( array, Impl::AlwaysAdmissible<value_type>{},
+                                []( const int ) {} );
     }
 
     //! Standard Cabana Halo::scatter interface (no-op: ghosts already written).
@@ -274,29 +660,24 @@ class AdaptiveHalo
                                  AdmissiblePred&& is_admissible,
                                  LevelBcFn&& fill_level_bc ) const
     {
+        // Device-resident execution: the full exchange runs as kernel
+        // sequences on the array's own memory space with zero bulk
+        // host roundtrips. Phase order is a hard data dependency: level-l
+        // coarse-to-fine prolongation reads coarse ghost cells that must
+        // already hold same-level exchanges and physical boundary values.
         auto dev_view = array.view();
-        auto host_view = Kokkos::create_mirror_view( dev_view );
-        Kokkos::deep_copy( host_view, dev_view );
 
-        executePlan( _phase1_plan, host_view, is_admissible, 3100 );
-
-        Kokkos::deep_copy( dev_view, host_view );
+        executePlanDevice( _dev_phase1, _phase1_plan, dev_view, is_admissible,
+                           3100 );
         Kokkos::fence();
         fill_level_bc( 0 );
 
-        if ( _max_level > 0 )
+        for ( int lvl = 1; lvl <= _max_level; ++lvl )
         {
-            Kokkos::deep_copy( host_view, dev_view );
-            for ( int lvl = 1; lvl <= _max_level; ++lvl )
-            {
-                executePlan( _coarse_to_fine_plans[lvl], host_view,
-                             is_admissible, 3200 + lvl );
-                Kokkos::deep_copy( dev_view, host_view );
-                Kokkos::fence();
-                fill_level_bc( lvl );
-                if ( lvl < _max_level )
-                    Kokkos::deep_copy( host_view, dev_view );
-            }
+            executePlanDevice( _dev_c2f[lvl], _coarse_to_fine_plans[lvl],
+                               dev_view, is_admissible, 3200 + lvl );
+            Kokkos::fence();
+            fill_level_bc( lvl );
         }
     }
 
@@ -314,6 +695,337 @@ class AdaptiveHalo
 
     RankExchangePlan _phase1_plan;
     std::vector<RankExchangePlan> _coarse_to_fine_plans;
+
+    //-----------------------------------------------------------------------//
+    // Device-side execution state (built once per regrid).
+    using device_memory_space = typename ArrayType::memory_space;
+    using device_plan_type = Impl::DevicePlan<value_type, device_memory_space>;
+    template <class T>
+    using device_view = Kokkos::View<T*, device_memory_space>;
+
+    Impl::DeviceHaloCtx _dev_ctx{};
+    device_view<int> _dev_levels;
+    device_plan_type _dev_phase1;
+    std::vector<device_plan_type> _dev_c2f;
+
+    //! Upload one host plan into device-resident tables and buffers.
+    static device_plan_type uploadDevicePlan( const RankExchangePlan& plan,
+                                              const int num_comp )
+    {
+        device_plan_type dp;
+        const std::size_t nlocal = plan.local_tasks.size();
+        const std::size_t nsend = plan.send_tasks.size();
+        const std::size_t nrecv = plan.recv_tasks.size();
+
+        // Concatenate local then send into one pack task table.
+        Kokkos::View<Impl::DevicePatchTask*, Kokkos::HostSpace> h_pack(
+            "halo_pack_tasks_host", nlocal + nsend );
+        Kokkos::View<Impl::DevicePatchTask*, Kokkos::HostSpace> h_uloc(
+            "halo_unpack_local_host", nlocal );
+        Kokkos::View<Impl::DevicePatchTask*, Kokkos::HostSpace> h_urecv(
+            "halo_unpack_recv_host", nrecv );
+
+        long cell_prefix = 0;
+        long scratch_scalars = 0;
+        for ( std::size_t idx = 0; idx < nlocal; ++idx )
+        {
+            const auto& t = plan.local_tasks[idx];
+            Impl::DevicePatchTask dt;
+            dt.op = static_cast<int>( t.op );
+            dt.src_gid = t.src_gid;
+            dt.dst_gid = t.dst_gid;
+            int ncells = 1;
+            for ( std::size_t d = 0; d < num_space_dim; ++d )
+            {
+                dt.delta[d] = t.delta[d];
+                dt.dst_lo[d] = t.dst_lo[d];
+                dt.dst_hi[d] = t.dst_hi[d];
+                dt.coarse_pos[d] = t.coarse_pos[d];
+                ncells *= t.dst_hi[d] - t.dst_lo[d];
+            }
+            dt.ncells = ncells;
+            dt.cell_offset = cell_prefix;
+            // Local tasks pack densely into the scratch buffer.
+            dt.buf_offset = scratch_scalars;
+            scratch_scalars += static_cast<long>( t.scalar_count );
+            cell_prefix += ncells;
+            h_pack( idx ) = dt;
+            h_uloc( idx ) = dt;
+        }
+        dp.total_unpack_local = cell_prefix;
+        const long local_cells_end = cell_prefix;
+
+        for ( std::size_t idx = 0; idx < nsend; ++idx )
+        {
+            const auto& t = plan.send_tasks[idx];
+            Impl::DevicePatchTask dt;
+            dt.op = static_cast<int>( t.op );
+            dt.src_gid = t.src_gid;
+            dt.dst_gid = t.dst_gid;
+            int ncells = 1;
+            for ( std::size_t d = 0; d < num_space_dim; ++d )
+            {
+                dt.delta[d] = t.delta[d];
+                dt.dst_lo[d] = t.dst_lo[d];
+                dt.dst_hi[d] = t.dst_hi[d];
+                dt.coarse_pos[d] = t.coarse_pos[d];
+                ncells *= t.dst_hi[d] - t.dst_lo[d];
+            }
+            dt.ncells = ncells;
+            dt.cell_offset = cell_prefix;
+            dt.buf_offset = static_cast<long>( t.buf_offset );
+            cell_prefix += ncells;
+            h_pack( nlocal + idx ) = dt;
+        }
+        dp.total_pack_cells = cell_prefix;
+        dp.num_send_tasks = static_cast<int>( nsend );
+        (void)local_cells_end;
+
+        long recv_cells = 0;
+        for ( std::size_t idx = 0; idx < nrecv; ++idx )
+        {
+            const auto& t = plan.recv_tasks[idx];
+            Impl::DevicePatchTask dt;
+            dt.op = static_cast<int>( t.op );
+            dt.src_gid = t.src_gid;
+            dt.dst_gid = t.dst_gid;
+            int ncells = 1;
+            for ( std::size_t d = 0; d < num_space_dim; ++d )
+            {
+                dt.delta[d] = t.delta[d];
+                dt.dst_lo[d] = t.dst_lo[d];
+                dt.dst_hi[d] = t.dst_hi[d];
+                dt.coarse_pos[d] = t.coarse_pos[d];
+                ncells *= t.dst_hi[d] - t.dst_lo[d];
+            }
+            dt.ncells = ncells;
+            dt.cell_offset = recv_cells;
+            dt.buf_offset = static_cast<long>( t.buf_offset );
+            recv_cells += ncells;
+            h_urecv( idx ) = dt;
+        }
+        dp.total_unpack_recv = recv_cells;
+
+        dp.send_scalars =
+            plan.send_offsets.empty() ? 0 : plan.send_offsets.back();
+        dp.recv_scalars =
+            plan.recv_offsets.empty() ? 0 : plan.recv_offsets.back();
+
+        if ( nlocal + nsend > 0 )
+        {
+            dp.pack_tasks = device_view<Impl::DevicePatchTask>(
+                "halo_pack_tasks", nlocal + nsend );
+            Kokkos::deep_copy( dp.pack_tasks, h_pack );
+        }
+        if ( nlocal > 0 )
+        {
+            dp.unpack_local = device_view<Impl::DevicePatchTask>(
+                "halo_unpack_local", nlocal );
+            Kokkos::deep_copy( dp.unpack_local, h_uloc );
+        }
+        if ( nrecv > 0 )
+        {
+            dp.unpack_recv =
+                device_view<Impl::DevicePatchTask>( "halo_unpack_recv", nrecv );
+            Kokkos::deep_copy( dp.unpack_recv, h_urecv );
+        }
+        if ( scratch_scalars > 0 )
+            dp.local_scratch =
+                device_view<value_type>( "halo_scratch", scratch_scalars );
+        if ( dp.send_scalars > 0 )
+            dp.send_buf =
+                device_view<value_type>( "halo_send", dp.send_scalars );
+        if ( dp.recv_scalars > 0 )
+            dp.recv_buf =
+                device_view<value_type>( "halo_recv", dp.recv_scalars );
+        dp.valid = true;
+        (void)num_comp;
+        return dp;
+    }
+
+    //! Build all device-side plan tables after the host plans are final.
+    void buildDevicePlans()
+    {
+        _dev_ctx.ng = _array_ng;
+        _dev_ctx.hw = _halo_width;
+        _dev_ctx.ncomp = _num_comp;
+        _dev_ctx.nchild = _shape.numChildren();
+        for ( std::size_t d = 0; d < num_space_dim; ++d )
+        {
+            _dev_ctx.bc[d] = _shape.block_cells[d];
+            _dev_ctx.rr[d] = _shape.refine_ratio[d];
+            _dev_ctx.periodic[d] = _periodic[d] ? 1 : 0;
+        }
+        for ( int lvl = 0; lvl <= _max_level; ++lvl )
+            for ( std::size_t d = 0; d < num_space_dim; ++d )
+                _dev_ctx.level_nb[lvl * 3 + d] = _level_num_blocks[lvl][d];
+
+        Kokkos::View<int*, Kokkos::HostSpace> h_levels( "halo_levels_host",
+                                                        _local_levels.size() );
+        for ( std::size_t idx = 0; idx < _local_levels.size(); ++idx )
+            h_levels( idx ) = _local_levels[idx];
+        _dev_levels = device_view<int>( "halo_levels", _local_levels.size() );
+        Kokkos::deep_copy( _dev_levels, h_levels );
+
+        if ( _num_comp > Impl::device_halo_max_comp )
+            throw std::runtime_error(
+                "Cabana::Grid::AdaptiveHalo: num_comp exceeds device "
+                "register cap" );
+
+        _dev_phase1 = uploadDevicePlan( _phase1_plan, _num_comp );
+        _dev_c2f.clear();
+        for ( int lvl = 0; lvl <= _max_level; ++lvl )
+            _dev_c2f.push_back(
+                uploadDevicePlan( _coarse_to_fine_plans[lvl], _num_comp ) );
+    }
+
+    //! True when device buffers may be handed to MPI directly.
+    static bool mpiDeviceDirect()
+    {
+        if constexpr ( Kokkos::SpaceAccessibility<
+                           Kokkos::HostSpace, device_memory_space>::accessible )
+        {
+            return true; // host memory: trivially MPI-safe
+        }
+        else
+        {
+#if defined( MPIX_CUDA_AWARE_SUPPORT )
+            return MPIX_Query_cuda_support() != 0;
+#else
+            return true; // UCX-based CUDA-aware OpenMPI is a documented
+                         // runtime requirement for CUDA builds
+#endif
+        }
+    }
+
+    /*!
+      \brief Device execution of one exchange plan: no host roundtrips.
+      Order: post Irecv, pack (local+send) on device, Isend, unpack local
+      while MPI flies, wait, unpack recv.
+    */
+    template <class DeviceViewType, class AdmissiblePred>
+    void executePlanDevice( const device_plan_type& dp,
+                            const RankExchangePlan& plan, DeviceViewType& u,
+                            AdmissiblePred&& is_admissible,
+                            const int mpi_tag ) const
+    {
+        using exec_space = typename device_memory_space::execution_space;
+        constexpr std::size_t NSD = num_space_dim;
+        using pack_f = Impl::DevicePackFunctor<
+            NSD, value_type, device_view<Impl::DevicePatchTask>, DeviceViewType,
+            device_view<int>, std::decay_t<AdmissiblePred>>;
+        using unpack_f =
+            Impl::DeviceUnpackFunctor<NSD, value_type,
+                                      device_view<Impl::DevicePatchTask>,
+                                      DeviceViewType>;
+
+        const bool direct = mpiDeviceDirect();
+        const MPI_Datatype mpi_type = MpiTraits<value_type>::type();
+
+        // Host staging fallback buffers for non-CUDA-aware MPI.
+        std::vector<value_type> h_send, h_recv;
+        const value_type* send_ptr = dp.send_buf.data();
+        value_type* recv_ptr = dp.recv_buf.data();
+        if ( !direct )
+        {
+            h_send.resize( dp.send_scalars );
+            h_recv.resize( dp.recv_scalars );
+            send_ptr = h_send.data();
+            recv_ptr = h_recv.data();
+        }
+
+        // Post receives first: they never depend on the pack kernel.
+        std::vector<MPI_Request> reqs;
+        reqs.reserve( plan.recv_ranks.size() + plan.send_ranks.size() );
+        for ( std::size_t idx = 0; idx < plan.recv_ranks.size(); ++idx )
+        {
+            const int cnt = static_cast<int>( plan.recv_offsets[idx + 1] -
+                                              plan.recv_offsets[idx] );
+            MPI_Request req;
+            MPI_Irecv(
+                const_cast<value_type*>( recv_ptr ) + plan.recv_offsets[idx],
+                cnt, mpi_type, plan.recv_ranks[idx], mpi_tag, _comm, &req );
+            reqs.push_back( req );
+        }
+
+        if ( dp.total_pack_cells > 0 )
+        {
+            pack_f pf{ dp.pack_tasks,
+                       static_cast<int>( dp.pack_tasks.extent( 0 ) ),
+                       _dev_ctx,
+                       _dev_levels,
+                       u,
+                       dp.local_scratch.data(),
+                       dp.send_buf.data(),
+                       static_cast<int>( dp.pack_tasks.extent( 0 ) ) -
+                           dp.num_send_tasks,
+                       is_admissible };
+            Kokkos::parallel_for(
+                "halo_dev_pack",
+                Kokkos::RangePolicy<exec_space, long>( 0, dp.total_pack_cells ),
+                pf );
+            Kokkos::fence();
+        }
+
+        // Stage send buffer through host when MPI is not device-aware.
+        if ( !direct && dp.send_scalars > 0 )
+        {
+            Kokkos::deep_copy(
+                Kokkos::View<value_type*, Kokkos::HostSpace,
+                             Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                    h_send.data(), dp.send_scalars ),
+                dp.send_buf );
+        }
+
+        for ( std::size_t idx = 0; idx < plan.send_ranks.size(); ++idx )
+        {
+            const int cnt = static_cast<int>( plan.send_offsets[idx + 1] -
+                                              plan.send_offsets[idx] );
+            MPI_Request req;
+            MPI_Isend(
+                const_cast<value_type*>( send_ptr ) + plan.send_offsets[idx],
+                cnt, mpi_type, plan.send_ranks[idx], mpi_tag, _comm, &req );
+            reqs.push_back( req );
+        }
+
+        // Unpack local tasks while MPI is in flight.
+        if ( dp.total_unpack_local > 0 )
+        {
+            unpack_f uf{ dp.unpack_local,
+                         static_cast<int>( dp.unpack_local.extent( 0 ) ),
+                         _num_comp, u, dp.local_scratch.data() };
+            Kokkos::parallel_for( "halo_dev_unpack_local",
+                                  Kokkos::RangePolicy<exec_space, long>(
+                                      0, dp.total_unpack_local ),
+                                  uf );
+        }
+
+        if ( !reqs.empty() )
+            MPI_Waitall( static_cast<int>( reqs.size() ), reqs.data(),
+                         MPI_STATUSES_IGNORE );
+
+        // Move received data back to device in the staged case.
+        if ( !direct && dp.recv_scalars > 0 )
+        {
+            Kokkos::deep_copy(
+                dp.recv_buf,
+                Kokkos::View<const value_type*, Kokkos::HostSpace,
+                             Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
+                    h_recv.data(), dp.recv_scalars ) );
+        }
+
+        if ( dp.total_unpack_recv > 0 )
+        {
+            unpack_f uf{ dp.unpack_recv,
+                         static_cast<int>( dp.unpack_recv.extent( 0 ) ),
+                         _num_comp, u, dp.recv_buf.data() };
+            Kokkos::parallel_for( "halo_dev_unpack_recv",
+                                  Kokkos::RangePolicy<exec_space, long>(
+                                      0, dp.total_unpack_recv ),
+                                  uf );
+        }
+        Kokkos::fence();
+    }
 
     template <class Fn>
     static void forEachDelta( Fn&& fn )
@@ -483,383 +1195,6 @@ class AdaptiveHalo
             }
             plan.recv_offsets.push_back( off );
         }
-    }
-
-    template <class HostView, class AdmissiblePred>
-    void packTask( const PatchTask& t, const HostView& u, value_type* out,
-                   AdmissiblePred&& is_admissible ) const
-    {
-        const int sb = t.src_gid;
-        const int src_lvl = _local_levels[sb];
-        const int ng = _array_ng;
-        const int hw = _halo_width;
-        const int ncomp = _num_comp;
-
-        if ( t.op == PatchOp::SameCopy )
-        {
-            auto mapIdx = [&]( const std::size_t d, const int p )
-            {
-                const int bc = _shape.block_cells[d];
-                int raw =
-                    ( t.delta[d] == -1 ) ? ( ng + bc - hw + p ) : ( ng + p );
-                if ( _periodic[d] && _level_num_blocks[src_lvl][d] == 1 )
-                    raw = Impl::wrapOwnedCell( raw, ng, bc );
-                return raw;
-            };
-
-            std::size_t ptr = 0;
-            if constexpr ( 3 == num_space_dim )
-            {
-                for ( int k = t.dst_lo[2]; k < t.dst_hi[2]; ++k )
-                {
-                    const int sk = mapIdx( 2, k - t.dst_lo[2] );
-                    for ( int j = t.dst_lo[1]; j < t.dst_hi[1]; ++j )
-                    {
-                        const int sj = mapIdx( 1, j - t.dst_lo[1] );
-                        for ( int i = t.dst_lo[0]; i < t.dst_hi[0]; ++i )
-                        {
-                            const int si = mapIdx( 0, i - t.dst_lo[0] );
-                            for ( int m = 0; m < ncomp; ++m )
-                                out[ptr++] = u( sb, si, sj, sk, m );
-                        }
-                    }
-                }
-            }
-            else
-            {
-                for ( int j = t.dst_lo[1]; j < t.dst_hi[1]; ++j )
-                {
-                    const int sj = mapIdx( 1, j - t.dst_lo[1] );
-                    for ( int i = t.dst_lo[0]; i < t.dst_hi[0]; ++i )
-                    {
-                        const int si = mapIdx( 0, i - t.dst_lo[0] );
-                        for ( int m = 0; m < ncomp; ++m )
-                            out[ptr++] = u( sb, si, sj, m );
-                    }
-                }
-            }
-        }
-        else if ( t.op == PatchOp::FineToCoarse )
-        {
-            const value_type inv_nchild =
-                value_type( 1 ) /
-                static_cast<value_type>( _shape.numChildren() );
-            auto fineBase = [&]( const std::size_t d, const int q )
-            {
-                const int bc = _shape.block_cells[d];
-                const int r = _shape.refine_ratio[d];
-                if ( r == 2 )
-                {
-                    if ( t.delta[d] == -1 )
-                        return ng + bc - 2 * hw + 2 * q;
-                    return ng + 2 * q;
-                }
-                int raw =
-                    ( t.delta[d] == -1 ) ? ( ng + bc - hw + q ) : ( ng + q );
-                if ( _periodic[d] && _level_num_blocks[src_lvl][d] == 1 )
-                    raw = Impl::wrapOwnedCell( raw, ng, bc );
-                return raw;
-            };
-
-            std::size_t ptr = 0;
-            std::vector<value_type> acc( ncomp );
-            if constexpr ( 3 == num_space_dim )
-            {
-                const int rx = _shape.refine_ratio[0];
-                const int ry = _shape.refine_ratio[1];
-                const int rz = _shape.refine_ratio[2];
-                for ( int k = t.dst_lo[2]; k < t.dst_hi[2]; ++k )
-                {
-                    const int fk0 = fineBase( 2, k - t.dst_lo[2] );
-                    for ( int j = t.dst_lo[1]; j < t.dst_hi[1]; ++j )
-                    {
-                        const int fj0 = fineBase( 1, j - t.dst_lo[1] );
-                        for ( int i = t.dst_lo[0]; i < t.dst_hi[0]; ++i )
-                        {
-                            const int fi0 = fineBase( 0, i - t.dst_lo[0] );
-                            std::fill( acc.begin(), acc.end(),
-                                       value_type( 0 ) );
-                            for ( int oz = 0; oz < rz; ++oz )
-                                for ( int oy = 0; oy < ry; ++oy )
-                                    for ( int ox = 0; ox < rx; ++ox )
-                                        for ( int m = 0; m < ncomp; ++m )
-                                        {
-                                            acc[m] += u( sb, fi0 + ox, fj0 + oy,
-                                                         fk0 + oz, m );
-                                        }
-                            for ( int m = 0; m < ncomp; ++m )
-                                out[ptr++] = acc[m] * inv_nchild;
-                        }
-                    }
-                }
-            }
-            else
-            {
-                const int rx = _shape.refine_ratio[0];
-                const int ry = _shape.refine_ratio[1];
-                for ( int j = t.dst_lo[1]; j < t.dst_hi[1]; ++j )
-                {
-                    const int fj0 = fineBase( 1, j - t.dst_lo[1] );
-                    for ( int i = t.dst_lo[0]; i < t.dst_hi[0]; ++i )
-                    {
-                        const int fi0 = fineBase( 0, i - t.dst_lo[0] );
-                        std::fill( acc.begin(), acc.end(), value_type( 0 ) );
-                        for ( int oy = 0; oy < ry; ++oy )
-                            for ( int ox = 0; ox < rx; ++ox )
-                                for ( int m = 0; m < ncomp; ++m )
-                                    acc[m] += u( sb, fi0 + ox, fj0 + oy, m );
-                        for ( int m = 0; m < ncomp; ++m )
-                            out[ptr++] = acc[m] * inv_nchild;
-                    }
-                }
-            }
-        }
-        else
-        {
-            auto mapCoarse = [&]( const std::size_t d, const int p, int& c_idx,
-                                  value_type& sign )
-            {
-                const int bc = _shape.block_cells[d];
-                const int r = _shape.refine_ratio[d];
-                const int qf = ( t.delta[d] == -1 ) ? ( bc - hw + p ) : p;
-                if ( r == 2 )
-                {
-                    c_idx = ng + t.coarse_pos[d] * ( bc / 2 ) + ( qf / 2 );
-                    sign = ( qf % 2 == 0 ) ? value_type( -1 ) : value_type( 1 );
-                }
-                else
-                {
-                    int raw = ( t.delta[d] == -1 ) ? ( ng + bc - hw + p )
-                                                   : ( ng + p );
-                    if ( _periodic[d] && _level_num_blocks[src_lvl][d] == 1 )
-                        raw = Impl::wrapOwnedCell( raw, ng, bc );
-                    c_idx = raw;
-                    sign = value_type( 0 );
-                }
-            };
-
-            std::size_t ptr = 0;
-            std::vector<value_type> uc( ncomp ), gx( ncomp ), gy( ncomp ),
-                gz( ncomp ), utest( ncomp );
-
-            if constexpr ( 3 == num_space_dim )
-            {
-                for ( int k = t.dst_lo[2]; k < t.dst_hi[2]; ++k )
-                {
-                    int ck = 0;
-                    value_type sz = 0;
-                    mapCoarse( 2, k - t.dst_lo[2], ck, sz );
-                    for ( int j = t.dst_lo[1]; j < t.dst_hi[1]; ++j )
-                    {
-                        int cj = 0;
-                        value_type sy = 0;
-                        mapCoarse( 1, j - t.dst_lo[1], cj, sy );
-                        for ( int i = t.dst_lo[0]; i < t.dst_hi[0]; ++i )
-                        {
-                            int ci = 0;
-                            value_type sx = 0;
-                            mapCoarse( 0, i - t.dst_lo[0], ci, sx );
-
-                            for ( int m = 0; m < ncomp; ++m )
-                            {
-                                uc[m] = u( sb, ci, cj, ck, m );
-                                gx[m] = ( _shape.refine_ratio[0] == 2 )
-                                            ? Impl::adaptiveMinmod(
-                                                  u( sb, ci + 1, cj, ck, m ) -
-                                                      uc[m],
-                                                  uc[m] - u( sb, ci - 1, cj, ck,
-                                                             m ) )
-                                            : value_type( 0 );
-                                gy[m] = ( _shape.refine_ratio[1] == 2 )
-                                            ? Impl::adaptiveMinmod(
-                                                  u( sb, ci, cj + 1, ck, m ) -
-                                                      uc[m],
-                                                  uc[m] - u( sb, ci, cj - 1, ck,
-                                                             m ) )
-                                            : value_type( 0 );
-                                gz[m] = ( _shape.refine_ratio[2] == 2 )
-                                            ? Impl::adaptiveMinmod(
-                                                  u( sb, ci, cj, ck + 1, m ) -
-                                                      uc[m],
-                                                  uc[m] - u( sb, ci, cj, ck - 1,
-                                                             m ) )
-                                            : value_type( 0 );
-                            }
-
-                            bool ok = true;
-                            for ( int tz = -1; tz <= 1 && ok; tz += 2 )
-                                for ( int ty = -1; ty <= 1 && ok; ty += 2 )
-                                    for ( int tx = -1; tx <= 1 && ok; tx += 2 )
-                                    {
-                                        for ( int m = 0; m < ncomp; ++m )
-                                        {
-                                            utest[m] =
-                                                uc[m] +
-                                                value_type( 0.25 ) *
-                                                    ( value_type( tx ) * gx[m] +
-                                                      value_type( ty ) * gy[m] +
-                                                      value_type( tz ) *
-                                                          gz[m] );
-                                        }
-                                        if ( !is_admissible( utest.data() ) )
-                                            ok = false;
-                                    }
-
-                            for ( int m = 0; m < ncomp; ++m )
-                            {
-                                out[ptr++] = ok ? ( uc[m] + value_type( 0.25 ) *
-                                                                ( sx * gx[m] +
-                                                                  sy * gy[m] +
-                                                                  sz * gz[m] ) )
-                                                : uc[m];
-                            }
-                        }
-                    }
-                }
-            }
-            else
-            {
-                for ( int j = t.dst_lo[1]; j < t.dst_hi[1]; ++j )
-                {
-                    int cj = 0;
-                    value_type sy = 0;
-                    mapCoarse( 1, j - t.dst_lo[1], cj, sy );
-                    for ( int i = t.dst_lo[0]; i < t.dst_hi[0]; ++i )
-                    {
-                        int ci = 0;
-                        value_type sx = 0;
-                        mapCoarse( 0, i - t.dst_lo[0], ci, sx );
-
-                        for ( int m = 0; m < ncomp; ++m )
-                        {
-                            uc[m] = u( sb, ci, cj, m );
-                            gx[m] = ( _shape.refine_ratio[0] == 2 )
-                                        ? Impl::adaptiveMinmod(
-                                              u( sb, ci + 1, cj, m ) - uc[m],
-                                              uc[m] - u( sb, ci - 1, cj, m ) )
-                                        : value_type( 0 );
-                            gy[m] = ( _shape.refine_ratio[1] == 2 )
-                                        ? Impl::adaptiveMinmod(
-                                              u( sb, ci, cj + 1, m ) - uc[m],
-                                              uc[m] - u( sb, ci, cj - 1, m ) )
-                                        : value_type( 0 );
-                        }
-
-                        bool ok = true;
-                        for ( int ty = -1; ty <= 1 && ok; ty += 2 )
-                            for ( int tx = -1; tx <= 1 && ok; tx += 2 )
-                            {
-                                for ( int m = 0; m < ncomp; ++m )
-                                {
-                                    utest[m] = uc[m] +
-                                               value_type( 0.25 ) *
-                                                   ( value_type( tx ) * gx[m] +
-                                                     value_type( ty ) * gy[m] );
-                                }
-                                if ( !is_admissible( utest.data() ) )
-                                    ok = false;
-                            }
-
-                        for ( int m = 0; m < ncomp; ++m )
-                        {
-                            out[ptr++] =
-                                ok ? ( uc[m] + value_type( 0.25 ) *
-                                                   ( sx * gx[m] + sy * gy[m] ) )
-                                   : uc[m];
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    template <class HostView>
-    void unpackTask( const PatchTask& t, HostView& u,
-                     const value_type* in ) const
-    {
-        const int db = t.dst_gid;
-        const int ncomp = _num_comp;
-        std::size_t ptr = 0;
-        if constexpr ( 3 == num_space_dim )
-        {
-            for ( int k = t.dst_lo[2]; k < t.dst_hi[2]; ++k )
-                for ( int j = t.dst_lo[1]; j < t.dst_hi[1]; ++j )
-                    for ( int i = t.dst_lo[0]; i < t.dst_hi[0]; ++i )
-                        for ( int m = 0; m < ncomp; ++m )
-                            u( db, i, j, k, m ) = in[ptr++];
-        }
-        else
-        {
-            for ( int j = t.dst_lo[1]; j < t.dst_hi[1]; ++j )
-                for ( int i = t.dst_lo[0]; i < t.dst_hi[0]; ++i )
-                    for ( int m = 0; m < ncomp; ++m )
-                        u( db, i, j, m ) = in[ptr++];
-        }
-    }
-
-    template <class HostView, class AdmissiblePred>
-    void executePlan( const RankExchangePlan& plan, HostView& u,
-                      AdmissiblePred&& is_admissible, const int mpi_tag ) const
-    {
-        std::size_t local_total = 0;
-        std::vector<std::size_t> local_off( plan.local_tasks.size() );
-        for ( std::size_t idx = 0; idx < plan.local_tasks.size(); ++idx )
-        {
-            local_off[idx] = local_total;
-            local_total += plan.local_tasks[idx].scalar_count;
-        }
-        std::vector<value_type> local_scratch( local_total );
-        for ( std::size_t idx = 0; idx < plan.local_tasks.size(); ++idx )
-        {
-            packTask( plan.local_tasks[idx], u,
-                      local_scratch.data() + local_off[idx], is_admissible );
-        }
-
-        const std::size_t send_total =
-            plan.send_offsets.empty() ? 0 : plan.send_offsets.back();
-        const std::size_t recv_total =
-            plan.recv_offsets.empty() ? 0 : plan.recv_offsets.back();
-        std::vector<value_type> send_buf( send_total );
-        std::vector<value_type> recv_buf( recv_total );
-
-        for ( const auto& t : plan.send_tasks )
-            packTask( t, u, send_buf.data() + t.buf_offset, is_admissible );
-
-        const MPI_Datatype mpi_type = MpiTraits<value_type>::type();
-        std::vector<MPI_Request> reqs;
-        reqs.reserve( plan.recv_ranks.size() + plan.send_ranks.size() );
-
-        for ( std::size_t i = 0; i < plan.recv_ranks.size(); ++i )
-        {
-            const int cnt = static_cast<int>( plan.recv_offsets[i + 1] -
-                                              plan.recv_offsets[i] );
-            MPI_Request req;
-            MPI_Irecv( recv_buf.data() + plan.recv_offsets[i], cnt, mpi_type,
-                       plan.recv_ranks[i], mpi_tag, _comm, &req );
-            reqs.push_back( req );
-        }
-        for ( std::size_t i = 0; i < plan.send_ranks.size(); ++i )
-        {
-            const int cnt = static_cast<int>( plan.send_offsets[i + 1] -
-                                              plan.send_offsets[i] );
-            MPI_Request req;
-            MPI_Isend( send_buf.data() + plan.send_offsets[i], cnt, mpi_type,
-                       plan.send_ranks[i], mpi_tag, _comm, &req );
-            reqs.push_back( req );
-        }
-
-        for ( std::size_t idx = 0; idx < plan.local_tasks.size(); ++idx )
-        {
-            unpackTask( plan.local_tasks[idx], u,
-                        local_scratch.data() + local_off[idx] );
-        }
-
-        if ( !reqs.empty() )
-            MPI_Waitall( static_cast<int>( reqs.size() ), reqs.data(),
-                         MPI_STATUSES_IGNORE );
-
-        for ( const auto& t : plan.recv_tasks )
-            unpackTask( t, u, recv_buf.data() + t.buf_offset );
     }
 };
 

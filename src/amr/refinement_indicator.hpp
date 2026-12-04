@@ -50,7 +50,7 @@ KOKKOS_INLINE_FUNCTION Scalar lohner1D( const Scalar qm, const Scalar q0,
 //! Physics positivity admissibility check for conservative state prolongation.
 template <class ModelType>
     requires model::IsEulerModel<ModelType>::value
-inline bool
+KOKKOS_INLINE_FUNCTION bool
 isAdmissibleState( const Scalar* U,
                    const typename ModelType::Params& params ) noexcept
 {
@@ -58,9 +58,31 @@ isAdmissibleState( const Scalar* U,
     ModelType::consToPrim( U, P, params );
     const Scalar rho = P[ModelType::PIdx::rho];
     const Scalar p = P[ModelType::PIdx::p];
-    return std::isfinite( rho ) && std::isfinite( p ) &&
-           ( rho > Scalar( 1.0e-13 ) ) && ( p > Scalar( 1.0e-13 ) );
+    // Portable finite check without std::isfinite: NaN fails x == x,
+    // infinities fail x - x == 0 (inf - inf is NaN).
+    const bool rho_finite = ( rho == rho ) && ( rho - rho == Scalar( 0 ) );
+    const bool p_finite = ( p == p ) && ( p - p == Scalar( 0 ) );
+    return rho_finite && p_finite && ( rho > Scalar( 1.0e-13 ) ) &&
+           ( p > Scalar( 1.0e-13 ) );
 }
+
+//---------------------------------------------------------------------------//
+/*!
+  \brief Device-copyable admissibility predicate for halo prolongation.
+  Holds the model params by value so device kernels can invoke it; the
+  halo pack functors capture the predicate by value.
+*/
+template <class ModelType>
+    requires model::IsEulerModel<ModelType>::value
+struct AdmissibleStatePred
+{
+    typename ModelType::Params params;
+
+    KOKKOS_INLINE_FUNCTION bool operator()( const Scalar* U ) const noexcept
+    {
+        return isAdmissibleState<ModelType>( U, params );
+    }
+};
 
 //---------------------------------------------------------------------------//
 //! Evaluate per-local-block Lohner refinement flags across density & pressure.

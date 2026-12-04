@@ -94,8 +94,9 @@ void Solver::allocateFieldsForMesh( const bool allocate_state )
 //---------------------------------------------------------------------------//
 void Solver::prepareGhosts( field_type& u ) const
 {
-    auto is_admissible = [this]( const Scalar* cons ) noexcept
-    { return amr::isAdmissibleState<ModelType>( cons, _params ); };
+    // Device-copyable predicate: params held by value so halo pack kernels
+    // can invoke it on any execution space.
+    const amr::AdmissibleStatePred<ModelType> is_admissible{ _params };
     auto fill_level_bc = [this, &u]( const int level )
     { _boundaries.fillPhysicalBoundaries( _mesh, u, level ); };
     u.fillGhosts( is_admissible, fill_level_bc );
