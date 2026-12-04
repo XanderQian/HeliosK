@@ -24,6 +24,18 @@ HeliosK is a dimension-aware finite-volume hydrodynamics solver built on Kokkos,
 - MPI mesh decomposition with YAML-driven simulation configuration
 - Multiblock Silo output for visualization and analysis
 
+## Block AMR in action
+
+<p align="center">
+  <img src="assets/riemann2d-amr.png" alt="Two-dimensional Riemann problem solved with block AMR" width="880">
+</p>
+
+Two-dimensional Riemann problem at *t* = 0.3 on a 128×128 root grid with three refinement
+levels (effective 1024×1024 finest resolution), computed with 32 MPI ranks. Density contours
+resolve the spiral jet roll-up and contact-surface instabilities while the adaptive quadtree
+tracks the shock system with level-3 blocks and coarsens the quiet far-field quadrants back to
+the root level — using only ~40% of the cells of a uniform finest-level mesh.
+
 ## Build
 
 Use the project conda environment and build the external dependencies first:
