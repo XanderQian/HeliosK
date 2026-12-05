@@ -1,0 +1,38 @@
+case: lid_driven_cavity
+
+mesh:
+  low: [0.0, 0.0]
+  high: [1.0, 1.0]
+  ncells: [512, 512]
+  periodic: [false, false]
+
+eos:
+  gamma: 1.4
+
+viscosity:
+  enable: true
+  shear: 0.001
+  bulk: 0.0
+  prandtl: 0.71
+
+boundary:
+  x_lo: noslip_adiabatic
+  x_hi: noslip_adiabatic
+  y_lo: noslip_adiabatic
+  y_hi: noslip_adiabatic
+  y_hi_velocity: [1.0, 0.0]
+
+amr:
+  enable: false
+  block_cells: [16, 16]
+
+time:
+  cfl: 0.4
+  max_time: 50.0
+  max_steps: 2000000
+
+output:
+  dir: output/cavity_re1000_512
+  prefix: ldc512
+  plot_interval: 50000
+  num_groups: 1
