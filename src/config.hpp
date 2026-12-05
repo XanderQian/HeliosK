@@ -63,7 +63,8 @@ using EOSParams = ModelType::Params;
 using SoundSpeedType = hydro::Adiabatic<ModelType>;
 using WaveSpeedType = riemann::PVRS<ModelType, SoundSpeedType>;
 // using WaveSpeedType = riemann::RoeAverage<ModelType, SoundSpeedType>;
-using RiemannType = riemann::HLLC<ModelType, WaveSpeedType>;
+using RiemannType =
+    riemann::HLLC<ModelType, WaveSpeedType, riemann::LowMachOn<0.1>>;
 // using RiemannType = riemann::HLLE<ModelType, WaveSpeedType>;
 // using RiemannType = riemann::HLL<ModelType, WaveSpeedType>;
 // Low-Mach dissipation correction (HLLC-LM, Fleischmann et al. JCP 2020):
@@ -77,9 +78,9 @@ using RiemannType = riemann::HLLC<ModelType, WaveSpeedType>;
 // for shock-dominated problems (carbuncle/post-shock oscillation risk).
 
 //! Cell-to-face spatial reconstruction scheme.
-using ReconstructorType = hydro::Weno5JS;
+// using ReconstructorType = hydro::Weno5JS;
 // using ReconstructorType = hydro::Weno5Z;
-// using ReconstructorType = hydro::Weno7JS;
+using ReconstructorType = hydro::Weno7JS;
 // using ReconstructorType = hydro::Weno7Z;
 // using ReconstructorType = hydro::Weno9JS;
 // using ReconstructorType = hydro::Weno3Z;

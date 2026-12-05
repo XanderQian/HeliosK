@@ -14,9 +14,10 @@ namespace cases
   \file taylor_green_vortex.hpp
   \brief Periodic three-dimensional Taylor-Green vortex initial state.
 
-  The reference density and velocity are unity. A large constant background
-  pressure keeps the compressible solver in the low-Mach regime while the
-  standard Taylor-Green pressure variation is superimposed:
+  The reference density and velocity are unity. The constant background
+  pressure sets the reference Mach number to 0.1 (the HiOCFD C3.5
+  specification) while the standard Taylor-Green pressure variation is
+  superimposed:
 
     u = sin(x) cos(y) cos(z),
     v = -cos(x) sin(y) cos(z),
@@ -32,7 +33,9 @@ struct TaylorGreenVortex
 
     Scalar density = Scalar( 1.0 );
     Scalar velocity = Scalar( 1.0 );
-    Scalar pressure = Scalar( 100.0 );
+    // c0 = sqrt(gamma p0 / rho0) = 10 for gamma = 1.4: reference Mach 0.1,
+    // matching the HiOCFD C3.5 Taylor-Green specification.
+    Scalar pressure = Scalar( 71.42857142857143 );
 
     KOKKOS_INLINE_FUNCTION void
     operator()( const Kokkos::Array<Scalar, Dim>& x,
