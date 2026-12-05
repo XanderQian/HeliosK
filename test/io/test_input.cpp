@@ -266,3 +266,116 @@ TEST_CASE(
     }
     MPI_Barrier( MPI_COMM_WORLD );
 }
+
+TEST_CASE( "YAML viscosity and moving no-slip wall configuration",
+           "[io][input][viscosity]" )
+{
+    const std::string yaml = ( heliosk::Dim == 3 ) ? R"(
+case: lid_driven_cavity
+mesh:
+  low: [0.0, 0.0, 0.0]
+  high: [1.0, 1.0, 1.0]
+  ncells: [16, 16, 1]
+  periodic: [false, false, true]
+boundary:
+  x_lo: noslip_adiabatic
+  x_hi: noslip_adiabatic
+  y_lo: noslip_adiabatic
+  y_hi: noslip_adiabatic
+  y_hi_velocity: [1.0, 0.0, 0.0]
+  z_lo: periodic
+  z_hi: periodic
+viscosity:
+  enable: true
+  shear: 0.001
+  bulk: 0.0
+  prandtl: 0.71
+time:
+  max_steps: 2
+)"
+                                                   : R"(
+case: lid_driven_cavity
+mesh:
+  low: [0.0, 0.0]
+  high: [1.0, 1.0]
+  ncells: [16, 16]
+  periodic: [false, false]
+boundary:
+  x_lo: noslip_adiabatic
+  x_hi: noslip_adiabatic
+  y_lo: noslip_adiabatic
+  y_hi: noslip_adiabatic
+  y_hi_velocity: [1.0, 0.0]
+viscosity:
+  enable: true
+  shear: 0.001
+  bulk: 0.0
+  prandtl: 0.71
+time:
+  max_steps: 2
+)";
+
+#ifdef HELIOSK_MODEL_NAVIER_STOKES
+    const auto cfg = parseInputString( yaml );
+    REQUIRE( cfg.eos_params.enabled );
+    REQUIRE( cfg.eos_params.shear_viscosity == Catch::Approx( 0.001 ) );
+    REQUIRE( cfg.eos_params.bulk_viscosity == Catch::Approx( 0.0 ) );
+    REQUIRE( cfg.eos_params.prandtl == Catch::Approx( 0.71 ) );
+
+    const int lid_face = faceIndex( 1, 1 );
+    REQUIRE( cfg.boundaries.types[lid_face] == Type::NoSlipAdiabatic );
+    REQUIRE( cfg.boundaries.wall_velocities[lid_face][0] ==
+             Catch::Approx( 1.0 ) );
+    REQUIRE( cfg.boundaries.wall_velocities[lid_face][1] ==
+             Catch::Approx( 0.0 ) );
+#else
+    REQUIRE_THROWS_AS( parseInputString( yaml ), std::runtime_error );
+#endif
+}
+
+TEST_CASE( "YAML parser validates no-slip wall metadata",
+           "[io][input][viscosity]" )
+{
+    const std::string bad_velocity = ( heliosk::Dim == 3 ) ? R"(
+case: sod
+mesh:
+  periodic: [false, true, true]
+boundary:
+  x_lo: zero_gradient
+  x_lo_velocity: [1.0, 0.0, 0.0]
+time:
+  max_time: 0.1
+)"
+                                                           : R"(
+case: sod
+mesh:
+  periodic: [false, true]
+boundary:
+  x_lo: zero_gradient
+  x_lo_velocity: [1.0, 0.0]
+time:
+  max_time: 0.1
+)";
+    REQUIRE_THROWS_AS( parseInputString( bad_velocity ), std::runtime_error );
+
+    const std::string missing_temperature = ( heliosk::Dim == 3 ) ? R"(
+case: sod
+mesh:
+  periodic: [false, true, true]
+boundary:
+  x_lo: noslip_isothermal
+time:
+  max_time: 0.1
+)"
+                                                                  : R"(
+case: sod
+mesh:
+  periodic: [false, true]
+boundary:
+  x_lo: noslip_isothermal
+time:
+  max_time: 0.1
+)";
+    REQUIRE_THROWS_AS( parseInputString( missing_temperature ),
+                       std::runtime_error );
+}

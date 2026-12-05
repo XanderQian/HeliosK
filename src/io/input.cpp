@@ -101,6 +101,84 @@ SimulationInput parseNode( const YAML::Node& root )
         throw std::runtime_error(
             "Invalid EOS parameters in YAML section eos" );
 
+    // 3b. Optional Navier-Stokes transport coefficients. Presence of the
+    // viscosity section enables the terms unless enable is explicitly false;
+    // Euler builds reject the section because they contain no viscous flux
+    // instantiation at all.
+    if ( const YAML::Node viscosity = root["viscosity"] )
+    {
+#ifdef HELIOSK_MODEL_NAVIER_STOKES
+        {
+            bool enabled = true;
+            if ( viscosity.IsScalar() )
+            {
+                enabled = viscosity.as<bool>();
+            }
+            else if ( viscosity.IsMap() )
+            {
+                if ( viscosity["enable"] )
+                    enabled = viscosity["enable"].as<bool>();
+                else if ( viscosity["enabled"] )
+                    enabled = viscosity["enabled"].as<bool>();
+
+                if ( viscosity["shear"] )
+                    cfg.eos_params.shear_viscosity =
+                        viscosity["shear"].as<Scalar>();
+                else if ( viscosity["shear_viscosity"] )
+                    cfg.eos_params.shear_viscosity =
+                        viscosity["shear_viscosity"].as<Scalar>();
+                else if ( viscosity["mu"] )
+                    cfg.eos_params.shear_viscosity =
+                        viscosity["mu"].as<Scalar>();
+
+                if ( viscosity["bulk"] )
+                    cfg.eos_params.bulk_viscosity =
+                        viscosity["bulk"].as<Scalar>();
+                else if ( viscosity["bulk_viscosity"] )
+                    cfg.eos_params.bulk_viscosity =
+                        viscosity["bulk_viscosity"].as<Scalar>();
+
+                if ( viscosity["prandtl"] )
+                    cfg.eos_params.prandtl = viscosity["prandtl"].as<Scalar>();
+                else if ( viscosity["prandtl_number"] )
+                    cfg.eos_params.prandtl =
+                        viscosity["prandtl_number"].as<Scalar>();
+            }
+            else
+            {
+                throw std::runtime_error(
+                    "YAML key 'viscosity' must be a boolean or a mapping" );
+            }
+
+            if ( !( std::isfinite( cfg.eos_params.shear_viscosity ) &&
+                    cfg.eos_params.shear_viscosity >= Scalar( 0.0 ) ) )
+            {
+                throw std::runtime_error(
+                    "viscosity.shear must be finite and non-negative" );
+            }
+            if ( !( std::isfinite( cfg.eos_params.bulk_viscosity ) &&
+                    cfg.eos_params.bulk_viscosity >= Scalar( 0.0 ) ) )
+            {
+                throw std::runtime_error(
+                    "viscosity.bulk must be finite and non-negative" );
+            }
+            if ( !( std::isfinite( cfg.eos_params.prandtl ) &&
+                    cfg.eos_params.prandtl >= Scalar( 0.0 ) ) )
+            {
+                throw std::runtime_error(
+                    "viscosity.prandtl must be finite and non-negative" );
+            }
+            cfg.eos_params.enabled = enabled;
+        }
+#else
+        {
+            throw std::runtime_error(
+                "YAML section 'viscosity' requires configuring HeliosK with "
+                "HELIOSK_MODEL=navier_stokes" );
+        }
+#endif
+    }
+
     // 4. Boundary conditions (default: periodic on periodic axes, else
     // zero_gradient).
     for ( int d = 0; d < static_cast<int>( Dim ); ++d )
@@ -181,6 +259,67 @@ SimulationInput parseNode( const YAML::Node& root )
                     ModelType::primToCons( prim.data(), cons.data(),
                                            cfg.eos_params );
                     cfg.boundaries.setFixedFace( d, side, cons );
+                }
+
+                const bool is_no_slip =
+                    ( cfg.boundaries.types[f] ==
+                          boundary::Type::NoSlipAdiabatic ||
+                      cfg.boundaries.types[f] ==
+                          boundary::Type::NoSlipIsothermal );
+                const std::string velocity_key = face_tag + "_velocity";
+                if ( bc[velocity_key] )
+                {
+                    if ( !is_no_slip )
+                    {
+                        throw std::runtime_error(
+                            "boundary." + velocity_key +
+                            " requires a no-slip boundary type" );
+                    }
+                    std::array<Scalar, Dim> wall_velocity{};
+                    readFixedSequence( bc[velocity_key],
+                                       "boundary." + velocity_key,
+                                       wall_velocity );
+                    for ( Scalar v : wall_velocity )
+                    {
+                        if ( !std::isfinite( v ) )
+                        {
+                            throw std::runtime_error(
+                                "boundary." + velocity_key +
+                                " entries must be finite" );
+                        }
+                    }
+                    cfg.boundaries.setWallVelocity( d, side, wall_velocity );
+                }
+
+                const std::string temperature_key = face_tag + "_temperature";
+                if ( bc[temperature_key] )
+                {
+                    if ( cfg.boundaries.types[f] !=
+                         boundary::Type::NoSlipIsothermal )
+                    {
+                        throw std::runtime_error(
+                            "boundary." + temperature_key +
+                            " requires a noslip_isothermal boundary type" );
+                    }
+                    const Scalar wall_temperature =
+                        bc[temperature_key].as<Scalar>();
+                    if ( !( std::isfinite( wall_temperature ) &&
+                            wall_temperature > Scalar( 0.0 ) ) )
+                    {
+                        throw std::runtime_error(
+                            "boundary." + temperature_key +
+                            " must be finite and positive" );
+                    }
+                    cfg.boundaries.setWallTemperature( d, side,
+                                                       wall_temperature );
+                }
+                if ( cfg.boundaries.types[f] ==
+                         boundary::Type::NoSlipIsothermal &&
+                     !bc[temperature_key] )
+                {
+                    throw std::runtime_error(
+                        "noslip_isothermal boundary requires boundary." +
+                        temperature_key );
                 }
             }
         }
@@ -535,6 +674,15 @@ SimulationInput parseNode( const YAML::Node& root )
             throw std::runtime_error( "ibm.mix_threshold must lie in (0, 1)" );
         }
     }
+
+#ifdef HELIOSK_MODEL_NAVIER_STOKES
+    if ( cfg.eos_params.enabled && cfg.ibm.hasGeometry() )
+    {
+        throw std::runtime_error(
+            "viscous Navier-Stokes fluxes are not yet implemented for "
+            "cut-cell IBM geometries" );
+    }
+#endif
 
     return cfg;
 }

@@ -5,6 +5,7 @@
 
 #include "boundary/boundary.hpp"
 #include "boundary/fixed_value.hpp"
+#include "boundary/no_slip.hpp"
 #include "boundary/reflective.hpp"
 #include "boundary/zero_gradient.hpp"
 #include "types.hpp"
@@ -31,8 +32,14 @@ struct BoundarySet
 
     std::array<Type, num_faces> types;
     std::array<std::array<Scalar, ncons>, num_faces> fixed_states{};
+    std::array<std::array<Scalar, NumDim>, num_faces> wall_velocities{};
+    std::array<Scalar, num_faces> wall_temperatures{};
 
-    BoundarySet() { types.fill( Type::Periodic ); }
+    BoundarySet()
+    {
+        types.fill( Type::Periodic );
+        wall_temperatures.fill( Scalar( 1.0 ) );
+    }
 
     void setFace( int dim, int side, Type type )
     {
@@ -47,8 +54,20 @@ struct BoundarySet
         fixed_states[f] = state;
     }
 
+    void setWallVelocity( int dim, int side,
+                          const std::array<Scalar, NumDim>& velocity )
+    {
+        wall_velocities[faceIndex( dim, side )] = velocity;
+    }
+
+    void setWallTemperature( int dim, int side, const Scalar temperature )
+    {
+        wall_temperatures[faceIndex( dim, side )] = temperature;
+    }
+
     template <class MeshType, class FieldType>
     void fillPhysicalBoundaries( const MeshType& mesh, FieldType& field,
+                                 const typename ModelType::Params& params,
                                  const int target_level = -1 ) const
     {
         if ( mesh.numLocalBlocks() == 0 )
@@ -81,6 +100,18 @@ struct BoundarySet
                 case Type::FixedValue:
                     fillFixedValue<ModelType>( field, d, side, fixed_states[f],
                                                masks, levels, target_level );
+                    break;
+                case Type::NoSlipAdiabatic:
+                    fillNoSlip<ModelType, false>( field, d, side,
+                                                  wall_velocities[f],
+                                                  wall_temperatures[f], params,
+                                                  masks, levels, target_level );
+                    break;
+                case Type::NoSlipIsothermal:
+                    fillNoSlip<ModelType, true>( field, d, side,
+                                                 wall_velocities[f],
+                                                 wall_temperatures[f], params,
+                                                 masks, levels, target_level );
                     break;
                 }
             }

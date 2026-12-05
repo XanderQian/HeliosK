@@ -47,7 +47,7 @@ KOKKOS_INLINE_FUNCTION Scalar minmodSlope( const Scalar a,
 //---------------------------------------------------------------------------//
 //! Extrapolate unflipped fluid primitives into owned solid ghost layers 1..Ng.
 template <class ModelType, class FieldType, class CutMeshType, class SyncFn>
-    requires model::IsEulerModel<ModelType>::value
+    requires model::UsesEulerFlux<ModelType>::value
 void extrapolateFluidPrimitives( FieldType& state, const CutMeshType& cut_mesh,
                                  const typename ModelType::Params& params,
                                  const ExtrapolationOrder order,
@@ -320,7 +320,7 @@ void extrapolateFluidPrimitives( FieldType& state, const CutMeshType& cut_mesh,
 //---------------------------------------------------------------------------//
 //! Reflect normal momentum once across all solid ghost layers 1..Ng and sync.
 template <class ModelType, class FieldType, class CutMeshType, class SyncFn>
-    requires model::IsEulerModel<ModelType>::value
+    requires model::UsesEulerFlux<ModelType>::value
 void extrapolateSolidGhosts( FieldType& state, const CutMeshType& cut_mesh,
                              const typename ModelType::Params& params,
                              const ExtrapolationOrder order,

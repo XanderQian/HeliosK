@@ -20,7 +20,7 @@ namespace cases
       (rho, u, v[, w], p) = (1.4, 3.0, 0.0[, 0.0], 1.0)
 */
 template <class M>
-    requires( model::IsEulerModel<M>::value && model::PhysicalModel<M> )
+    requires( model::UsesEulerFlux<M>::value && model::PhysicalModel<M> )
 struct Mach3Flow
 {
     using ModelType = M;

@@ -20,7 +20,7 @@ namespace cases
       v         = amplitude * sin( 2 * pi * mode * xi_x ).
 */
 template <class M>
-    requires( model::IsEulerModel<M>::value && model::PhysicalModel<M> )
+    requires( model::UsesEulerFlux<M>::value && model::PhysicalModel<M> )
 struct KHInstability
 {
     using ModelType = M;

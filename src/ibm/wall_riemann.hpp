@@ -22,7 +22,7 @@ namespace ibm
   expansion / vacuum floor (u_n >= 0) without iteration.
 */
 template <class ModelType, class SoundSpeedType>
-    requires model::IsEulerModel<ModelType>::value
+    requires model::UsesEulerFlux<ModelType>::value
 struct ExactWallRiemann
 {
     using Params = typename ModelType::Params;

@@ -265,7 +265,7 @@ void Solver::prepareGhosts( field_type& u ) const
     // can invoke it on any execution space.
     const amr::AdmissibleStatePred<ModelType> is_admissible{ _params };
     auto fill_level_bc = [this, &u]( const int level )
-    { _boundaries.fillPhysicalBoundaries( _mesh, u, level ); };
+    { _boundaries.fillPhysicalBoundaries( _mesh, u, _params, level ); };
     u.fillGhosts( is_admissible, fill_level_bc );
 }
 
@@ -284,8 +284,19 @@ void Solver::prepareStateForRhs( field_type& u ) const
 //---------------------------------------------------------------------------//
 Scalar Solver::computeDt( const Scalar cfl ) const
 {
-    using cfl_type = HyperbolicCFL<ModelType, SoundSpeedType>;
-    return cfl_type::computeDt( _state, _mesh, _params, cfl, _cut_mesh.get() );
+    using hyperbolic_type = HyperbolicCFL<ModelType, SoundSpeedType>;
+    const Scalar dt_hyperbolic = hyperbolic_type::computeDt(
+        _state, _mesh, _params, cfl, _cut_mesh.get() );
+
+#ifdef HELIOSK_MODEL_NAVIER_STOKES
+    if ( _params.enabled )
+    {
+        const Scalar dt_parabolic = ParabolicCFL<ModelType>::computeDt(
+            _state, _mesh, _params, cfl, _cut_mesh.get() );
+        return dt_hyperbolic < dt_parabolic ? dt_hyperbolic : dt_parabolic;
+    }
+#endif
+    return dt_hyperbolic;
 }
 
 //---------------------------------------------------------------------------//

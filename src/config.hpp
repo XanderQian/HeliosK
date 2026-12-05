@@ -29,12 +29,14 @@
 #include "hydro/riemann/hll.hpp"
 #include "hydro/riemann/hllc.hpp"
 #include "hydro/riemann/hlle.hpp"
+#include "hydro/riemann/lowmach.hpp"
 #include "hydro/riemann/wavespeed/pvrs.hpp"
 #include "hydro/riemann/wavespeed/roe_average.hpp"
 #include "hydro/soundspeed/adiabatic.hpp"
 #include "io/write_policy.hpp"
 #include "model/eos/idealgas.hpp"
 #include "model/euler_model.hpp"
+#include "model/ns_model.hpp"
 #include "time_integrator/explicit_euler.hpp"
 #include "time_integrator/ssprk3.hpp"
 
@@ -45,23 +47,40 @@ namespace heliosk
 using LayoutType = Kokkos::DefaultExecutionSpace::array_layout;
 using MemorySpace = Kokkos::DefaultExecutionSpace::memory_space;
 
-//! Equation of state and physical conservation model.
+//! Equation of state and physical conservation model. The Euler build is
+//! the default zero-viscosity-overhead configuration; configuring CMake with
+//! HELIOSK_MODEL=navier_stokes selects the independent compressible
+//! Navier-Stokes model and its runtime transport coefficients.
 using EOSType = model::eos::IdealGas;
+#ifdef HELIOSK_MODEL_NAVIER_STOKES
+using ModelType = model::NSModel<EOSType>;
+#else
 using ModelType = model::EulerModel<EOSType>;
+#endif
 using EOSParams = ModelType::Params;
 
 //! Acoustic closure, wave-speed estimate, and Riemann solver.
 using SoundSpeedType = hydro::Adiabatic<ModelType>;
 using WaveSpeedType = riemann::PVRS<ModelType, SoundSpeedType>;
 // using WaveSpeedType = riemann::RoeAverage<ModelType, SoundSpeedType>;
-using RiemannType = riemann::HLLC<ModelType, WaveSpeedType>;
+using RiemannType =
+    riemann::HLLC<ModelType, WaveSpeedType, riemann::LowMachOn<0.1>>;
 // using RiemannType = riemann::HLLE<ModelType, WaveSpeedType>;
 // using RiemannType = riemann::HLL<ModelType, WaveSpeedType>;
+// Low-Mach dissipation correction (HLLC-LM, Fleischmann et al. JCP 2020):
+// pass riemann::LowMachOn<ma_limit> as third template argument to any of
+// the solvers above, e.g.
+// using RiemannType =
+//     riemann::HLLC<ModelType, WaveSpeedType, riemann::LowMachOn<0.1>>;
+// Default (no third argument) is riemann::LowMachOff: the scaling
+// constant-folds away entirely (zero overhead, uncorrected fluxes).
+// Intended for low-Mach viscous cases; keep off
+// for shock-dominated problems (carbuncle/post-shock oscillation risk).
 
 //! Cell-to-face spatial reconstruction scheme.
-using ReconstructorType = hydro::Weno5JS;
+// using ReconstructorType = hydro::Weno5JS;
 // using ReconstructorType = hydro::Weno5Z;
-// using ReconstructorType = hydro::Weno7JS;
+using ReconstructorType = hydro::Weno7JS;
 // using ReconstructorType = hydro::Weno7Z;
 // using ReconstructorType = hydro::Weno9JS;
 // using ReconstructorType = hydro::Weno3Z;

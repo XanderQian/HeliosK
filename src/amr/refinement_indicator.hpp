@@ -229,7 +229,7 @@ struct LohnerBlockEvaluator
 //---------------------------------------------------------------------------//
 //! Physics positivity admissibility check for conservative state prolongation.
 template <class ModelType>
-    requires model::IsEulerModel<ModelType>::value
+    requires model::UsesEulerFlux<ModelType>::value
 KOKKOS_INLINE_FUNCTION bool
 isAdmissibleState( const Scalar* U,
                    const typename ModelType::Params& params ) noexcept
@@ -253,7 +253,7 @@ isAdmissibleState( const Scalar* U,
   halo pack functors capture the predicate by value.
 */
 template <class ModelType>
-    requires model::IsEulerModel<ModelType>::value
+    requires model::UsesEulerFlux<ModelType>::value
 struct AdmissibleStatePred
 {
     typename ModelType::Params params;
@@ -267,7 +267,7 @@ struct AdmissibleStatePred
 //---------------------------------------------------------------------------//
 //! Evaluate per-local-block Lohner refinement flags across density & pressure.
 template <class ModelType, class MeshType, class FieldType>
-    requires model::IsEulerModel<ModelType>::value
+    requires model::UsesEulerFlux<ModelType>::value
 std::vector<Cabana::Grid::RefineFlag> evaluateLohnerFlags(
     const MeshType& mesh, const FieldType& state,
     const typename ModelType::Params& params, const AmrConfig& cfg,

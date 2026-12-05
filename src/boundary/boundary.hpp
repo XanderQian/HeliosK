@@ -32,7 +32,9 @@ enum class Type
     Wall,
     ZeroGradient,
     FixedValue,
-    Symmetry
+    Symmetry,
+    NoSlipAdiabatic,
+    NoSlipIsothermal
 };
 
 //! Parse a boundary type name, tolerant of case and separators.
@@ -44,8 +46,12 @@ inline Type parseType( std::string value )
             key.push_back( (char)std::toupper( c ) );
     if ( key == "PERIODIC" )
         return Type::Periodic;
-    if ( key == "WALL" || key == "NOSLIPWALL" )
+    if ( key == "WALL" )
         return Type::Wall;
+    if ( key == "NOSLIP" || key == "NOSLIPWALL" || key == "NOSLIPADIABATIC" )
+        return Type::NoSlipAdiabatic;
+    if ( key == "NOSLIPISOTHERMAL" || key == "ISOTHERMALWALL" )
+        return Type::NoSlipIsothermal;
     if ( key == "ZEROGRADIENT" || key == "OUTFLOW" || key == "NEUMANN" )
         return Type::ZeroGradient;
     if ( key == "FIXEDVALUE" || key == "DIRICHLET" || key == "INFLOW" )
