@@ -20,7 +20,7 @@ namespace heliosk
 namespace ibm
 {
 
-namespace
+namespace utility
 {
 
 struct Vec3
@@ -186,8 +186,6 @@ std::vector<std::array<Scalar, 9>> parseAsciiStl( std::ifstream& in )
     }
     return tris;
 }
-
-} // namespace
 
 //---------------------------------------------------------------------------//
 WeldedTriangleMesh buildWeldedTriangleMesh(
@@ -385,6 +383,8 @@ WeldedTriangleMesh buildWeldedTriangleMesh(
     return out;
 }
 
+} // namespace utility
+
 //---------------------------------------------------------------------------//
 WeldedTriangleMesh loadStlMesh( const StlSurfaceConfig& cfg )
 {
@@ -394,8 +394,9 @@ WeldedTriangleMesh loadStlMesh( const StlSurfaceConfig& cfg )
                                   cfg.path + "'" );
     const std::size_t file_size = static_cast<std::size_t>( in.tellg() );
 
-    auto tris = isAsciiStl( in, file_size ) ? parseAsciiStl( in )
-                                            : parseBinaryStl( in );
+    auto tris = utility::isAsciiStl( in, file_size )
+                    ? utility::parseAsciiStl( in )
+                    : utility::parseBinaryStl( in );
     if ( tris.empty() )
         throw std::runtime_error( "loadStlMesh: no triangles parsed from '" +
                                   cfg.path + "'" );
@@ -420,7 +421,7 @@ WeldedTriangleMesh loadStlMesh( const StlSurfaceConfig& cfg )
         }
     }
 
-    return buildWeldedTriangleMesh( tris );
+    return utility::buildWeldedTriangleMesh( tris );
 }
 
 } // namespace ibm
