@@ -13,7 +13,7 @@
 
 using heliosk::Dim;
 using heliosk::Scalar;
-using heliosk::equation::accumulateViscousFluxDir;
+using heliosk::equation::computeViscousFluxDir;
 using heliosk::equation::FaceFlux;
 using heliosk::field::Field;
 using heliosk::mesh::Mesh;
@@ -116,8 +116,8 @@ TEST_CASE( "Viscous y-face stress uses normal and tangential derivatives",
     initializeShearAndTemperature( mesh, state, params, true );
 
     Kokkos::deep_copy( flux.template flux<1>().view(), Scalar( 0.0 ) );
-    accumulateViscousFluxDir<1, NS>( flux.template flux<1>(), state, mesh,
-                                     params );
+    computeViscousFluxDir<1, NS>( flux.template flux<1>(), state, mesh,
+                                  params );
     Kokkos::fence();
 
     const auto& ggrid = *mesh.globalGrid();
@@ -174,8 +174,8 @@ TEST_CASE( "Viscous heat flux has the diffusive sign and magnitude",
     initializeShearAndTemperature( mesh, state, params, false );
 
     Kokkos::deep_copy( flux.template flux<1>().view(), Scalar( 0.0 ) );
-    accumulateViscousFluxDir<1, NS>( flux.template flux<1>(), state, mesh,
-                                     params );
+    computeViscousFluxDir<1, NS>( flux.template flux<1>(), state, mesh,
+                                  params );
     Kokkos::fence();
 
     const auto& ggrid = *mesh.globalGrid();

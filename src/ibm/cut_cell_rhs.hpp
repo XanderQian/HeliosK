@@ -3,7 +3,7 @@
 
 #include <Kokkos_Core.hpp>
 
-#include "equation/euler_rhs.hpp"
+#include "equation/euler_flux.hpp"
 #include "equation/face_flux.hpp"
 #include "hydro/riemann/riemann.hpp"
 #include "ibm/conservative_mixing.hpp"
@@ -49,16 +49,8 @@ void computeCutCellEulerRHS( CellFieldType& rhs, const CellFieldType& state,
 
     // 1. Evaluate non-degrading high-order Riemann face fluxes across all
     // blocks.
-    equation::computeEulerFluxDir<0, ModelType, ReconstructorType, RiemannType>(
-        face_flux.template flux<0>(), state, params );
-    equation::computeEulerFluxDir<1, ModelType, ReconstructorType, RiemannType>(
-        face_flux.template flux<1>(), state, params );
-    if constexpr ( NSD == 3 )
-    {
-        equation::computeEulerFluxDir<2, ModelType, ReconstructorType,
-                                      RiemannType>(
-            face_flux.template flux<2>(), state, params );
-    }
+    equation::computeEulerFlux<ModelType, ReconstructorType, RiemannType>(
+        face_flux, state, params );
     face_flux.synchronize();
 
     const int ng = cut_mesh.haloWidth();
