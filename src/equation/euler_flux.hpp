@@ -1,5 +1,5 @@
-#ifndef HELIOSK_EQUATION_EULER_RHS_HPP
-#define HELIOSK_EQUATION_EULER_RHS_HPP
+#ifndef HELIOSK_EQUATION_EULER_FLUX_HPP
+#define HELIOSK_EQUATION_EULER_FLUX_HPP
 
 #include <stdexcept>
 
@@ -7,7 +7,6 @@
 #include <Kokkos_Core.hpp>
 
 #include "equation/face_flux.hpp"
-#include "equation/viscous_flux.hpp"
 #include "field/field.hpp"
 #include "hydro/riemann/riemann.hpp"
 #include "model/euler_model.hpp"
@@ -20,19 +19,13 @@ namespace equation
 
 //---------------------------------------------------------------------------//
 /*!
-  \file euler_rhs.hpp
-  \brief Block-packed finite-volume spatial discretization for the Euler
-  equations.
+  \file euler_flux.hpp
+  \brief Block-packed hyperbolic Euler face-flux evaluation.
 
-  Two-stage evaluation of dU/dt = -div F(U) over local adaptive mesh blocks:
-
-    1. Face flux pass (one kernel per spatial direction): gather the cell
-       conservative stencil around each face, convert each stencil point to
-       primitive variables, reconstruct left/right face primitives component
-       by component, solve the Riemann problem, and store F_d on the
-       face-centered field; then synchronize coarse-fine interface fluxes.
-    2. Divergence pass: accumulate -( F_d(b, i + e_d) - F_d(b, i) ) / dx_{b,d}
-       over all directions onto the owned cells of the RHS field.
+  Gathers the cell conservative stencil around each face, converts each
+  stencil point to primitive variables, reconstructs left/right face
+  primitives component by component, solves the Riemann problem, and stores
+  the resulting hyperbolic flux on the face-centered field.
 */
 
 //---------------------------------------------------------------------------//
@@ -191,14 +184,14 @@ void computeEulerFluxDir( FaceFieldType& flux_field, const CellFieldType& state,
 }
 
 //---------------------------------------------------------------------------//
-//! Evaluate dU/dt = -div F(U) on owned cells for the Euler equations.
+//! Evaluate hyperbolic Euler numerical fluxes on all owned faces.
 template <class ModelType, class ReconstructorType, class RiemannType,
-          class CellFieldType, class MeshType>
+          class CellFieldType>
     requires( model::UsesEulerFlux<ModelType>::value &&
               riemann::RiemannSolver<RiemannType, ModelType> )
-void computeEulerRHS( CellFieldType& rhs, const CellFieldType& state,
-                      FaceFlux<CellFieldType>& face_flux, const MeshType& mesh,
-                      const typename ModelType::Params& params )
+void computeEulerFlux( FaceFlux<CellFieldType>& face_flux,
+                       const CellFieldType& state,
+                       const typename ModelType::Params& params )
 {
     constexpr std::size_t NSD = CellFieldType::num_space_dim;
 
@@ -211,75 +204,9 @@ void computeEulerRHS( CellFieldType& rhs, const CellFieldType& state,
         computeEulerFluxDir<2, ModelType, ReconstructorType, RiemannType>(
             face_flux.template flux<2>(), state, params );
     }
-
-    // Diffusive fluxes share the hyperbolic face storage and must therefore
-    // be accumulated before coarse-fine flux synchronization. That makes the
-    // conservation fix at refinement interfaces apply to the total flux.
-    if constexpr ( model::IsViscousModel<ModelType>::value )
-    {
-        accumulateViscousFluxDir<0, ModelType>( face_flux.template flux<0>(),
-                                                state, mesh, params );
-        accumulateViscousFluxDir<1, ModelType>( face_flux.template flux<1>(),
-                                                state, mesh, params );
-        if constexpr ( NSD == 3 )
-        {
-            accumulateViscousFluxDir<2, ModelType>(
-                face_flux.template flux<2>(), state, mesh, params );
-        }
-    }
-
-    // Collective across MPI ranks even when a rank owns zero local blocks.
-    face_flux.synchronize();
-
-    auto owned = rhs.indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
-    if ( owned.size() == 0 )
-        return;
-
-    using exec_space = typename CellFieldType::execution_space;
-    using mem_space = typename CellFieldType::memory_space;
-    const auto inv_dx = mesh.template blockInvCellSizes<mem_space>();
-    auto r_view = rhs.view();
-
-    if constexpr ( NSD == 3 )
-    {
-        auto fx = face_flux.template flux<0>().view();
-        auto fy = face_flux.template flux<1>().view();
-        auto fz = face_flux.template flux<2>().view();
-
-        Kokkos::parallel_for(
-            "euler_flux_divergence",
-            Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
-            KOKKOS_LAMBDA( const int b, const int i, const int j, const int k,
-                           const int c ) {
-                r_view( b, i, j, k, c ) =
-                    -( ( fx( b, i + 1, j, k, c ) - fx( b, i, j, k, c ) ) *
-                           inv_dx( b, 0 ) +
-                       ( fy( b, i, j + 1, k, c ) - fy( b, i, j, k, c ) ) *
-                           inv_dx( b, 1 ) +
-                       ( fz( b, i, j, k + 1, c ) - fz( b, i, j, k, c ) ) *
-                           inv_dx( b, 2 ) );
-            } );
-    }
-    else
-    {
-        auto fx = face_flux.template flux<0>().view();
-        auto fy = face_flux.template flux<1>().view();
-
-        Kokkos::parallel_for(
-            "euler_flux_divergence",
-            Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
-            KOKKOS_LAMBDA( const int b, const int i, const int j,
-                           const int c ) {
-                r_view( b, i, j, c ) =
-                    -( ( fx( b, i + 1, j, c ) - fx( b, i, j, c ) ) *
-                           inv_dx( b, 0 ) +
-                       ( fy( b, i, j + 1, c ) - fy( b, i, j, c ) ) *
-                           inv_dx( b, 1 ) );
-            } );
-    }
 }
 
 } // namespace equation
 } // namespace heliosk
 
-#endif // end HELIOSK_EQUATION_EULER_RHS_HPP
+#endif // end HELIOSK_EQUATION_EULER_FLUX_HPP

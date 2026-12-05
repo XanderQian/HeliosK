@@ -106,7 +106,7 @@ KOKKOS_INLINE_FUNCTION Scalar tangentialVelocityDerivative(
 //! Accumulate the viscous flux on one face whose normal direction is Dir.
 template <int Dir, class ModelType, std::size_t NSD, class CellViewType,
           class FaceViewType, class InvDxViewType>
-KOKKOS_INLINE_FUNCTION void accumulateViscousFluxAtFace(
+KOKKOS_INLINE_FUNCTION void computeViscousFluxAtFace(
     const CellViewType& u_view, const FaceViewType& f_view,
     const InvDxViewType& inv_dx, const long b, const long face_idx[NSD],
     const typename ModelType::Params& params ) noexcept
@@ -198,15 +198,15 @@ KOKKOS_INLINE_FUNCTION void accumulateViscousFluxAtFace(
 template <int Dir, class ModelType, class CellFieldType, class FaceFieldType,
           class MeshType>
     requires( model::IsViscousModel<ModelType>::value )
-void accumulateViscousFluxDir( FaceFieldType& flux_field,
-                               const CellFieldType& state, const MeshType& mesh,
-                               const typename ModelType::Params& params )
+void computeViscousFluxDir( FaceFieldType& flux_field,
+                            const CellFieldType& state, const MeshType& mesh,
+                            const typename ModelType::Params& params )
 {
     if ( !params.enabled )
         return;
 
     constexpr std::size_t NSD = CellFieldType::num_space_dim;
-    static_assert( NSD == Dim, "accumulateViscousFluxDir: dimension mismatch" );
+    static_assert( NSD == Dim, "computeViscousFluxDir: dimension mismatch" );
 
     auto owned_faces = flux_field.layout()->localGrid()->indexSpace(
         Cabana::Grid::Own(), Cabana::Grid::Face<Dir>(), Cabana::Grid::Local() );
@@ -236,7 +236,7 @@ void accumulateViscousFluxDir( FaceFieldType& flux_field,
             KOKKOS_LAMBDA( const long b, const long i, const long j,
                            const long k ) {
                 const long face_idx[3] = { i, j, k };
-                impl::accumulateViscousFluxAtFace<Dir, ModelType, 3>(
+                impl::computeViscousFluxAtFace<Dir, ModelType, 3>(
                     u_view, f_view, inv_dx, b, face_idx, params );
             } );
     }
@@ -246,7 +246,7 @@ void accumulateViscousFluxDir( FaceFieldType& flux_field,
             "viscous_flux_dir", policy_t( fmin, fmax ),
             KOKKOS_LAMBDA( const long b, const long i, const long j ) {
                 const long face_idx[2] = { i, j };
-                impl::accumulateViscousFluxAtFace<Dir, ModelType, 2>(
+                impl::computeViscousFluxAtFace<Dir, ModelType, 2>(
                     u_view, f_view, inv_dx, b, face_idx, params );
             } );
     }
