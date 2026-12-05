@@ -186,7 +186,7 @@ KOKKOS_INLINE_FUNCTION void findMixingTargets(
 //! Apply conservative mixing to produce RHS (U_mixed - U_stage) / dt on
 //! owned cells of CutBlocks without atomic operations.
 template <class ModelType, class FieldType, class MeshType, class CutMeshType>
-    requires model::IsEulerModel<ModelType>::value
+    requires model::UsesEulerFlux<ModelType>::value
 void applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
                               const FieldType& tentative_w,
                               const MeshType& mesh, const CutMeshType& cut_mesh,

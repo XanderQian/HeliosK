@@ -1,9 +1,10 @@
 #ifndef HELIOSK_RIEMANN_HLL_HPP
 #define HELIOSK_RIEMANN_HLL_HPP
 
-#include "types.hpp"
 #include "../../model/model.hpp"
+#include "lowmach.hpp"
 #include "riemann.hpp"
+#include "types.hpp"
 #include "wavespeed/wavespeed.hpp"
 
 namespace heliosk
@@ -19,26 +20,33 @@ namespace riemann
   Integrating conservation over the two-wave fan gives
   F_HLL = (SR FL - SL FR + SL SR (UR-UL)) / (SR-SL), with pure upwinding
   outside the fan.
+
+  The optional LowMach policy scales the signal speeds entering the
+  dissipative jump term by its Mach-dependent factor phi, which leaves the
+  wave-weighted central part unchanged and reduces the acoustic dissipation
+  at low Mach (scaling both speeds uniformly by phi is algebraically the
+  same operation).
 */
-template <model::PhysicalModel Model, class Wave>
+template <model::PhysicalModel Model, class Wave, class LowMach = LowMachOff>
     requires WaveSpeedEstimate<Wave, Model>
-struct HLL final : Riemann<HLL<Model, Wave>>
+struct HLL final : Riemann<HLL<Model, Wave, LowMach>>
 {
     using ModelType = Model;
     using Params = typename Model::Params;
     using WaveSpeedType = Wave;
 
-    KOKKOS_INLINE_FUNCTION static void
-    impl( const Params& params, const Scalar* PL, const Scalar* PR, int dir,
-          Scalar* F ) noexcept
+    KOKKOS_INLINE_FUNCTION static void impl( const Params& params,
+                                             const Scalar* PL, const Scalar* PR,
+                                             int dir, Scalar* F ) noexcept
     {
         Scalar un;
         impl( params, PL, PR, dir, F, un );
     }
 
-    KOKKOS_INLINE_FUNCTION static void
-    impl( const Params& params, const Scalar* PL, const Scalar* PR, int dir,
-          Scalar* F, Scalar& un_face ) noexcept
+    KOKKOS_INLINE_FUNCTION static void impl( const Params& params,
+                                             const Scalar* PL, const Scalar* PR,
+                                             int dir, Scalar* F,
+                                             Scalar& un_face ) noexcept
     {
         constexpr int ncons = Model::ncons();
         Scalar qL[ncons], qR[ncons], FL[ncons], FR[ncons];
@@ -66,8 +74,12 @@ struct HLL final : Riemann<HLL<Model, Wave>>
             return;
         }
         const Scalar inv = 1.0 / ( SR - SL );
+        const Scalar phi =
+            LowMach::template scaling<typename Wave::SoundSpeedType, Model>(
+                PL, PR, params );
         for ( int m = 0; m < ncons; ++m )
-            F[m] = ( SR * FL[m] - SL * FR[m] + SR * SL * ( qR[m] - qL[m] ) ) *
+            F[m] = ( SR * FL[m] - SL * FR[m] +
+                     phi * SR * SL * ( qR[m] - qL[m] ) ) *
                    inv;
     }
 };

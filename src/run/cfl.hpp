@@ -1,8 +1,10 @@
 #ifndef HELIOSK_RUN_CFL_HPP
 #define HELIOSK_RUN_CFL_HPP
 
+#include <algorithm>
 #include <cmath>
 #include <concepts>
+#include <limits>
 #include <stdexcept>
 #include <type_traits>
 
@@ -164,6 +166,167 @@ struct HyperbolicCFL
             throw std::runtime_error(
                 "HyperbolicCFL::computeDt: zero active fluid signal speed" );
         }
+
+        return cfl / global_max_rate;
+    }
+};
+
+//---------------------------------------------------------------------------//
+/*!
+  \brief Unsplit parabolic diffusion time-step evaluation for viscous models.
+
+  The point-wise inverse stable step is estimated from the larger of the
+  momentum and thermal diffusivities,
+      rate = 2 max( mu_eff/rho, kappa/(rho cv) ) sum_d 1/dx_d^2,
+  where mu_eff = max( mu, 2 mu + lambda ) covers both transverse shear waves
+  and longitudinal viscous diffusion. The explicit-factor two follows the
+  second-order centered diffusion stencil in one spatial direction.
+*/
+template <model::PhysicalModel M>
+    requires model::IsViscousModel<M>::value
+struct ParabolicCFL
+{
+    using ModelType = M;
+    using Params = typename M::Params;
+
+    template <std::size_t NSD>
+    KOKKOS_INLINE_FUNCTION static Scalar
+    inverseDt( const Scalar* P, const Kokkos::Array<Scalar, NSD>& inv_dx,
+               const Params& params ) noexcept
+    {
+        const Scalar rho = P[M::PIdx::rho];
+        const Scalar mu = M::shearViscosity( params );
+        const Scalar lambda = M::secondViscosity( params );
+        const Scalar longitudinal_mu = Scalar( 2.0 ) * mu + lambda;
+        const Scalar momentum_diffusivity =
+            Kokkos::max( mu, longitudinal_mu ) / rho;
+        const Scalar thermal_diffusivity =
+            M::thermalConductivity( params ) /
+            ( rho * M::isochoricHeatCapacity( params ) );
+        const Scalar diffusivity =
+            Kokkos::max( momentum_diffusivity, thermal_diffusivity );
+
+        Scalar metric = 0.0;
+        for ( std::size_t d = 0; d < NSD; ++d )
+            metric += inv_dx[d] * inv_dx[d];
+        return Scalar( 2.0 ) * diffusivity * metric;
+    }
+
+    template <class FieldType, class MeshType>
+    static Scalar computeDt(
+        const FieldType& state, const MeshType& mesh, const Params& params,
+        const Scalar cfl,
+        const ibm::CutCellMesh<Scalar, FieldType::num_space_dim,
+                               typename FieldType::memory_space>* cut_mesh =
+            nullptr )
+    {
+        if ( !params.enabled )
+            return std::numeric_limits<Scalar>::max();
+
+        constexpr std::size_t NSD = FieldType::num_space_dim;
+        constexpr int ncons = M::ncons();
+        constexpr int nprim = M::nprim();
+        using exec_space = typename FieldType::execution_space;
+        using mem_space = typename FieldType::memory_space;
+
+        const auto inv_dx = mesh.template blockInvCellSizes<mem_space>();
+        auto owned = mesh.localGrid()->indexSpace(
+            Cabana::Grid::Own(), Cabana::Grid::Cell(), Cabana::Grid::Local() );
+        auto u_view = state.view();
+
+        const bool has_cut = ( cut_mesh != nullptr && cut_mesh->isActive() );
+        Kokkos::View<int*, mem_space> blk_class;
+        Kokkos::View<int*, mem_space> to_cut;
+        typename ibm::CutCellMesh<Scalar, NSD, mem_space>::scalar_cell_view
+            alpha_v;
+        if ( has_cut )
+        {
+            blk_class = cut_mesh->blockClasses();
+            to_cut = cut_mesh->blockToCutIndex();
+            alpha_v = cut_mesh->volumeFraction();
+        }
+        constexpr int pure_solid_val =
+            static_cast<int>( ibm::BlockClass::PureSolid );
+
+        Scalar local_max_rate = 0.0;
+        if ( owned.size() > 0 )
+        {
+            Kokkos::Array<long, NSD + 1> cmin, cmax;
+            for ( std::size_t d = 0; d < NSD + 1; ++d )
+            {
+                cmin[d] = owned.min( d );
+                cmax[d] = owned.max( d );
+            }
+            using policy_t =
+                Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<NSD + 1>,
+                                      Kokkos::IndexType<long>>;
+
+            if constexpr ( NSD == 3 )
+            {
+                Kokkos::parallel_reduce(
+                    "parabolic_cfl", policy_t( cmin, cmax ),
+                    KOKKOS_LAMBDA( const long b, const long i, const long j,
+                                   const long k, Scalar& max_rate ) {
+                        if ( has_cut )
+                        {
+                            if ( blk_class( b ) == pure_solid_val )
+                                return;
+                            const int cb = to_cut( b );
+                            if ( cb >= 0 &&
+                                 alpha_v( cb, i, j, k ) <= Scalar( 0.0 ) )
+                                return;
+                        }
+                        Scalar C[ncons], P[nprim];
+                        for ( int m = 0; m < ncons; ++m )
+                            C[m] = u_view( b, i, j, k, m );
+                        M::consToPrim( C, P, params );
+                        Kokkos::Array<Scalar, 3> block_inv_dx = {
+                            inv_dx( b, 0 ), inv_dx( b, 1 ), inv_dx( b, 2 ) };
+                        const Scalar r =
+                            inverseDt<3>( P, block_inv_dx, params );
+                        if ( r > max_rate )
+                            max_rate = r;
+                    },
+                    Kokkos::Max<Scalar>( local_max_rate ) );
+            }
+            else
+            {
+                Kokkos::parallel_reduce(
+                    "parabolic_cfl", policy_t( cmin, cmax ),
+                    KOKKOS_LAMBDA( const long b, const long i, const long j,
+                                   Scalar& max_rate ) {
+                        if ( has_cut )
+                        {
+                            if ( blk_class( b ) == pure_solid_val )
+                                return;
+                            const int cb = to_cut( b );
+                            if ( cb >= 0 &&
+                                 alpha_v( cb, i, j ) <= Scalar( 0.0 ) )
+                                return;
+                        }
+                        Scalar C[ncons], P[nprim];
+                        for ( int m = 0; m < ncons; ++m )
+                            C[m] = u_view( b, i, j, m );
+                        M::consToPrim( C, P, params );
+                        Kokkos::Array<Scalar, 2> block_inv_dx = {
+                            inv_dx( b, 0 ), inv_dx( b, 1 ) };
+                        const Scalar r =
+                            inverseDt<2>( P, block_inv_dx, params );
+                        if ( r > max_rate )
+                            max_rate = r;
+                    },
+                    Kokkos::Max<Scalar>( local_max_rate ) );
+            }
+        }
+
+        Scalar global_max_rate = local_max_rate;
+        const MPI_Datatype mpi_scalar =
+            std::is_same_v<Scalar, double> ? MPI_DOUBLE : MPI_FLOAT;
+        MPI_Allreduce( &local_max_rate, &global_max_rate, 1, mpi_scalar,
+                       MPI_MAX, mesh.globalGrid()->comm() );
+
+        if ( global_max_rate <= Scalar( 0.0 ) )
+            return std::numeric_limits<Scalar>::max();
 
         return cfl / global_max_rate;
     }

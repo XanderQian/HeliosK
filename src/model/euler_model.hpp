@@ -37,6 +37,10 @@ class EulerModel : public Model<EulerModel<Gas>, typename Gas::Params>
     using EOSType = Gas;
     using Params = typename Gas::Params;
 
+    //! The inviscid Euler equations are themselves the Euler hyperbolic
+    //! subsystem used by the finite-volume flux kernels.
+    static constexpr bool uses_euler_flux = true;
+
     //! Primitive component indices. Velocities form the contiguous block
     //! [u, u+Dim).
     struct PIdx
