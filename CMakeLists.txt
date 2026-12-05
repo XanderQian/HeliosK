@@ -76,7 +76,7 @@ file(GLOB_RECURSE heliosk_test_sources CONFIGURE_DEPENDS "test/*.cpp")
 add_executable(heliosk_tests ${heliosk_test_sources})
 target_link_libraries(heliosk_tests PRIVATE heliosk_core Catch2::Catch2WithMain)
 include(Catch)
-catch_discover_tests(heliosk_tests)
+catch_discover_tests(heliosk_tests DISCOVERY_MODE PRE_TEST)
 
 # MPI smoke test of the bare heliosk binary.
 find_program(MPIEXEC_EXECUTABLE mpiexec)
