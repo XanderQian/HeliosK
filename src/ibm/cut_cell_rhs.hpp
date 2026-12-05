@@ -70,7 +70,8 @@ void computeCutCellEulerRHS( CellFieldType& rhs, const CellFieldType& state,
     if ( npf > 0 )
     {
         const auto pf_ids = cut_mesh.pureFluidBlockIds();
-        #if HELIOSK_DIM == 3
+        if constexpr ( NSD == 3 )
+        {
             const auto fx = face_flux.template flux<0>().view();
             const auto fy = face_flux.template flux<1>().view();
             const auto fz = face_flux.template flux<2>().view();
@@ -96,7 +97,9 @@ void computeCutCellEulerRHS( CellFieldType& rhs, const CellFieldType& state,
                             u_view( b, i, j, k, c ) + dt * div;
                     }
                 } );
-        #else
+        }
+        else
+        {
             const auto fx = face_flux.template flux<0>().view();
             const auto fy = face_flux.template flux<1>().view();
             Kokkos::parallel_for(
@@ -116,7 +119,7 @@ void computeCutCellEulerRHS( CellFieldType& rhs, const CellFieldType& state,
                         w_view( b, i, j, c ) = u_view( b, i, j, c ) + dt * div;
                     }
                 } );
-        #endif
+        }
     }
 
     // 3. PureSolid blocks: zero RHS and zero tentative conserved mass.
@@ -124,7 +127,8 @@ void computeCutCellEulerRHS( CellFieldType& rhs, const CellFieldType& state,
     if ( nps > 0 )
     {
         const auto ps_ids = cut_mesh.pureSolidBlockIds();
-        #if HELIOSK_DIM == 3
+        if constexpr ( NSD == 3 )
+        {
             Kokkos::parallel_for(
                 "ibm_pure_solid_zero_3d",
                 Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<4>>(
@@ -139,7 +143,9 @@ void computeCutCellEulerRHS( CellFieldType& rhs, const CellFieldType& state,
                         w_view( b, i, j, k, c ) = Scalar( 0.0 );
                     }
                 } );
-        #else
+        }
+        else
+        {
             Kokkos::parallel_for(
                 "ibm_pure_solid_zero_2d",
                 Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<3>>(
@@ -152,7 +158,7 @@ void computeCutCellEulerRHS( CellFieldType& rhs, const CellFieldType& state,
                         w_view( b, i, j, c ) = Scalar( 0.0 );
                     }
                 } );
-        #endif
+        }
     }
 
     // 4. CutBlocks: compute aperture-weighted divergence + exact wall Riemann
@@ -166,7 +172,8 @@ void computeCutCellEulerRHS( CellFieldType& rhs, const CellFieldType& state,
         const auto wnorm_v = cut_mesh.wallNormal();
         const auto ap_v = cut_mesh.faceAperture();
 
-        #if HELIOSK_DIM == 3
+        if constexpr ( NSD == 3 )
+        {
             const auto fx = face_flux.template flux<0>().view();
             const auto fy = face_flux.template flux<1>().view();
             const auto fz = face_flux.template flux<2>().view();
@@ -233,7 +240,9 @@ void computeCutCellEulerRHS( CellFieldType& rhs, const CellFieldType& state,
                             alpha * u_view( b, i, j, k, c ) + dt * r_vol;
                     }
                 } );
-        #else
+        }
+        else
+        {
             const auto fx = face_flux.template flux<0>().view();
             const auto fy = face_flux.template flux<1>().view();
 
@@ -289,7 +298,7 @@ void computeCutCellEulerRHS( CellFieldType& rhs, const CellFieldType& state,
                             alpha * u_view( b, i, j, c ) + dt * r_vol;
                     }
                 } );
-        #endif
+        }
     }
 
     // 5. Collective 1-layer halo sync of tentative_w across CutBlocks / MPI,

@@ -359,7 +359,7 @@ class StlSurface
             exec,
             ArborX::Experimental::attach_indices(
                 ArborX::Experimental::make_nearest( qpts, 1 ) ),
-            HELIOSK_DEVICE_LAMBDA( const auto& predicate, const tri_prim_type& leaf ) {
+            KOKKOS_LAMBDA( const auto& predicate, const tri_prim_type& leaf ) {
                 const int q = ArborX::getData( predicate );
                 const auto& pt = ArborX::getGeometry( predicate );
                 const int tid = leaf.index;
@@ -441,7 +441,7 @@ class StlSurface
                 exec,
                 ArborX::Experimental::attach_indices(
                     ArborX::Experimental::make_intersects( rays ) ),
-                HELIOSK_DEVICE_LAMBDA( const auto& predicate,
+                KOKKOS_LAMBDA( const auto& predicate,
                                const tri_prim_type& /*leaf*/ ) {
                     const int rid = ArborX::getData( predicate );
                     hit_counts( rid ) += 1;
@@ -496,9 +496,12 @@ class StlSurface
     void evaluateSignedDistance( const PointsView& points, const PhiView& phi,
                                  const NormalsView& normals ) const
     {
-        #if HELIOSK_DIM == 3
+        if constexpr ( NSD == 3 )
+        {
             evaluateSignedDistance3D( points, phi, normals );
-        #else
+        }
+        else
+        {
             const int npts = static_cast<int>( points.extent( 0 ) );
             if ( npts == 0 || _num_triangles == 0 )
                 return;
@@ -542,7 +545,7 @@ class StlSurface
                         normals( q, 1 ) = Scalar( 0.0 );
                     }
                 } );
-        #endif
+        }
     }
 
     //-----------------------------------------------------------------------//
@@ -567,19 +570,22 @@ class StlSurface
             "stl_pack_query_boxes",
             Kokkos::RangePolicy<execution_space>( exec, 0, nboxes ),
             KOKKOS_LAMBDA( const int q ) {
-                #if HELIOSK_DIM == 3
+                if constexpr ( NSD == 3 )
+                {
                     qboxes( q ) = ArborX::Box<3, Scalar>{
                         { boxes_min_max( q, 0 ), boxes_min_max( q, 1 ),
                           boxes_min_max( q, 2 ) },
                         { boxes_min_max( q, 3 ), boxes_min_max( q, 4 ),
                           boxes_min_max( q, 5 ) } };
-                #else
+                }
+                else
+                {
                     qboxes( q ) = ArborX::Box<3, Scalar>{
                         { boxes_min_max( q, 0 ), boxes_min_max( q, 1 ),
                           z0 - slab_eps },
                         { boxes_min_max( q, 2 ), boxes_min_max( q, 3 ),
                           z0 + slab_eps } };
-                #endif
+                }
             } );
 
         auto tri_view = _triangles;
@@ -587,7 +593,7 @@ class StlSurface
             exec,
             ArborX::Experimental::attach_indices(
                 ArborX::Experimental::make_intersects( qboxes ) ),
-            HELIOSK_DEVICE_LAMBDA( const auto& predicate, const box_prim_type& leaf ) {
+            KOKKOS_LAMBDA( const auto& predicate, const box_prim_type& leaf ) {
                 const int q = ArborX::getData( predicate );
                 const auto& qbox = ArborX::getGeometry( predicate );
                 if ( impl::boxIntersectsTriangle3D( qbox,

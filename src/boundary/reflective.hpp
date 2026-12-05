@@ -58,7 +58,8 @@ void fillReflective( FieldType& field, const int dir, const int side,
     const int face_idx = faceIndex( dir, side );
     using policy_t = Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<NSD + 1>,
                                            Kokkos::IndexType<long>>;
-    #if HELIOSK_DIM == 3
+    if constexpr ( NSD == 3 )
+    {
         Kokkos::parallel_for(
             "boundary_reflective", policy_t( lo, hi ),
             KOKKOS_LAMBDA( const long b, const long i, const long j,
@@ -83,7 +84,9 @@ void fillReflective( FieldType& field, const int dir, const int side,
                     view( b, i, j, k, c ) = v;
                 }
             } );
-    #else
+    }
+    else
+    {
         Kokkos::parallel_for(
             "boundary_reflective", policy_t( lo, hi ),
             KOKKOS_LAMBDA( const long b, const long i, const long j ) {
@@ -107,7 +110,7 @@ void fillReflective( FieldType& field, const int dir, const int side,
                     view( b, i, j, c ) = v;
                 }
             } );
-    #endif
+    }
 }
 
 template <class Model, class FieldType>

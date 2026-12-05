@@ -122,7 +122,7 @@ class ParticleCloud
             exec,
             ArborX::Experimental::attach_indices(
                 ArborX::Experimental::make_nearest( qpts, 1 ) ),
-            HELIOSK_DEVICE_LAMBDA( const auto& predicate, const prim_type& leaf ) {
+            KOKKOS_LAMBDA( const auto& predicate, const prim_type& leaf ) {
                 const int q = ArborX::getData( predicate );
                 const auto& pt = ArborX::getGeometry( predicate );
                 const auto& sph = sph_view( leaf.index );
@@ -159,7 +159,7 @@ class ParticleCloud
             exec,
             ArborX::Experimental::attach_indices(
                 ArborX::Experimental::make_intersects( qpts ) ),
-            HELIOSK_DEVICE_LAMBDA( const auto& predicate, const prim_type& leaf ) {
+            KOKKOS_LAMBDA( const auto& predicate, const prim_type& leaf ) {
                 const int q = ArborX::getData( predicate );
                 const auto& pt = ArborX::getGeometry( predicate );
                 const auto& sph = sph_view( leaf.index );
@@ -225,7 +225,7 @@ class ParticleCloud
             exec,
             ArborX::Experimental::attach_indices(
                 ArborX::Experimental::make_intersects( qboxes ) ),
-            HELIOSK_DEVICE_LAMBDA( const auto& predicate, const prim_type& leaf ) {
+            KOKKOS_LAMBDA( const auto& predicate, const prim_type& leaf ) {
                 const int q = ArborX::getData( predicate );
                 const auto& qbox = ArborX::getGeometry( predicate );
                 const auto& sph = sph_view( leaf.index );
@@ -538,11 +538,14 @@ class AnalyticShapes
                     if ( sd < best_phi )
                     {
                         best_phi = sd;
-                        #if HELIOSK_DIM == 3
+                        if constexpr ( dim_int == 3 )
+                        {
                             best_n[0] = n3[0];
                             best_n[1] = n3[1];
                             best_n[2] = n3[2];
-                        #else
+                        }
+                        else
+                        {
                             const Scalar m =
                                 Kokkos::sqrt( n3[0] * n3[0] + n3[1] * n3[1] );
                             if ( m > Scalar( 1.0e-14 ) )
@@ -555,7 +558,7 @@ class AnalyticShapes
                                 best_n[0] = Scalar( 1.0 );
                                 best_n[1] = Scalar( 0.0 );
                             }
-                        #endif
+                        }
                     }
                 }
 

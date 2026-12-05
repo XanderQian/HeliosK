@@ -270,30 +270,12 @@ void Solver::prepareGhosts( field_type& u ) const
 }
 
 //---------------------------------------------------------------------------//
-namespace
-{
-//! Halo-sync callback for IBM extrapolation; namespace-scope because nvcc
-//! forbids extended lambdas in functions templated on local types.
-struct GhostSyncFn
-{
-    const Solver& solver;
-    void operator()( Solver::field_type& fld ) const
-    {
-        solver.prepareGhosts( fld );
-    }
-};
-} // namespace
-
-//---------------------------------------------------------------------------//
 void Solver::prepareStateForRhs( field_type& u ) const
 {
     prepareGhosts( u );
     if ( hasIbm() )
     {
-        // nvcc rejects extended device lambdas inside templates instantiated
-        // with function-local types, so the sync callback must be a
-        // namespace-scope functor rather than a local lambda.
-        const GhostSyncFn sync_fn{ *this };
+        auto sync_fn = [this]( field_type& fld ) { prepareGhosts( fld ); };
         ibm::extrapolateSolidGhosts<ModelType>(
             u, *_cut_mesh, _params, _ibm_cfg.extrapolation_order, sync_fn );
     }

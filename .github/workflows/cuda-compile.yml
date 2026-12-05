@@ -20,7 +20,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             cuda-nvcc-12-9 cuda-cudart-dev-12-9 cuda-driver-dev-12-9 cuda-cccl-12-9
           echo "/usr/local/cuda-12.9/bin" >> $GITHUB_PATH
-          nvcc --version
+          /usr/local/cuda-12.9/bin/nvcc --version
+          ls /usr/local/cuda-12.9/bin/nvcc
 
       - name: Install system dependencies
         run: |

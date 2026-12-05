@@ -58,7 +58,8 @@ void fillZeroGradient( FieldType& field, const int dir, const int side,
     const int face_idx = faceIndex( dir, side );
     using policy_t = Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<NSD + 1>,
                                            Kokkos::IndexType<long>>;
-    #if HELIOSK_DIM == 3
+    if constexpr ( NSD == 3 )
+    {
         Kokkos::parallel_for(
             "boundary_zero_gradient", policy_t( lo, hi ),
             KOKKOS_LAMBDA( const long b, const long i, const long j,
@@ -75,7 +76,9 @@ void fillZeroGradient( FieldType& field, const int dir, const int side,
                     view( b, i, j, k, c ) =
                         view( b, src[0], src[1], src[2], c );
             } );
-    #else
+    }
+    else
+    {
         Kokkos::parallel_for(
             "boundary_zero_gradient", policy_t( lo, hi ),
             KOKKOS_LAMBDA( const long b, const long i, const long j ) {
@@ -90,7 +93,7 @@ void fillZeroGradient( FieldType& field, const int dir, const int side,
                 for ( int c = 0; c < ncons; ++c )
                     view( b, i, j, c ) = view( b, src[0], src[1], c );
             } );
-    #endif
+    }
 }
 
 template <class Model, class FieldType>

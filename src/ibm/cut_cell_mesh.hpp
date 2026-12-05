@@ -263,8 +263,7 @@ class CutCellMesh
         }
     }
 
-  public: // public: nvcc forbids extended device lambdas in
-          // private/protected member functions.
+  private:
     void clearCutBlockViews()
     {
         _alpha = scalar_cell_view{};
@@ -462,7 +461,8 @@ class CutCellMesh
         const auto bdx = mesh.template blockCellSizes<MemorySpace>();
         auto cut_ids = _cut_block_ids;
 
-        #if HELIOSK_DIM == 3
+        if constexpr ( NumDim == 3 )
+        {
             const int ncx = nc_tot[0], ncy = nc_tot[1], ncz = nc_tot[2];
             Kokkos::parallel_for(
                 "ibm_pack_corner_points_3d",
@@ -710,7 +710,9 @@ class CutCellMesh
                         ( impl::triangleFluidFraction( p0, p1, p3 ) +
                           impl::triangleFluidFraction( p0, p3, p2 ) );
                 } );
-        #else
+        }
+        else // NumDim == 2
+        {
             const int ncx = nc_tot[0], ncy = nc_tot[1];
             Kokkos::parallel_for(
                 "ibm_pack_corner_points_2d",
@@ -874,7 +876,7 @@ class CutCellMesh
                         impl::perturbZeroPhi( corner_phi_flat( i1 ), eps );
                     ap_v( cb, i, ny, 1 ) = impl::segmentFluidFraction( p0, p1 );
                 } );
-        #endif
+        }
     }
 
     //-----------------------------------------------------------------------//
@@ -885,7 +887,8 @@ class CutCellMesh
         const int nlayers = _num_solid_ghost;
         _ghost_layer_offsets.assign( nlayers + 1, 0 );
 
-        #if HELIOSK_DIM == 3
+        if constexpr ( NumDim == 3 )
+        {
             const int nx = _block_cells[0] + 2 * ng;
             const int ny = _block_cells[1] + 2 * ng;
             const int nz = _block_cells[2] + 2 * ng;
@@ -1004,7 +1007,9 @@ class CutCellMesh
                         running += match;
                     } );
             }
-        #else
+        }
+        else // NumDim == 2
+        {
             const int nx = _block_cells[0] + 2 * ng;
             const int ny = _block_cells[1] + 2 * ng;
             _ghost_layer =
@@ -1106,12 +1111,10 @@ class CutCellMesh
                         running += match;
                     } );
             }
-        #endif
+        }
     }
 
     bool _active = false;
-  private:
-
     int _num_local_blocks = 0;
     int _num_cut_blocks = 0;
     int _num_pure_fluid_blocks = 0;
