@@ -4,6 +4,7 @@
 #include <Kokkos_Core.hpp>
 
 #include "../../model/model.hpp"
+#include "lowmach.hpp"
 #include "riemann.hpp"
 #include "types.hpp"
 #include "wavespeed/wavespeed.hpp"
@@ -35,10 +36,18 @@ concept ContactModel = model::PhysicalModel<M> && requires {
   follow from Rankine-Hugoniot matching across the two outer waves, and
   each conservative component is updated with the star-state scaling of
   its own jump relation.
+
+  The optional LowMach policy implements the HLLC-LM correction of
+  Fleischmann, Adami & Adams (JCP 2020): the outer signal speed entering
+  the final flux assembly FK + SK (U* - UK) is scaled by the
+  Mach-dependent factor phi, while S* and the star states are still
+  computed from the original wave-speed estimates, preserving the
+  contact-wave structure. With the default disabled policy the scaling
+  constant-folds away entirely and the uncorrected scheme is recovered.
 */
-template <ContactModel Model, class Wave>
+template <ContactModel Model, class Wave, class LowMach = LowMachOff>
     requires WaveSpeedEstimate<Wave, Model>
-struct HLLC final : Riemann<HLLC<Model, Wave>>
+struct HLLC final : Riemann<HLLC<Model, Wave, LowMach>>
 {
     using ModelType = Model;
     using Params = typename Model::Params;
@@ -110,6 +119,14 @@ struct HLLC final : Riemann<HLLC<Model, Wave>>
         for ( int m = 0; m < ncons; ++m )
             F[m] = FK[m];
 
+        // LowMach correction: only the signal speed weighting the
+        // dissipative jump (U* - UK) is scaled; every star-state quantity
+        // below keeps the original SK.
+        const Scalar phi =
+            LowMach::template scaling<typename Wave::SoundSpeedType, Model>(
+                PL, PR, params );
+        const Scalar SK_scaled = phi * SK;
+
         const Scalar denom_star = SK - S_star;
         const Scalar denom_star_safe =
             ( Kokkos::fabs( denom_star ) > 1.e-14 )
@@ -124,7 +141,7 @@ struct HLLC final : Riemann<HLLC<Model, Wave>>
         {
             const int idx = mids[t];
             const Scalar U_star = qK[idx] * ( SK - uK ) / denom_star_safe;
-            F[idx] = FK[idx] + SK * ( U_star - qK[idx] );
+            F[idx] = FK[idx] + SK_scaled * ( U_star - qK[idx] );
         }
 
         // Advected scalars declared by the model ride the same scaling.
@@ -138,7 +155,7 @@ struct HLLC final : Riemann<HLLC<Model, Wave>>
             {
                 const int idx = aids[t];
                 const Scalar U_star = qK[idx] * ( SK - uK ) / denom_star_safe;
-                F[idx] = FK[idx] + SK * ( U_star - qK[idx] );
+                F[idx] = FK[idx] + SK_scaled * ( U_star - qK[idx] );
             }
         }
 
@@ -149,7 +166,7 @@ struct HLLC final : Riemann<HLLC<Model, Wave>>
         const Scalar E_star = ( rhoK_dK * EK / rhoK +
                                 ( S_star - uK ) * ( S_star * rhoK_dK + pK ) ) /
                               denom_star_safe;
-        F[CIdx::E] = FK[CIdx::E] + SK * ( E_star - EK );
+        F[CIdx::E] = FK[CIdx::E] + SK_scaled * ( E_star - EK );
 
         // Momentum: normal velocity is S*, tangential velocities are uK,t.
         for ( std::size_t d = 0; d < Dim; ++d )
@@ -157,7 +174,7 @@ struct HLLC final : Riemann<HLLC<Model, Wave>>
             const int idx = CIdx::rhou + d;
             const Scalar vel_star =
                 ( d == (std::size_t)dir ) ? S_star : qK[idx] / rhoK;
-            F[idx] = FK[idx] + SK * ( rho_star * vel_star - qK[idx] );
+            F[idx] = FK[idx] + SK_scaled * ( rho_star * vel_star - qK[idx] );
         }
     }
 };
