@@ -1,0 +1,35 @@
+case: taylor_green_vortex
+
+mesh:
+  low: [0.0, 0.0, 0.0]
+  high: [6.283185307179586, 6.283185307179586, 6.283185307179586]
+  ncells: [256, 256, 256]
+  periodic: [true, true, true]
+
+eos:
+  gamma: 1.4
+
+viscosity:
+  enable: true
+  shear: 0.000625
+  bulk: 0.0
+  prandtl: 0.71
+
+boundary:
+  lo: [periodic, periodic, periodic]
+  hi: [periodic, periodic, periodic]
+
+amr:
+  enable: false
+  block_cells: [16, 16, 16]
+
+time:
+  cfl: 0.4
+  max_time: 20.0
+  max_steps: 200000
+
+output:
+  dir: output/tgv_re1600_256
+  prefix: tgv
+  plot_interval: 2000
+  num_groups: 4
