@@ -60,10 +60,11 @@ KOKKOS_INLINE_FUNCTION void findMixingTargets(
 
     auto getAlpha = [&]( const int ii, const int jj, const int kk )
     {
-        if constexpr ( NSD == 3 )
+        #if HELIOSK_DIM == 3
             return alpha_v( cb, ii, jj, kk );
-        else
+        #else
             return alpha_v( cb, ii, jj );
+        #endif
     };
 
     Scalar a_self = getAlpha( i, j, k );
@@ -74,10 +75,11 @@ KOKKOS_INLINE_FUNCTION void findMixingTargets(
     for ( int d = 0; d < dim_int; ++d )
     {
         Scalar nd = Scalar( 0.0 );
-        if constexpr ( NSD == 3 )
+        #if HELIOSK_DIM == 3
             nd = wnorm_v( cb, i, j, k, d );
-        else
+        #else
             nd = wnorm_v( cb, i, j, d );
+        #endif
 
         const int s = ( nd >= Scalar( 0.0 ) ) ? 1 : -1;
         if ( blockedByPhysicalBoundary( d, s ) )
@@ -98,10 +100,11 @@ KOKKOS_INLINE_FUNCTION void findMixingTargets(
         const int fj = j + ( ( d == 1 && s > 0 ) ? 1 : 0 );
         const int fk = k + ( ( d == 2 && s > 0 ) ? 1 : 0 );
         Scalar beta = Scalar( 0.0 );
-        if constexpr ( NSD == 3 )
+        #if HELIOSK_DIM == 3
             beta = ap_v( cb, fi, fj, fk, d );
-        else
+        #else
             beta = ap_v( cb, fi, fj, d );
+        #endif
 
         if ( beta <= Scalar( 0.0 ) )
             continue;
@@ -229,10 +232,11 @@ void applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
 
         auto getAlpha = [&]( const int ii, const int jj, const int kk )
         {
-            if constexpr ( NSD == 3 )
+            #if HELIOSK_DIM == 3
                 return alpha_v( cb, ii, jj, kk );
-            else
+            #else
                 return alpha_v( cb, ii, jj );
+            #endif
         };
 
         auto readU =
@@ -240,10 +244,11 @@ void applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
         {
             for ( int m = 0; m < ncons; ++m )
             {
-                if constexpr ( NSD == 3 )
+                #if HELIOSK_DIM == 3
                     out[m] = u_view( b, ii, jj, kk, m );
-                else
+                #else
                     out[m] = u_view( b, ii, jj, m );
+                #endif
             }
         };
 
@@ -252,10 +257,11 @@ void applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
         {
             for ( int m = 0; m < ncons; ++m )
             {
-                if constexpr ( NSD == 3 )
+                #if HELIOSK_DIM == 3
                     out[m] = w_view( b, ii, jj, kk, m );
-                else
+                #else
                     out[m] = w_view( b, ii, jj, m );
+                #endif
             }
         };
 
@@ -263,10 +269,11 @@ void applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
         {
             for ( int m = 0; m < ncons; ++m )
             {
-                if constexpr ( NSD == 3 )
+                #if HELIOSK_DIM == 3
                     r_view( b, i, j, k, m ) = rhs_cell[m];
-                else
+                #else
                     r_view( b, i, j, m ) = rhs_cell[m];
+                #endif
             }
         };
 
@@ -335,14 +342,13 @@ void applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
         const int kz_max = ( NSD == 3 ) ? 1 : 0;
         for ( int dz = kz_min; dz <= kz_max; ++dz )
         {
-            if constexpr ( NSD == 3 )
-            {
+            #if HELIOSK_DIM == 3
                 if ( ( dz < 0 && i >= 0 && k <= ng && phys_bc( b, 4 ) != 0 ) ||
                      ( dz > 0 && k >= ng + bc[2] - 1 && phys_bc( b, 5 ) != 0 ) )
                 {
                     continue;
                 }
-            }
+            #endif
             for ( int dy = -1; dy <= 1; ++dy )
             {
                 if ( ( dy < 0 && j <= ng && phys_bc( b, 2 ) != 0 ) ||
@@ -422,8 +428,7 @@ void applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
         writeRhs( rhs_cell );
     };
 
-    if constexpr ( NSD == 3 )
-    {
+    #if HELIOSK_DIM == 3
         Kokkos::parallel_for(
             "ibm_conservative_mixing_3d",
             Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<4>>(
@@ -431,9 +436,7 @@ void applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
                 { ncb, ng + bc[0], ng + bc[1], ng + bc[2] } ),
             KOKKOS_LAMBDA( const int cb, const int i, const int j,
                            const int k ) { runCell( cb, i, j, k ); } );
-    }
-    else
-    {
+    #else
         Kokkos::parallel_for(
             "ibm_conservative_mixing_2d",
             Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<3>>(
@@ -441,7 +444,7 @@ void applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
             KOKKOS_LAMBDA( const int cb, const int i, const int j ) {
                 runCell( cb, i, j, 0 );
             } );
-    }
+    #endif
 }
 
 } // namespace ibm

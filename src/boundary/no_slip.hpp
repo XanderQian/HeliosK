@@ -73,8 +73,7 @@ void fillNoSlip(
     const int face_idx = faceIndex( dir, side );
     using policy_t = Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<NSD + 1>,
                                            Kokkos::IndexType<long>>;
-    if constexpr ( NSD == 3 )
-    {
+    #if HELIOSK_DIM == 3
         Kokkos::parallel_for(
             "boundary_no_slip", policy_t( lo, hi ),
             KOKKOS_LAMBDA( const long b, const long i, const long j,
@@ -104,12 +103,15 @@ void fillNoSlip(
                     ghost_prim[PIdx::u + d] =
                         Scalar( 2.0 ) * wall_u[d] - primitive[PIdx::u + d];
 
+                // Bind before constexpr-if: nvcc rejects extended-lambda
+                // variables first captured inside constexpr branches.
+                const Scalar wall_temp = wall_temperature;
                 if constexpr ( Isothermal )
                 {
                     const Scalar temperature_inner =
                         primitive[PIdx::p] / primitive[PIdx::rho];
                     const Scalar temperature_ghost =
-                        Scalar( 2.0 ) * wall_temperature - temperature_inner;
+                        Scalar( 2.0 ) * wall_temp - temperature_inner;
                     ghost_prim[PIdx::p] =
                         ghost_prim[PIdx::rho] * temperature_ghost;
                 }
@@ -118,9 +120,7 @@ void fillNoSlip(
                 for ( int c = 0; c < ncons; ++c )
                     view( b, i, j, k, c ) = ghost[c];
             } );
-    }
-    else
-    {
+    #else
         Kokkos::parallel_for(
             "boundary_no_slip", policy_t( lo, hi ),
             KOKKOS_LAMBDA( const long b, const long i, const long j ) {
@@ -149,12 +149,15 @@ void fillNoSlip(
                     ghost_prim[PIdx::u + d] =
                         Scalar( 2.0 ) * wall_u[d] - primitive[PIdx::u + d];
 
+                // Bind before constexpr-if: nvcc rejects extended-lambda
+                // variables first captured inside constexpr branches.
+                const Scalar wall_temp = wall_temperature;
                 if constexpr ( Isothermal )
                 {
                     const Scalar temperature_inner =
                         primitive[PIdx::p] / primitive[PIdx::rho];
                     const Scalar temperature_ghost =
-                        Scalar( 2.0 ) * wall_temperature - temperature_inner;
+                        Scalar( 2.0 ) * wall_temp - temperature_inner;
                     ghost_prim[PIdx::p] =
                         ghost_prim[PIdx::rho] * temperature_ghost;
                 }
@@ -163,7 +166,7 @@ void fillNoSlip(
                 for ( int c = 0; c < ncons; ++c )
                     view( b, i, j, c ) = ghost[c];
             } );
-    }
+    #endif
 }
 
 } // namespace boundary

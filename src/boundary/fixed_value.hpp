@@ -60,8 +60,7 @@ void fillFixedValue( FieldType& field, const int dir, const int side,
     const int face_idx = faceIndex( dir, side );
     using policy_t = Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<NSD + 1>,
                                            Kokkos::IndexType<long>>;
-    if constexpr ( NSD == 3 )
-    {
+    #if HELIOSK_DIM == 3
         Kokkos::parallel_for(
             "boundary_fixed_value", policy_t( lo, hi ),
             KOKKOS_LAMBDA( const long b, const long i, const long j,
@@ -75,9 +74,7 @@ void fillFixedValue( FieldType& field, const int dir, const int side,
                 for ( int c = 0; c < ncons; ++c )
                     view( b, i, j, k, c ) = fixed[c];
             } );
-    }
-    else
-    {
+    #else
         Kokkos::parallel_for(
             "boundary_fixed_value", policy_t( lo, hi ),
             KOKKOS_LAMBDA( const long b, const long i, const long j ) {
@@ -90,7 +87,7 @@ void fillFixedValue( FieldType& field, const int dir, const int side,
                 for ( int c = 0; c < ncons; ++c )
                     view( b, i, j, c ) = fixed[c];
             } );
-    }
+    #endif
 }
 
 template <class Model, class FieldType>

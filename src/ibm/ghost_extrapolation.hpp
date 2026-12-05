@@ -99,10 +99,11 @@ void extrapolateFluidPrimitives( FieldType& state, const CutMeshType& cut_mesh,
                     Scalar n[dim_int]{};
                     for ( int d = 0; d < dim_int; ++d )
                     {
-                        if constexpr ( NSD == 3 )
+                        #if HELIOSK_DIM == 3
                             n[d] = wnorm_v( cb, i, j, k, d );
-                        else
+                        #else
                             n[d] = wnorm_v( cb, i, j, d );
+                        #endif
                     }
 
                     Scalar P_const[nprim]{};
@@ -119,20 +120,22 @@ void extrapolateFluidPrimitives( FieldType& state, const CutMeshType& cut_mesh,
                         const int nj = j + ( d == 1 ? s : 0 );
                         const int nk = k + ( d == 2 ? s : 0 );
                         int nl = -1;
-                        if constexpr ( NSD == 3 )
+                        #if HELIOSK_DIM == 3
                             nl = layer_v( cb, ni, nj, nk );
-                        else
+                        #else
                             nl = layer_v( cb, ni, nj );
+                        #endif
 
                         if ( nl >= 0 && nl < l )
                         {
                             Scalar C[ncons], P[nprim];
                             for ( int m = 0; m < ncons; ++m )
                             {
-                                if constexpr ( NSD == 3 )
+                                #if HELIOSK_DIM == 3
                                     C[m] = u_view( b, ni, nj, nk, m );
-                                else
+                                #else
                                     C[m] = u_view( b, ni, nj, m );
+                                #endif
                             }
                             ModelType::consToPrim( C, P, params );
                             for ( int m = 0; m < nprim; ++m )
@@ -156,10 +159,11 @@ void extrapolateFluidPrimitives( FieldType& state, const CutMeshType& cut_mesh,
                                     const int nj = j + dy;
                                     const int nk = k + dz;
                                     int nl = -1;
-                                    if constexpr ( NSD == 3 )
+                                    #if HELIOSK_DIM == 3
                                         nl = layer_v( cb, ni, nj, nk );
-                                    else
+                                    #else
                                         nl = layer_v( cb, ni, nj );
+                                    #endif
 
                                     if ( nl < 0 || nl >= l )
                                         continue;
@@ -181,10 +185,11 @@ void extrapolateFluidPrimitives( FieldType& state, const CutMeshType& cut_mesh,
                                     Scalar C[ncons], P[nprim];
                                     for ( int m = 0; m < ncons; ++m )
                                     {
-                                        if constexpr ( NSD == 3 )
+                                        #if HELIOSK_DIM == 3
                                             C[m] = u_view( b, ni, nj, nk, m );
-                                        else
+                                        #else
                                             C[m] = u_view( b, ni, nj, m );
+                                        #endif
                                     }
                                     ModelType::consToPrim( C, P, params );
                                     for ( int m = 0; m < nprim; ++m )
@@ -204,10 +209,11 @@ void extrapolateFluidPrimitives( FieldType& state, const CutMeshType& cut_mesh,
                         Scalar C[ncons];
                         for ( int m = 0; m < ncons; ++m )
                         {
-                            if constexpr ( NSD == 3 )
+                            #if HELIOSK_DIM == 3
                                 C[m] = u_view( b, i, j, k, m );
-                            else
+                            #else
                                 C[m] = u_view( b, i, j, m );
+                            #endif
                         }
                         ModelType::consToPrim( C, P_const, params );
                     }
@@ -239,32 +245,26 @@ void extrapolateFluidPrimitives( FieldType& state, const CutMeshType& cut_mesh,
                                 continue;
 
                             int nl1 = -1, nl2 = -1;
-                            if constexpr ( NSD == 3 )
-                            {
+                            #if HELIOSK_DIM == 3
                                 nl1 = layer_v( cb, i1, j1, k1 );
                                 nl2 = layer_v( cb, i2, j2, k2 );
-                            }
-                            else
-                            {
+                            #else
                                 nl1 = layer_v( cb, i1, j1 );
                                 nl2 = layer_v( cb, i2, j2 );
-                            }
+                            #endif
                             if ( nl1 < 0 || nl1 >= l || nl2 < 0 || nl2 > nl1 )
                                 continue;
 
                             Scalar C1[ncons], C2[ncons], P1[nprim], P2[nprim];
                             for ( int m = 0; m < ncons; ++m )
                             {
-                                if constexpr ( NSD == 3 )
-                                {
+                                #if HELIOSK_DIM == 3
                                     C1[m] = u_view( b, i1, j1, k1, m );
                                     C2[m] = u_view( b, i2, j2, k2, m );
-                                }
-                                else
-                                {
+                                #else
                                     C1[m] = u_view( b, i1, j1, m );
                                     C2[m] = u_view( b, i2, j2, m );
-                                }
+                                #endif
                             }
                             ModelType::consToPrim( C1, P1, params );
                             ModelType::consToPrim( C2, P2, params );
@@ -302,10 +302,11 @@ void extrapolateFluidPrimitives( FieldType& state, const CutMeshType& cut_mesh,
                     ModelType::primToCons( P_final, C_out, params );
                     for ( int m = 0; m < ncons; ++m )
                     {
-                        if constexpr ( NSD == 3 )
+                        #if HELIOSK_DIM == 3
                             u_view( b, i, j, k, m ) = C_out[m];
-                        else
+                        #else
                             u_view( b, i, j, m ) = C_out[m];
+                        #endif
                     }
                 } );
         }
@@ -363,10 +364,11 @@ void extrapolateSolidGhosts( FieldType& state, const CutMeshType& cut_mesh,
                 Scalar n2 = Scalar( 0.0 );
                 for ( int d = 0; d < dim_int; ++d )
                 {
-                    if constexpr ( NSD == 3 )
+                    #if HELIOSK_DIM == 3
                         n[d] = wnorm_v( cb, i, j, k, d );
-                    else
+                    #else
                         n[d] = wnorm_v( cb, i, j, d );
+                    #endif
                     n2 += n[d] * n[d];
                 }
                 const Scalar inv_n =
@@ -380,20 +382,22 @@ void extrapolateSolidGhosts( FieldType& state, const CutMeshType& cut_mesh,
                 Scalar mom_n = Scalar( 0.0 );
                 for ( int d = 0; d < dim_int; ++d )
                 {
-                    if constexpr ( NSD == 3 )
+                    #if HELIOSK_DIM == 3
                         mom[d] = u_view( b, i, j, k, CIdx::rhou + d );
-                    else
+                    #else
                         mom[d] = u_view( b, i, j, CIdx::rhou + d );
+                    #endif
                     mom_n += mom[d] * n[d];
                 }
 
                 for ( int d = 0; d < dim_int; ++d )
                 {
                     const Scalar refl = mom[d] - Scalar( 2.0 ) * mom_n * n[d];
-                    if constexpr ( NSD == 3 )
+                    #if HELIOSK_DIM == 3
                         u_view( b, i, j, k, CIdx::rhou + d ) = refl;
-                    else
+                    #else
                         u_view( b, i, j, CIdx::rhou + d ) = refl;
+                    #endif
                 }
             } );
     }
