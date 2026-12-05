@@ -4,6 +4,7 @@
 #include <Kokkos_Core.hpp>
 
 #include "../../model/model.hpp"
+#include "lowmach.hpp"
 #include "riemann.hpp"
 #include "types.hpp"
 #include "wavespeed/wavespeed.hpp"
@@ -21,10 +22,14 @@ namespace riemann
   As HLL, with a fan-width floor regularizing nearly coincident waves and
   the face velocity taken as the in-fan weighted mean
   u_face = (SR uL - SL uR) / (SR - SL).
+
+  The optional LowMach policy scales the dissipative jump term by its
+  Mach-dependent factor phi, leaving the central weighted flux and the
+  face velocity unchanged.
 */
-template <model::PhysicalModel Model, class Wave>
+template <model::PhysicalModel Model, class Wave, class LowMach = LowMachOff>
     requires WaveSpeedEstimate<Wave, Model>
-struct HLLE final : Riemann<HLLE<Model, Wave>>
+struct HLLE final : Riemann<HLLE<Model, Wave, LowMach>>
 {
     using ModelType = Model;
     using Params = typename Model::Params;
@@ -70,9 +75,13 @@ struct HLLE final : Riemann<HLLE<Model, Wave>>
         const Scalar denom = SR - SL;
         const Scalar inv =
             1.0 / ( Kokkos::fabs( denom ) > 1.e-14 ? denom : 1.e-14 );
+        const Scalar phi =
+            LowMach::template scaling<typename Wave::SoundSpeedType, Model>(
+                PL, PR, params );
         for ( int m = 0; m < ncons; ++m )
-            F[m] =
-                ( SR * FL[m] - SL * FR[m] + SL * SR * ( UR[m] - UL[m] ) ) * inv;
+            F[m] = ( SR * FL[m] - SL * FR[m] +
+                     phi * SL * SR * ( UR[m] - UL[m] ) ) *
+                   inv;
         un_face = ( SR * vnL - SL * vnR ) * inv;
     }
 };
