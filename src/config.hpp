@@ -29,6 +29,7 @@
 #include "hydro/riemann/hll.hpp"
 #include "hydro/riemann/hllc.hpp"
 #include "hydro/riemann/hlle.hpp"
+#include "hydro/riemann/lowmach.hpp"
 #include "hydro/riemann/wavespeed/pvrs.hpp"
 #include "hydro/riemann/wavespeed/roe_average.hpp"
 #include "hydro/soundspeed/adiabatic.hpp"
@@ -65,6 +66,15 @@ using WaveSpeedType = riemann::PVRS<ModelType, SoundSpeedType>;
 using RiemannType = riemann::HLLC<ModelType, WaveSpeedType>;
 // using RiemannType = riemann::HLLE<ModelType, WaveSpeedType>;
 // using RiemannType = riemann::HLL<ModelType, WaveSpeedType>;
+// Low-Mach dissipation correction (HLLC-LM, Fleischmann et al. JCP 2020):
+// pass riemann::LowMachOn<ma_limit> as third template argument to any of
+// the solvers above, e.g.
+// using RiemannType =
+//     riemann::HLLC<ModelType, WaveSpeedType, riemann::LowMachOn<0.1>>;
+// Default (no third argument) is riemann::LowMachOff: the scaling
+// constant-folds away entirely (zero overhead, uncorrected fluxes).
+// Intended for low-Mach viscous cases; keep off
+// for shock-dominated problems (carbuncle/post-shock oscillation risk).
 
 //! Cell-to-face spatial reconstruction scheme.
 using ReconstructorType = hydro::Weno5JS;
