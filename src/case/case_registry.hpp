@@ -11,6 +11,7 @@
 #include "case/mach3_flow.hpp"
 #include "case/riemann2d.hpp"
 #include "case/sod.hpp"
+#include "case/taylor_green_vortex.hpp"
 
 namespace heliosk
 {
@@ -48,7 +49,9 @@ inline bool isKnownCase( std::string_view name )
     return key == "sod" || key == "kh_instability" || key == "kh" ||
            key == "riemann2d" || key == "riemann_2d" || key == "mach3" ||
            key == "mach3_flow" || key == "supersonic_cylinder" ||
-           key == "lid_driven_cavity" || key == "cavity" || key == "ldc";
+           key == "lid_driven_cavity" || key == "cavity" || key == "ldc" ||
+           key == "taylor_green_vortex" || key == "taylor_green" ||
+           key == "tgv";
 }
 
 template <class M, class MeshType, class FieldType>
@@ -83,6 +86,15 @@ void initializeCaseByName( std::string_view name, const MeshType& mesh,
         {
             initializeCase( mesh, state, params, LidDrivenCavity<M>{} );
             return;
+        }
+        if ( key == "taylor_green_vortex" || key == "taylor_green" ||
+             key == "tgv" )
+        {
+            if constexpr ( Dim == 3 )
+            {
+                initializeCase( mesh, state, params, TaylorGreenVortex<M>{} );
+                return;
+            }
         }
     }
     throw std::invalid_argument( "Unknown or incompatible case name: '" +
