@@ -8,6 +8,8 @@ Correctness baseline: macOS CPU builds are the trusted reference.
 
 ## Environment
 
+**Never run computation on this local machine** (user rule, 2026-12): the local machine is a weak 2-core/4-thread box for code editing and git operations only. All compilation, unit-test runs, and solver jobs must run on the remote cluster (`zqshi2023@10.0.45.7`, repo at `~/xinxiangsama/HeliosK`). Sync sources there with rsync and build/test over SSH instead of running local builds.
+
 Use the conda `hpc` environment for all builds and tests:
 
 ```bash
@@ -73,6 +75,7 @@ Naming, formatting, and comments follow the upstream Cabana conventions. Cabana'
 
 - Naming: types and template parameters `CamelCase` (e.g. `Field`, `NumDim`); functions and methods `lowerCamelCase` (e.g. `fillGhosts()`, `indexSpace()`); member variables `_leading_snake_case`; local variables `snake_case`; `static constexpr` members lowercase snake (e.g. `num_space_dim`); macros and include guards `UPPER_SNAKE` with `#endif // end GUARD` trailing comment.
 - Names describe the domain object, not the implementation technique: file names and code identifiers must never use purely technical computer-science terms such as `workspace`, `manager`, `helper`, `util`, or `buffer` (e.g. face-centered flux storage is `face_flux.hpp` / `FaceFlux`, never `flux_workspace.hpp` / `FaceFluxWorkspace`). Name things after what they represent physically or mathematically; the reuse/lifetime aspect is documentation, not identity. The CRTP `_impl` function suffix (e.g. `ncons_impl`, `impl_face`) is exempt - it is an established idiomatic hook name, not a domain object.
+- Do not use anonymous namespaces. Give file-local implementation namespaces explicit names (for example `utility` for internal implementation details) and close them with matching namespace comments.
 
 - Module granularity: avoid over-modularization and file-count inflation. Split files only when the module owns an independently meaningful implementation or test surface; small composition logic should be expanded directly at the existing call-site module (for example `src/equation/rhs.hpp`) rather than wrapped in one-function files.
 - Formatting: Allman braces, 4-space indent, spaces inside parentheses `foo( arg )`, west const, left pointer alignment, constructor initializer lists break before the comma (`\n    : _a( x )\n    , _b( y )`).
