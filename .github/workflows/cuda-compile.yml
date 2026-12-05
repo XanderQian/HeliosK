@@ -1,0 +1,68 @@
+name: cuda-compile
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CUDA toolkit (compile-only subset)
+        run: |
+          set -ex
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -O /tmp/cuda-keyring.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-12-9 cuda-cudart-dev-12-9 cuda-driver-dev-12-9 cuda-cccl-12-9
+          echo "/usr/local/cuda-12.9/bin" >> $GITHUB_PATH
+          nvcc --version
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build git wget curl \
+            openmpi-bin libopenmpi-dev
+
+      - name: Cache dependency stack
+        id: deps-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            extern_libs/install
+            extern_libs/src
+            extern_libs/build-ci
+          key: cuda-deps-v1-${{ hashFiles('scripts/ci_build_cuda_deps.sh') }}
+
+      - name: Build CUDA dependency stack
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: bash scripts/ci_build_cuda_deps.sh
+
+      - name: Configure dim2
+        run: |
+          export NVCC_WRAPPER_DEFAULT_COMPILER=g++
+          cmake -S . -B build-ci/dim2 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DHELIOSK_DIM=2 \
+            -DCMAKE_CXX_COMPILER=${GITHUB_WORKSPACE}/extern_libs/install/kokkos/bin/nvcc_wrapper \
+            -DCMAKE_PREFIX_PATH=${GITHUB_WORKSPACE}/extern_libs/install/catch2
+
+      - name: Build dim2
+        run: cmake --build build-ci/dim2 --parallel $(nproc)
+
+      - name: Configure dim3
+        run: |
+          export NVCC_WRAPPER_DEFAULT_COMPILER=g++
+          cmake -S . -B build-ci/dim3 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DHELIOSK_DIM=3 \
+            -DCMAKE_CXX_COMPILER=${GITHUB_WORKSPACE}/extern_libs/install/kokkos/bin/nvcc_wrapper \
+            -DCMAKE_PREFIX_PATH=${GITHUB_WORKSPACE}/extern_libs/install/catch2
+
+      - name: Build dim3
+        run: cmake --build build-ci/dim3 --parallel $(nproc)
