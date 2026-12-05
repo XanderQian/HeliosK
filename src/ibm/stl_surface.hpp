@@ -355,11 +355,13 @@ class StlSurface
         auto en_view = _edge_normals;
         auto vn_view = _vertex_normals;
 
+        using nearest_pred = ArborX::PredicateWithAttachment<
+                ArborX::Nearest<ArborX::Point<3, Scalar>>, unsigned int>;
         _tri_bvh.query(
             exec,
             ArborX::Experimental::attach_indices(
                 ArborX::Experimental::make_nearest( qpts, 1 ) ),
-            HELIOSK_DEVICE_LAMBDA( const auto& predicate, const tri_prim_type& leaf ) {
+            KOKKOS_LAMBDA( const nearest_pred& predicate, const tri_prim_type& leaf ) {
                 const int q = ArborX::getData( predicate );
                 const auto& pt = ArborX::getGeometry( predicate );
                 const int tid = leaf.index;
@@ -437,11 +439,13 @@ class StlSurface
                         { Scalar( 0.163 ), Scalar( 0.317 ), Scalar( 1.0 ) } );
                 } );
 
+            using ray_pred = ArborX::PredicateWithAttachment<
+                ArborX::Intersects<ArborX::Experimental::Ray<Scalar>>, unsigned int>;
             _tri_bvh.query(
                 exec,
                 ArborX::Experimental::attach_indices(
                     ArborX::Experimental::make_intersects( rays ) ),
-                HELIOSK_DEVICE_LAMBDA( const auto& predicate,
+                KOKKOS_LAMBDA( const ray_pred& predicate,
                                const tri_prim_type& /*leaf*/ ) {
                     const int rid = ArborX::getData( predicate );
                     hit_counts( rid ) += 1;
@@ -583,11 +587,13 @@ class StlSurface
             } );
 
         auto tri_view = _triangles;
+        using box_pred = ArborX::PredicateWithAttachment<
+            ArborX::Intersects<ArborX::Box<3, Scalar>>, unsigned int>;
         _box_bvh.query(
             exec,
             ArborX::Experimental::attach_indices(
                 ArborX::Experimental::make_intersects( qboxes ) ),
-            HELIOSK_DEVICE_LAMBDA( const auto& predicate, const box_prim_type& leaf ) {
+            KOKKOS_LAMBDA( const box_pred& predicate, const box_prim_type& leaf ) {
                 const int q = ArborX::getData( predicate );
                 const auto& qbox = ArborX::getGeometry( predicate );
                 if ( impl::boxIntersectsTriangle3D( qbox,

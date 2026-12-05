@@ -31,16 +31,6 @@ using Scalar = double;
 //! direction anywhere: no z flux pass, no z halo, no z ghost memory.
 inline constexpr std::size_t Dim = HELIOSK_DIM;
 
-// Extended device-only lambda for callbacks that execute exclusively on
-// device (e.g. ArborX query callbacks). nvcc forbids generic
-// __host__ __device__ extended lambdas, so KOKKOS_LAMBDA cannot be used
-// with auto parameters; the host annotation is unnecessary here anyway.
-#if defined( KOKKOS_ENABLE_CUDA ) || defined( KOKKOS_ENABLE_HIP )
-#define HELIOSK_DEVICE_LAMBDA [=] __device__
-#else
-#define HELIOSK_DEVICE_LAMBDA [=]
-#endif
-
 } // namespace heliosk
 
 #endif // end HELIOSK_TYPES_HPP

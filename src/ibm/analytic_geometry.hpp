@@ -118,11 +118,13 @@ class ParticleCloud
         Kokkos::View<int*, MemorySpace> interior_flag( "cloud_interior_flag",
                                                        npts );
         auto sph_view = _spheres;
+        using nearest_pred = ArborX::PredicateWithAttachment<
+            ArborX::Nearest<ArborX::Point<dim_int, Scalar>>, unsigned int>;
         _bvh.query(
             exec,
             ArborX::Experimental::attach_indices(
                 ArborX::Experimental::make_nearest( qpts, 1 ) ),
-            HELIOSK_DEVICE_LAMBDA( const auto& predicate, const prim_type& leaf ) {
+            KOKKOS_LAMBDA( const nearest_pred& predicate, const prim_type& leaf ) {
                 const int q = ArborX::getData( predicate );
                 const auto& pt = ArborX::getGeometry( predicate );
                 const auto& sph = sph_view( leaf.index );
@@ -155,11 +157,13 @@ class ParticleCloud
 
         // Pass 2: refine points inside overlapping particles to take the true
         // minimum signed distance across all containing spheres.
+        using intersect_pred = ArborX::PredicateWithAttachment<
+            ArborX::Intersects<ArborX::Point<dim_int, Scalar>>, unsigned int>;
         _bvh.query(
             exec,
             ArborX::Experimental::attach_indices(
                 ArborX::Experimental::make_intersects( qpts ) ),
-            HELIOSK_DEVICE_LAMBDA( const auto& predicate, const prim_type& leaf ) {
+            KOKKOS_LAMBDA( const intersect_pred& predicate, const prim_type& leaf ) {
                 const int q = ArborX::getData( predicate );
                 const auto& pt = ArborX::getGeometry( predicate );
                 const auto& sph = sph_view( leaf.index );
@@ -221,11 +225,13 @@ class ParticleCloud
             } );
 
         auto sph_view = _spheres;
+        using box_pred = ArborX::PredicateWithAttachment<
+            ArborX::Intersects<ArborX::Box<dim_int, Scalar>>, unsigned int>;
         _bvh.query(
             exec,
             ArborX::Experimental::attach_indices(
                 ArborX::Experimental::make_intersects( qboxes ) ),
-            HELIOSK_DEVICE_LAMBDA( const auto& predicate, const prim_type& leaf ) {
+            KOKKOS_LAMBDA( const box_pred& predicate, const prim_type& leaf ) {
                 const int q = ArborX::getData( predicate );
                 const auto& qbox = ArborX::getGeometry( predicate );
                 const auto& sph = sph_view( leaf.index );
