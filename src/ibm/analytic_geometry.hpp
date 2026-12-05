@@ -33,6 +33,138 @@ namespace ibm
        cavity primitives evaluated on device with exact gradients.
 */
 
+namespace impl
+{
+
+/*! \brief ArborX nearest-sphere query callback (pass 1): exact signed
+ *  distance outside particles. Functor because nvcc extended lambdas are
+ *  banned as ArborX callbacks.
+ */
+template <class SphView, class PhiView, class NormView, class FlagView>
+struct CloudNearestCallback
+{
+    SphView sph_v;
+    PhiView phi;
+    NormView normals;
+    FlagView interior_flag;
+
+    template <class Pred, class Prim>
+    KOKKOS_INLINE_FUNCTION void operator()( const Pred& predicate,
+                                            const Prim& leaf ) const
+    {
+        const int q = ArborX::getData( predicate );
+        const auto& pt = ArborX::getGeometry( predicate );
+        const auto& sph = sph_v( leaf.index );
+        Scalar dx[Dim]{};
+        Scalar d2 = Scalar( 0.0 );
+        for ( int d = 0; d < Dim; ++d )
+        {
+            dx[d] = pt[d] - sph.centroid()[d];
+            d2 += dx[d] * dx[d];
+        }
+        const Scalar dist = Kokkos::sqrt( d2 );
+        const Scalar sd = dist - sph.radius();
+        phi( q ) = sd;
+        if ( sd <= Scalar( 0.0 ) )
+            interior_flag( q ) = 1;
+
+        if ( dist > Scalar( 1.0e-14 ) )
+        {
+            const Scalar inv_d = Scalar( 1.0 ) / dist;
+            for ( int d = 0; d < Dim; ++d )
+                normals( q, d ) = dx[d] * inv_d;
+        }
+        else
+        {
+            normals( q, 0 ) = Scalar( 1.0 );
+            for ( int d = 1; d < Dim; ++d )
+                normals( q, d ) = Scalar( 0.0 );
+        }
+    }
+};
+
+//! Pass 2: refine interior points to the true minimum signed distance.
+template <class SphView, class PhiView, class NormView>
+struct CloudRefineCallback
+{
+    SphView sph_v;
+    PhiView phi;
+    NormView normals;
+
+    template <class Pred, class Prim>
+    KOKKOS_INLINE_FUNCTION void operator()( const Pred& predicate,
+                                            const Prim& leaf ) const
+    {
+        const int q = ArborX::getData( predicate );
+        const auto& pt = ArborX::getGeometry( predicate );
+        const auto& sph = sph_v( leaf.index );
+        Scalar dx[Dim]{};
+        Scalar d2 = Scalar( 0.0 );
+        for ( int d = 0; d < Dim; ++d )
+        {
+            dx[d] = pt[d] - sph.centroid()[d];
+            d2 += dx[d] * dx[d];
+        }
+        const Scalar dist = Kokkos::sqrt( d2 );
+        const Scalar sd = dist - sph.radius();
+        if ( sd < phi( q ) )
+        {
+            phi( q ) = sd;
+            if ( dist > Scalar( 1.0e-14 ) )
+            {
+                const Scalar inv_d = Scalar( 1.0 ) / dist;
+                for ( int d = 0; d < Dim; ++d )
+                    normals( q, d ) = dx[d] * inv_d;
+            }
+            else
+            {
+                normals( q, 0 ) = Scalar( 1.0 );
+                for ( int d = 1; d < Dim; ++d )
+                    normals( q, d ) = Scalar( 0.0 );
+            }
+        }
+    }
+};
+
+//! Box-surface marking with farthest-corner test and early-exit control.
+template <class SphView, class HitView>
+struct CloudBoxSurfaceCallback
+{
+    SphView sph_v;
+    HitView hits;
+
+    template <class Pred, class Prim>
+    KOKKOS_INLINE_FUNCTION auto operator()( const Pred& predicate,
+                                            const Prim& leaf ) const
+    {
+        const int q = ArborX::getData( predicate );
+        const auto& qbox = ArborX::getGeometry( predicate );
+        const auto& sph = sph_v( leaf.index );
+
+        // ArborX::intersects(box, sphere) guarantees d_min <= radius.
+        // Check farthest corner of qbox so blocks completely buried
+        // inside a large sphere remain unmarked for surface cut.
+        Scalar dmax2 = Scalar( 0.0 );
+        for ( int d = 0; d < Dim; ++d )
+        {
+            const Scalar a =
+                Kokkos::fabs( sph.centroid()[d] - qbox.minCorner()[d] );
+            const Scalar b =
+                Kokkos::fabs( qbox.maxCorner()[d] - sph.centroid()[d] );
+            const Scalar f = Kokkos::fmax( a, b );
+            dmax2 += f * f;
+        }
+        if ( dmax2 >= sph.radius() * sph.radius() )
+        {
+            hits( q ) = 1;
+            return ArborX::CallbackTreeTraversalControl::early_exit;
+        }
+        return ArborX::CallbackTreeTraversalControl::normal_continuation;
+    }
+};
+
+} // namespace impl
+
 //---------------------------------------------------------------------------//
 //! Kokkos-native bounded N-sphere particle cloud accelerated by ArborX::BVH.
 template <std::size_t NumDim,
@@ -118,81 +250,19 @@ class ParticleCloud
         Kokkos::View<int*, MemorySpace> interior_flag( "cloud_interior_flag",
                                                        npts );
         auto sph_view = _spheres;
-        using nearest_pred = ArborX::PredicateWithAttachment<
-            ArborX::Nearest<ArborX::Point<dim_int, Scalar>>, unsigned int>;
         _bvh.query(
             exec,
             ArborX::Experimental::attach_indices(
                 ArborX::Experimental::make_nearest( qpts, 1 ) ),
-            KOKKOS_LAMBDA( const nearest_pred& predicate, const prim_type& leaf ) {
-                const int q = ArborX::getData( predicate );
-                const auto& pt = ArborX::getGeometry( predicate );
-                const auto& sph = sph_view( leaf.index );
-                Scalar dx[dim_int]{};
-                Scalar d2 = Scalar( 0.0 );
-                for ( int d = 0; d < dim_int; ++d )
-                {
-                    dx[d] = pt[d] - sph.centroid()[d];
-                    d2 += dx[d] * dx[d];
-                }
-                const Scalar dist = Kokkos::sqrt( d2 );
-                const Scalar sd = dist - sph.radius();
-                phi( q ) = sd;
-                if ( sd <= Scalar( 0.0 ) )
-                    interior_flag( q ) = 1;
-
-                if ( dist > Scalar( 1.0e-14 ) )
-                {
-                    const Scalar inv_d = Scalar( 1.0 ) / dist;
-                    for ( int d = 0; d < dim_int; ++d )
-                        normals( q, d ) = dx[d] * inv_d;
-                }
-                else
-                {
-                    normals( q, 0 ) = Scalar( 1.0 );
-                    for ( int d = 1; d < dim_int; ++d )
-                        normals( q, d ) = Scalar( 0.0 );
-                }
-            } );
+            impl::CloudNearestCallback{ sph_view, phi, normals, interior_flag } );
 
         // Pass 2: refine points inside overlapping particles to take the true
         // minimum signed distance across all containing spheres.
-        using intersect_pred = ArborX::PredicateWithAttachment<
-            ArborX::Intersects<ArborX::Point<dim_int, Scalar>>, unsigned int>;
         _bvh.query(
             exec,
             ArborX::Experimental::attach_indices(
                 ArborX::Experimental::make_intersects( qpts ) ),
-            KOKKOS_LAMBDA( const intersect_pred& predicate, const prim_type& leaf ) {
-                const int q = ArborX::getData( predicate );
-                const auto& pt = ArborX::getGeometry( predicate );
-                const auto& sph = sph_view( leaf.index );
-                Scalar dx[dim_int]{};
-                Scalar d2 = Scalar( 0.0 );
-                for ( int d = 0; d < dim_int; ++d )
-                {
-                    dx[d] = pt[d] - sph.centroid()[d];
-                    d2 += dx[d] * dx[d];
-                }
-                const Scalar dist = Kokkos::sqrt( d2 );
-                const Scalar sd = dist - sph.radius();
-                if ( sd < phi( q ) )
-                {
-                    phi( q ) = sd;
-                    if ( dist > Scalar( 1.0e-14 ) )
-                    {
-                        const Scalar inv_d = Scalar( 1.0 ) / dist;
-                        for ( int d = 0; d < dim_int; ++d )
-                            normals( q, d ) = dx[d] * inv_d;
-                    }
-                    else
-                    {
-                        normals( q, 0 ) = Scalar( 1.0 );
-                        for ( int d = 1; d < dim_int; ++d )
-                            normals( q, d ) = Scalar( 0.0 );
-                    }
-                }
-            } );
+            impl::CloudRefineCallback{ sph_view, phi, normals } );
     }
 
     //-----------------------------------------------------------------------//
@@ -225,38 +295,11 @@ class ParticleCloud
             } );
 
         auto sph_view = _spheres;
-        using box_pred = ArborX::PredicateWithAttachment<
-            ArborX::Intersects<ArborX::Box<dim_int, Scalar>>, unsigned int>;
         _bvh.query(
             exec,
             ArborX::Experimental::attach_indices(
                 ArborX::Experimental::make_intersects( qboxes ) ),
-            KOKKOS_LAMBDA( const box_pred& predicate, const prim_type& leaf ) {
-                const int q = ArborX::getData( predicate );
-                const auto& qbox = ArborX::getGeometry( predicate );
-                const auto& sph = sph_view( leaf.index );
-
-                // ArborX::intersects(box, sphere) guarantees d_min <= radius.
-                // Check farthest corner of qbox so blocks completely buried
-                // inside a large sphere remain unmarked for surface cut.
-                Scalar dmax2 = Scalar( 0.0 );
-                for ( int d = 0; d < dim_int; ++d )
-                {
-                    const Scalar a =
-                        Kokkos::fabs( sph.centroid()[d] - qbox.minCorner()[d] );
-                    const Scalar b =
-                        Kokkos::fabs( qbox.maxCorner()[d] - sph.centroid()[d] );
-                    const Scalar f = Kokkos::fmax( a, b );
-                    dmax2 += f * f;
-                }
-                if ( dmax2 >= sph.radius() * sph.radius() )
-                {
-                    hits( q ) = 1;
-                    return ArborX::CallbackTreeTraversalControl::early_exit;
-                }
-                return ArborX::CallbackTreeTraversalControl::
-                    normal_continuation;
-            } );
+            impl::CloudBoxSurfaceCallback{ sph_view, hits } );
     }
 
   private:

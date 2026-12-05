@@ -255,6 +255,117 @@ boxIntersectsTriangle3D( const ArborX::Box<3, Coord>& box,
     return true;
 }
 
+
+/*! \brief ArborX nearest-triangle query callback: exact closest point,
+ *  pseudo-normal sign, and outputs. Functor because nvcc extended lambdas
+ *  are banned as ArborX callbacks (host-side introspection and generic
+ *  lambda restrictions).
+ */
+template <class TriView, class FNView, class ENView, class VNView,
+          class DistView, class SignView, class CPView, class PNView>
+struct TriNearestCallback
+{
+    TriView tri_v;
+    FNView fn_v;
+    ENView en_v;
+    VNView vn_v;
+    DistView dist_out;
+    SignView signs;
+    CPView closest_pts;
+    PNView pseudo_norms;
+
+    template <class Pred, class Prim>
+    KOKKOS_INLINE_FUNCTION void operator()( const Pred& predicate,
+                                            const Prim& leaf ) const
+    {
+        const int q = ArborX::getData( predicate );
+        const auto& pt = ArborX::getGeometry( predicate );
+        const int tid = leaf.index;
+        const auto& tri = tri_v( tid );
+
+        Scalar qx, qy, qz;
+        int zone = 0;
+        impl::closestPointAndZoneOnTriangle(
+            pt[0], pt[1], pt[2], tri.a[0], tri.a[1], tri.a[2], tri.b[0],
+            tri.b[1], tri.b[2], tri.c[0], tri.c[1], tri.c[2], qx, qy, qz,
+            zone );
+
+        Scalar nx = Scalar( 0.0 ), ny = Scalar( 0.0 ), nz = Scalar( 0.0 );
+        if ( zone == 0 )
+        {
+            nx = fn_v( tid, 0 );
+            ny = fn_v( tid, 1 );
+            nz = fn_v( tid, 2 );
+        }
+        else if ( zone <= 3 )
+        {
+            const int v = zone - 1;
+            nx = vn_v( tid, v, 0 );
+            ny = vn_v( tid, v, 1 );
+            nz = vn_v( tid, v, 2 );
+        }
+        else
+        {
+            const int e = ( zone == 4 ) ? 0 : ( ( zone == 6 ) ? 1 : 2 );
+            nx = en_v( tid, e, 0 );
+            ny = en_v( tid, e, 1 );
+            nz = en_v( tid, e, 2 );
+        }
+
+        const Scalar dx = pt[0] - qx;
+        const Scalar dy = pt[1] - qy;
+        const Scalar dz = pt[2] - qz;
+        const Scalar dist = Kokkos::sqrt( dx * dx + dy * dy + dz * dz );
+        const Scalar dot = dx * nx + dy * ny + dz * nz;
+
+        dist_out( q ) = dist;
+        signs( q ) = ( dot >= Scalar( 0.0 ) ) ? 1 : -1;
+        closest_pts( q, 0 ) = qx;
+        closest_pts( q, 1 ) = qy;
+        closest_pts( q, 2 ) = qz;
+        pseudo_norms( q, 0 ) = nx;
+        pseudo_norms( q, 1 ) = ny;
+        pseudo_norms( q, 2 ) = nz;
+    }
+};
+
+//! Ray-parity hit counter callback for non-watertight sign determination.
+template <class HitView>
+struct RayHitCountCallback
+{
+    HitView hit_counts;
+
+    template <class Pred, class Prim>
+    KOKKOS_INLINE_FUNCTION void operator()( const Pred& predicate,
+                                            const Prim& /*leaf*/ ) const
+    {
+        const int rid = ArborX::getData( predicate );
+        hit_counts( rid ) += 1;
+    }
+};
+
+//! Box-vs-triangle exact intersect test with early-exit traversal control.
+template <class TriView, class HitView>
+struct BoxTriIntersectCallback
+{
+    TriView tri_v;
+    HitView hits;
+
+    template <class Pred, class Prim>
+    KOKKOS_INLINE_FUNCTION auto operator()( const Pred& predicate,
+                                            const Prim& leaf ) const
+    {
+        const int q = ArborX::getData( predicate );
+        const auto& qbox = ArborX::getGeometry( predicate );
+        if ( impl::boxIntersectsTriangle3D( qbox, tri_v( leaf.index ) ) )
+        {
+            hits( q ) = 1;
+            return ArborX::CallbackTreeTraversalControl::early_exit;
+        }
+        return ArborX::CallbackTreeTraversalControl::normal_continuation;
+    }
+};
+
 } // namespace impl
 
 //---------------------------------------------------------------------------//
@@ -355,63 +466,13 @@ class StlSurface
         auto en_view = _edge_normals;
         auto vn_view = _vertex_normals;
 
-        using nearest_pred = ArborX::PredicateWithAttachment<
-                ArborX::Nearest<ArborX::Point<3, Scalar>>, unsigned int>;
         _tri_bvh.query(
             exec,
             ArborX::Experimental::attach_indices(
                 ArborX::Experimental::make_nearest( qpts, 1 ) ),
-            KOKKOS_LAMBDA( const nearest_pred& predicate, const tri_prim_type& leaf ) {
-                const int q = ArborX::getData( predicate );
-                const auto& pt = ArborX::getGeometry( predicate );
-                const int tid = leaf.index;
-                const auto& tri = tri_view( tid );
-
-                Scalar qx, qy, qz;
-                int zone = 0;
-                impl::closestPointAndZoneOnTriangle(
-                    pt[0], pt[1], pt[2], tri.a[0], tri.a[1], tri.a[2], tri.b[0],
-                    tri.b[1], tri.b[2], tri.c[0], tri.c[1], tri.c[2], qx, qy,
-                    qz, zone );
-
-                Scalar nx = Scalar( 0.0 ), ny = Scalar( 0.0 ),
-                       nz = Scalar( 0.0 );
-                if ( zone == 0 )
-                {
-                    nx = fn_view( tid, 0 );
-                    ny = fn_view( tid, 1 );
-                    nz = fn_view( tid, 2 );
-                }
-                else if ( zone <= 3 )
-                {
-                    const int v = zone - 1;
-                    nx = vn_view( tid, v, 0 );
-                    ny = vn_view( tid, v, 1 );
-                    nz = vn_view( tid, v, 2 );
-                }
-                else
-                {
-                    const int e = ( zone == 4 ) ? 0 : ( ( zone == 6 ) ? 1 : 2 );
-                    nx = en_view( tid, e, 0 );
-                    ny = en_view( tid, e, 1 );
-                    nz = en_view( tid, e, 2 );
-                }
-
-                const Scalar dx = pt[0] - qx;
-                const Scalar dy = pt[1] - qy;
-                const Scalar dz = pt[2] - qz;
-                const Scalar dist = Kokkos::sqrt( dx * dx + dy * dy + dz * dz );
-                const Scalar dot = dx * nx + dy * ny + dz * nz;
-
-                dist_out( q ) = dist;
-                signs( q ) = ( dot >= Scalar( 0.0 ) ) ? 1 : -1;
-                closest_pts( q, 0 ) = qx;
-                closest_pts( q, 1 ) = qy;
-                closest_pts( q, 2 ) = qz;
-                pseudo_norms( q, 0 ) = nx;
-                pseudo_norms( q, 1 ) = ny;
-                pseudo_norms( q, 2 ) = nz;
-            } );
+            impl::TriNearestCallback{ tri_view, fn_view, en_view, vn_view,
+                                      dist_out, signs, closest_pts,
+                                      pseudo_norms } );
 
         // Fallback to multi-ray parity sign determination for non-watertight
         // meshes when requested.
@@ -439,17 +500,11 @@ class StlSurface
                         { Scalar( 0.163 ), Scalar( 0.317 ), Scalar( 1.0 ) } );
                 } );
 
-            using ray_pred = ArborX::PredicateWithAttachment<
-                ArborX::Intersects<ArborX::Experimental::Ray<Scalar>>, unsigned int>;
             _tri_bvh.query(
                 exec,
                 ArborX::Experimental::attach_indices(
                     ArborX::Experimental::make_intersects( rays ) ),
-                KOKKOS_LAMBDA( const ray_pred& predicate,
-                               const tri_prim_type& /*leaf*/ ) {
-                    const int rid = ArborX::getData( predicate );
-                    hit_counts( rid ) += 1;
-                } );
+                impl::RayHitCountCallback{ hit_counts } );
 
             Kokkos::parallel_for(
                 "stl_ray_parity_vote",
@@ -587,24 +642,11 @@ class StlSurface
             } );
 
         auto tri_view = _triangles;
-        using box_pred = ArborX::PredicateWithAttachment<
-            ArborX::Intersects<ArborX::Box<3, Scalar>>, unsigned int>;
         _box_bvh.query(
             exec,
             ArborX::Experimental::attach_indices(
                 ArborX::Experimental::make_intersects( qboxes ) ),
-            KOKKOS_LAMBDA( const box_pred& predicate, const box_prim_type& leaf ) {
-                const int q = ArborX::getData( predicate );
-                const auto& qbox = ArborX::getGeometry( predicate );
-                if ( impl::boxIntersectsTriangle3D( qbox,
-                                                    tri_view( leaf.index ) ) )
-                {
-                    hits( q ) = 1;
-                    return ArborX::CallbackTreeTraversalControl::early_exit;
-                }
-                return ArborX::CallbackTreeTraversalControl::
-                    normal_continuation;
-            } );
+            impl::BoxTriIntersectCallback{ tri_view, hits } );
     }
 
   private:
