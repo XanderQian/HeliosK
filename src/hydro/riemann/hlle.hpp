@@ -77,7 +77,7 @@ struct HLLE final : Riemann<HLLE<Model, Wave, LowMach>>
             1.0 / ( Kokkos::fabs( denom ) > 1.e-14 ? denom : 1.e-14 );
         const Scalar phi =
             LowMach::template scaling<typename Wave::SoundSpeedType, Model>(
-                PL, PR, params );
+                PL, PR, dir, params );
         for ( int m = 0; m < ncons; ++m )
             F[m] = ( SR * FL[m] - SL * FR[m] +
                      phi * SL * SR * ( UR[m] - UL[m] ) ) *
