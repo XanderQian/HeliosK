@@ -76,7 +76,7 @@ struct HLL final : Riemann<HLL<Model, Wave, LowMach>>
         const Scalar inv = 1.0 / ( SR - SL );
         const Scalar phi =
             LowMach::template scaling<typename Wave::SoundSpeedType, Model>(
-                PL, PR, params );
+                PL, PR, dir, params );
         for ( int m = 0; m < ncons; ++m )
             F[m] = ( SR * FL[m] - SL * FR[m] +
                      phi * SR * SL * ( qR[m] - qL[m] ) ) *
