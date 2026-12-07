@@ -9,6 +9,7 @@
 #include "config.hpp"
 #include "ibm/ibm_config.hpp"
 #include "io/io_config.hpp"
+#include "laser/laser_config.hpp"
 
 namespace heliosk
 {
@@ -22,8 +23,8 @@ namespace io
 
   Parses runtime orchestration parameters (case selector, mesh extents/cells/
   periodicity, EOS parameters, boundary conditions, CFL/time/step limits, and
-  plotfile output schedule/path) from YAML via yaml-cpp while keeping
-  case-specific initial-state constants inside src/case/.
+  plotfile output schedule/path) from YAML via yaml-cpp. Standard cases keep
+  state constants inside src/case/; laser droplets take explicit SI parameters.
 */
 struct SimulationInput
 {
@@ -50,6 +51,7 @@ struct SimulationInput
     SiloConfig output{};
     amr::AmrConfig amr{};
     ibm::IbmConfig ibm{};
+    laser::LaserConfig laser{};
 
     SimulationInput()
     {

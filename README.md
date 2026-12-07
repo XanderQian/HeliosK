@@ -169,6 +169,18 @@ Example configurations include:
 - `examples/cylinder_mach3.yaml` — Mach 3.0 supersonic flow past a 2D cylinder with cut-cell IBM
 - `examples/cavity_re1000.yaml` — low-Mach lid-driven cavity at Re = 1000 (requires `HELIOSK_MODEL=navier_stokes`, `HELIOSK_DIM=2`)
 
+## Laser energy deposition
+
+An SI, fixed-ionization single-temperature laser module provides Cell-AVG
+parabolic ray tracing, inverse-bremsstrahlung heating, AMR/MPI ray migration,
+source subcycling, and Silo/CSV diagnostics. See [the implementation guide](docs/laser.md)
+for supported physics, units, build instructions, tests, and current limitations.
+The small 2D optical and fluid-target configurations are
+`examples/laser_linear_ramp_2d.yaml` and `examples/laser_ablation_2d_amr.yaml`.
+For a laser incident on a circular tin-density fluid target, run
+`examples/laser_droplet_2d.yaml`; [the droplet guide](docs/laser_droplet.md)
+describes its geometry, configurable SI parameters and ideal-plasma limitations.
+
 ## Test
 
 ```bash

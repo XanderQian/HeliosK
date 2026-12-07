@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <iomanip>
 #include <memory>
@@ -151,8 +152,14 @@ class ProgressDisplay
                                const Scalar dt, const int num_blocks )
     {
         std::ostringstream oss;
-        oss << "step=" << step << " | t=" << std::fixed
-            << std::setprecision( 4 ) << time;
+        oss << "step=" << step << " | t=";
+        // SI laser pulses can be femto-/picoseconds; fixed four-decimal
+        // formatting would misleadingly display both time and end time as 0.
+        if ( _t_end > 0.0 && std::abs( _t_end ) < 1.0e-3 )
+            oss << std::scientific << std::setprecision( 3 );
+        else
+            oss << std::fixed << std::setprecision( 4 );
+        oss << time;
         if ( _t_end > _t_start )
             oss << "/" << _t_end;
         oss << " | dt=" << std::scientific << std::setprecision( 2 ) << dt

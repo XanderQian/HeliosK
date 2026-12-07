@@ -1,0 +1,68 @@
+# Circular tin-density fluid target under the existing ideal-1T plasma model.
+# This is planar Cartesian 2D (an extruded circle), not a 3D spherical liquid EOS.
+# All lengths are m, times s, densities kg/m^3, temperatures K, pulse powers W/m.
+case: laser_droplet
+units:
+  system: SI
+mesh:
+  low: [0.0, -4.0e-5]
+  high: [1.2e-4, 4.0e-5]
+  ncells: [96, 64]
+  periodic: [false, false]
+eos:
+  gamma: 1.6666666666666667
+boundary:
+  lo: [zero_gradient, zero_gradient]
+  hi: [zero_gradient, zero_gradient]
+amr:
+  enable: true
+  max_level: 1
+  block_cells: [8, 8]
+  regrid_interval: 2
+droplet:
+  center: [7.0e-5, 0.0]
+  radius: 1.5e-5
+  interface_width: 1.25e-6  # tanh scale; deliberately resolved smooth interface
+  density: 7000.0
+  ambient_density: 17.85   # same fixed-Z material; about 0.01 nc at 351 nm
+  temperature: 3000.0     # dense-core reference T; initial pressure is uniform
+time:
+  cfl: 0.25
+  max_time: 5.0e-10
+  max_steps: 500
+output:
+  dir: output/laser_droplet_2d
+  prefix: droplet
+  plot_interval: 5
+  num_groups: 1
+plasma:
+  model: ideal_1t
+  atomic_mass_A: 118.71
+  ionization_Z: 1.0       # prescribed, not a computed tin ionization state
+  T_floor: 300.0
+laser:
+  enabled: true
+  scheme: cell_avg
+  coupling: strang_midpoint
+  dt_heating_cfl: 0.2
+  pulses:
+    - id: 0
+      type: piecewise_linear
+      points: [[0.0, 0.0], [2.5e-11, 1.0e11], [1.75e-10, 1.0e11], [2.0e-10, 0.0]]
+  beams:
+    - id: 0
+      pulse_id: 0
+      wavelength: 0.351e-6
+      num_rays: 64
+      grid_type: uniform_1d
+      profile: gaussian
+      lens_position: [-1.0e-5, 0.0]
+      target_position: [7.0e-5, 0.0]
+      lens_semi_axes: [1.8e-5]
+      target_semi_axes: [1.8e-5]  # equal widths give parallel incident rays
+      decay_radii: [1.0e-5]     # weight proportional to exp[-(y/10 um)^2]
+  diagnostics:
+    write_silo_fields: true
+    write_ray_paths_every: 5
+    max_path_points: 256
+    summary_csv: output/laser_droplet_2d/laser_summary.csv

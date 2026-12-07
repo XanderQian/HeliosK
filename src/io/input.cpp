@@ -684,6 +684,30 @@ SimulationInput parseNode( const YAML::Node& root )
     }
 #endif
 
+    cfg.laser = laser::parseLaserInput( root, cfg.eos_params.gamma );
+    if ( cases::normalizeCaseName( cfg.case_name ) == "laser_droplet" )
+    {
+        if ( !cfg.laser.enabled || !cfg.laser.droplet.enabled ||
+             cfg.laser.plasma.ionization_Z <= 0.0 )
+            throw std::runtime_error(
+                "laser_droplet requires droplet parameters, enabled laser "
+                "and positive ionization_Z" );
+        const auto& drop = cfg.laser.droplet;
+        for ( std::size_t d = 0; d < Dim; ++d )
+            if ( drop.center[d] - drop.radius <= cfg.low_corner[d] ||
+                 drop.center[d] + drop.radius >= cfg.high_corner[d] )
+                throw std::runtime_error(
+                    "droplet must fit strictly inside mesh bounds" );
+    }
+    if ( cfg.laser.enabled && cfg.ibm.hasGeometry() )
+        throw std::runtime_error( "laser: heating cut-cell IBM solids is not "
+                                  "supported; use a fluid plasma target" );
+#ifdef HELIOSK_MODEL_NAVIER_STOKES
+    if ( cfg.laser.enabled && cfg.eos_params.enabled )
+        throw std::runtime_error(
+            "laser: dimensional SI plasma transport is not implemented by the "
+            "R=1 Navier-Stokes closure; disable viscosity" );
+#endif
     return cfg;
 }
 

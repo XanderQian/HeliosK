@@ -1,0 +1,56 @@
+case: laser_linear_ramp
+units:
+  system: SI
+mesh:
+  low: [0.0, -2.5e-5]
+  high: [1.0e-4, 2.5e-5]
+  ncells: [64, 16]
+  periodic: [false, true]
+eos:
+  gamma: 1.6666666666666667
+boundary:
+  lo: [zero_gradient, periodic]
+  hi: [zero_gradient, periodic]
+time:
+  cfl: 0.3
+  max_time: 1.0e-12
+  max_steps: 20
+output:
+  dir: output/laser_linear_ramp_2d
+  prefix: laser
+  plot_interval: 1
+  num_groups: 1
+plasma:
+  model: ideal_1t
+  atomic_mass_A: 12.0
+  ionization_Z: 6.0
+  T_floor: 300.0
+laser:
+  enabled: true
+  scheme: cell_avg
+  coupling: lie
+  coulomb_log_model: spitzer_flash
+  coulomb_log_min: 2.0
+  max_steps_per_launch: 128
+  dt_heating_cfl: 0.2
+  pulses:
+    - id: 0
+      type: flat_top
+      start: 0.0
+      end: 1.0e-12
+      peak_power: 1.0e5 # W/m in planar 2D
+  beams:
+    - id: 0
+      pulse_id: 0
+      wavelength: 1.0e-6
+      num_rays: 64
+      grid_type: uniform_1d
+      profile: uniform
+      lens_position: [-1.0e-5, 0.0]
+      target_position: [1.0e-4, 0.0]
+      lens_semi_axes: [2.0e-5]
+      target_semi_axes: [2.0e-5]
+  diagnostics:
+    write_silo_fields: true
+    write_ray_paths_every: 1
+    summary_csv: output/laser_linear_ramp_2d/laser_summary.csv

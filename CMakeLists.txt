@@ -46,6 +46,9 @@ find_package(MPI REQUIRED COMPONENTS CXX)
 add_library(heliosk_core STATIC
   src/ibm/stl_surface.cpp
   src/io/input.cpp
+  src/laser/input.cpp
+  src/laser/beam.cpp
+  src/laser/energy_deposition.cpp
   src/run/solver.cpp
 )
 target_include_directories(heliosk_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -78,6 +81,12 @@ target_link_libraries(heliosk_tests PRIVATE heliosk_core Catch2::Catch2WithMain)
 include(Catch)
 catch_discover_tests(heliosk_tests)
 
+# A small target for optical/material/MPI regression tests without building
+# unrelated IBM validation translation units.
+file(GLOB heliosk_laser_test_sources CONFIGURE_DEPENDS "test/laser/*.cpp")
+add_executable(heliosk_laser_tests test/test_runtime.cpp ${heliosk_laser_test_sources})
+target_link_libraries(heliosk_laser_tests PRIVATE heliosk_core Catch2::Catch2WithMain)
+
 # MPI smoke test of the bare heliosk binary.
 find_program(MPIEXEC_EXECUTABLE mpiexec)
 if(MPIEXEC_EXECUTABLE)
@@ -87,4 +96,6 @@ if(MPIEXEC_EXECUTABLE)
     COMMAND ${MPIEXEC_EXECUTABLE} -np 2 $<TARGET_FILE:heliosk_tests> "[field],[equation],[run],[io],[case],[amr],[ibm]" --order decl
   )
   set_tests_properties(mpi_smoke mpi_solver PROPERTIES ENVIRONMENT "OMP_PROC_BIND=false")
+  add_test(NAME laser_mpi COMMAND ${MPIEXEC_EXECUTABLE} -np 2 $<TARGET_FILE:heliosk_laser_tests> "[laser]" --order decl)
+  set_tests_properties(laser_mpi PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;OMP_PROC_BIND=false")
 endif()

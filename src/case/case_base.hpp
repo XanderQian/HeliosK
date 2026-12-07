@@ -19,8 +19,8 @@ namespace cases
   \file case_base.hpp
   \brief Initial-condition case concept and block-packed field initializer.
 
-  Every problem setup in src/case/ is a self-contained functor with hard-coded
-  physical state constants (never parsed from external input files) that maps
+  Every problem setup in src/case/ is a self-contained functor with built-in
+  state constants or explicitly parsed SI laser-target parameters that maps
   cell-center coordinates (x, xi) to a conservative state vector U:
 
     - x[d]  : physical coordinate in [low_d, high_d];
