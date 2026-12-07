@@ -1,0 +1,224 @@
+#ifndef HELIOSK_LASER_PLASMA_STATE_HPP
+#define HELIOSK_LASER_PLASMA_STATE_HPP
+
+#include "laser/laser_config.hpp"
+#include "physics/physical_constants.hpp"
+#include <Kokkos_Core.hpp>
+#include <limits>
+#include <mpi.h>
+#include <sstream>
+#include <stdexcept>
+
+/*! \file plasma_state.hpp
+    \brief Fixed-ionization 1T material bridge and positive, limited cell
+   reconstruction. */
+namespace heliosk
+{
+namespace laser
+{
+//! Rank-specialized access kept outside device lambdas for nvcc compatibility.
+template <class View>
+KOKKOS_INLINE_FUNCTION typename View::reference_type
+cellValue( const View& v, int b, int i, int j, int k, int c )
+{
+    if constexpr ( Dim == 3 )
+        return v( b, i, j, k, c );
+    else
+        return v( b, i, j, c );
+}
+
+struct PlasmaState
+{
+    Scalar electron_density;
+    Scalar electron_temperature;
+    Scalar effective_charge;
+};
+
+KOKKOS_INLINE_FUNCTION PlasmaState plasmaState( Scalar rho, Scalar pressure,
+                                                const PlasmaConfig& c )
+{
+    const Scalar ni =
+        Kokkos::fmax( rho, 0.0 ) / ( c.atomic_mass_A * physics::atomic_mass );
+    const Scalar te =
+        ni > 0.0
+            ? pressure / ( ( 1.0 + c.ionization_Z ) * ni * physics::boltzmann )
+            : c.temperature_floor;
+    return { c.ionization_Z * ni, Kokkos::fmax( te, c.temperature_floor ),
+             c.ionization_Z };
+}
+
+KOKKOS_INLINE_FUNCTION Scalar minmod( Scalar a, Scalar b, Scalar c )
+{
+    if ( a * b <= 0.0 || a * c <= 0.0 )
+        return 0.0;
+    return Kokkos::copysign(
+        Kokkos::fmin( Kokkos::abs( a ),
+                      Kokkos::fmin( Kokkos::abs( b ), Kokkos::abs( c ) ) ),
+        a );
+}
+
+template <class Space>
+struct PlasmaField
+{
+    using view_type = Kokkos::View<Scalar***, Kokkos::LayoutRight, Space>;
+    view_type values;
+    Kokkos::Array<int, 3> extent{ 0, 0, 1 };
+    int ng = 0;
+
+    KOKKOS_INLINE_FUNCTION int index( int i, int j, int k ) const
+    {
+        return i + extent[0] * ( j + extent[1] * k );
+    }
+};
+
+//! Hydro ghosts must already have been exchanged, including physical fills.
+template <class Model, class State, class Mesh>
+PlasmaField<typename State::memory_space>
+buildPlasmaField( const State& state, const Mesh& mesh,
+                  const typename Model::Params& eos,
+                  const PlasmaConfig& material )
+{
+    using space = typename State::memory_space;
+    using exec = typename State::execution_space;
+    PlasmaField<space> p;
+    p.ng = mesh.haloWidth();
+    for ( std::size_t d = 0; d < Dim; ++d )
+        p.extent[d] = mesh.blockCells()[d] + 2 * p.ng;
+    const int count = p.extent[0] * p.extent[1] * p.extent[2];
+    p.values = typename PlasmaField<space>::view_type(
+        "laser_plasma", mesh.numLocalBlocks(), count, 3 + 2 * Dim );
+    Kokkos::deep_copy( p.values, 0.0 );
+    const auto u = state.view();
+    const auto v = p.values;
+    const auto extent = p.extent;
+    Kokkos::View<int, space> invalid( "laser_invalid_plasma" );
+    Kokkos::deep_copy( invalid, 0 );
+    Kokkos::parallel_for(
+        "laser_plasma_state",
+        Kokkos::RangePolicy<exec>( 0, mesh.numLocalBlocks() * count ),
+        KOKKOS_LAMBDA( int q ) {
+            const int b = q / count, n = q % count;
+            const int i = n % extent[0], j = ( n / extent[0] ) % extent[1];
+            const int k = n / ( extent[0] * extent[1] );
+            Scalar conserved[Model::CIdx::ncons], prim[Model::PIdx::nprim]{};
+            for ( int c = 0; c < Model::CIdx::ncons; ++c )
+                conserved[c] = cellValue( u, b, i, j, k, c );
+            const Scalar rho = conserved[Model::CIdx::rho];
+            if ( rho > 0.0 )
+                Model::consToPrim( conserved, prim, eos );
+            const Scalar pressure = prim[Model::PIdx::p];
+            if ( !Kokkos::isfinite( rho ) || !Kokkos::isfinite( pressure ) ||
+                 rho < 0.0 || pressure < 0.0 )
+                Kokkos::atomic_add( &invalid(), 1 );
+            const auto s = plasmaState( rho, pressure, material );
+            v( b, n, 0 ) = s.electron_density;
+            v( b, n, 1 ) = s.electron_temperature;
+            v( b, n, 2 ) = s.effective_charge;
+        } );
+    int local_bad = 0, global_bad = 0;
+    Kokkos::deep_copy( local_bad, invalid );
+    MPI_Allreduce( &local_bad, &global_bad, 1, MPI_INT, MPI_SUM,
+                   mesh.globalGrid()->comm() );
+    if ( global_bad )
+    {
+        const auto host =
+            Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{}, u );
+        int rank = mesh.globalGrid()->commRank();
+        int reporter = local_bad ? rank : std::numeric_limits<int>::max();
+        int first_rank;
+        MPI_Allreduce( &reporter, &first_rank, 1, MPI_INT, MPI_MIN,
+                       mesh.globalGrid()->comm() );
+        std::string detail;
+        if ( rank == first_rank )
+        {
+            for ( int b = 0; b < mesh.numLocalBlocks() && detail.empty(); ++b )
+                for ( int n = 0; n < count && detail.empty(); ++n )
+                {
+                    const int i = n % p.extent[0];
+                    const int j = ( n / p.extent[0] ) % p.extent[1];
+                    const int k = n / ( p.extent[0] * p.extent[1] );
+                    Scalar conserved[Model::CIdx::ncons],
+                        prim[Model::PIdx::nprim]{};
+                    for ( int c = 0; c < Model::CIdx::ncons; ++c )
+                        conserved[c] = cellValue( host, b, i, j, k, c );
+                    const Scalar rho = conserved[Model::CIdx::rho];
+                    if ( rho > 0.0 )
+                        Model::consToPrim( conserved, prim, eos );
+                    const Scalar pressure = prim[Model::PIdx::p];
+                    if ( !Kokkos::isfinite( rho ) ||
+                         !Kokkos::isfinite( pressure ) || rho < 0.0 ||
+                         pressure < 0.0 )
+                    {
+                        bool owned = true;
+                        const int coord[3] = { i, j, k };
+                        for ( std::size_t d = 0; d < Dim; ++d )
+                            owned = owned && coord[d] >= p.ng &&
+                                    coord[d] < p.ng + mesh.blockCells()[d];
+                        std::ostringstream text;
+                        text.precision( 17 );
+                        text << " rank=" << rank << " local_block=" << b
+                             << " cell=(" << i << ',' << j << ',' << k << ')'
+                             << ( owned ? " owned" : " halo" ) << " rho=" << rho
+                             << " p=" << pressure
+                             << " E=" << conserved[Model::CIdx::E];
+                        detail = text.str();
+                    }
+                }
+        }
+        int length = static_cast<int>( detail.size() );
+        MPI_Bcast( &length, 1, MPI_INT, first_rank, mesh.globalGrid()->comm() );
+        detail.resize( length );
+        MPI_Bcast( detail.data(), length, MPI_CHAR, first_rank,
+                   mesh.globalGrid()->comm() );
+        throw std::runtime_error(
+            "laser: nonphysical hydro state in plasma reconstruction;" +
+            detail );
+    }
+
+    const auto dx = mesh.template blockCellSizes<space>();
+    Kokkos::parallel_for(
+        "laser_plasma_slopes",
+        Kokkos::RangePolicy<exec>( 0, mesh.numLocalBlocks() * count ),
+        KOKKOS_LAMBDA( int q ) {
+            const int b = q / count, n = q % count;
+            const int coord[3] = { n % extent[0], ( n / extent[0] ) % extent[1],
+                                   n / ( extent[0] * extent[1] ) };
+            const int stride[3] = { 1, extent[0], extent[0] * extent[1] };
+            for ( int f = 0; f < 2; ++f )
+            {
+                Scalar slope[Dim], excursion = 0.0;
+                for ( std::size_t d = 0; d < Dim; ++d )
+                {
+                    slope[d] = 0.0;
+                    if ( coord[d] > 0 && coord[d] + 1 < extent[d] )
+                    {
+                        const Scalar left = v( b, n - stride[d], f );
+                        const Scalar right = v( b, n + stride[d], f );
+                        const Scalar center = v( b, n, f );
+                        slope[d] =
+                            minmod( ( right - left ) / ( 2.0 * dx( b, d ) ),
+                                    2.0 * ( center - left ) / dx( b, d ),
+                                    2.0 * ( right - center ) / dx( b, d ) );
+                    }
+                    excursion += 0.5 * Kokkos::abs( slope[d] ) * dx( b, d );
+                }
+                // A multidimensional rescaling is necessary: independent MC
+                // slopes alone do not guarantee positivity at cell corners.
+                const Scalar floor = f == 0 ? 0.0 : material.temperature_floor;
+                const Scalar scale =
+                    excursion > 0.0
+                        ? Kokkos::fmin(
+                              1.0, Kokkos::fmax( 0.0, v( b, n, f ) - floor ) /
+                                       excursion )
+                        : 1.0;
+                for ( std::size_t d = 0; d < Dim; ++d )
+                    v( b, n, 3 + f * Dim + d ) = scale * slope[d];
+            }
+        } );
+    Kokkos::fence();
+    return p;
+}
+} // namespace laser
+} // namespace heliosk
+
+#endif // end HELIOSK_LASER_PLASMA_STATE_HPP

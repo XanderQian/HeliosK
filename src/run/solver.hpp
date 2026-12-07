@@ -18,6 +18,7 @@
 #include "ibm/ibm_config.hpp"
 #include "io/input.hpp"
 #include "io/io_config.hpp"
+#include "laser/energy_deposition.hpp"
 #include "mesh/mesh.hpp"
 
 namespace heliosk
@@ -133,6 +134,7 @@ class Solver
     Scalar _max_time = 0.0;
     int _max_steps = 1000000;
     io::SiloConfig _output_cfg{};
+    std::unique_ptr<laser::EnergyDeposition> _laser;
     Scalar _time = 0.0;
     int _step = 0;
 };

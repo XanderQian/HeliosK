@@ -7,6 +7,8 @@
 #include <string_view>
 
 #include "case/kh_instability.hpp"
+#include "case/laser_droplet.hpp"
+#include "case/laser_plasma.hpp"
 #include "case/lid_driven_cavity.hpp"
 #include "case/mach3_flow.hpp"
 #include "case/riemann2d.hpp"
@@ -23,8 +25,9 @@ namespace cases
   \file case_registry.hpp
   \brief Runtime string-to-case dispatch for YAML-selected initial conditions.
 
-  While each case's internal state constants are hard-coded inside src/case/,
-  the active case itself is selected dynamically by name from the YAML input
+  Standard cases keep their state constants inside src/case/; the laser droplet
+  takes explicit SI target parameters from YAML. The active case is selected
+  dynamically by name from the YAML input
   file and dispatched once at setup time to a fully inlined device kernel.
 */
 inline std::string normalizeCaseName( std::string_view raw )
@@ -51,16 +54,46 @@ inline bool isKnownCase( std::string_view name )
            key == "mach3_flow" || key == "supersonic_cylinder" ||
            key == "lid_driven_cavity" || key == "cavity" || key == "ldc" ||
            key == "taylor_green_vortex" || key == "taylor_green" ||
-           key == "tgv";
+           key == "tgv" || key == "laser_linear_ramp" ||
+           key == "laser_ablation" || key == "laser_droplet";
 }
 
 template <class M, class MeshType, class FieldType>
 void initializeCaseByName( std::string_view name, const MeshType& mesh,
-                           FieldType& state, const typename M::Params& params )
+                           FieldType& state, const typename M::Params& params,
+                           const laser::LaserConfig& laser_cfg = {} )
 {
     const std::string key = normalizeCaseName( name );
     if constexpr ( model::UsesEulerFlux<M>::value )
     {
+        if ( key == "laser_droplet" )
+        {
+            if ( !laser_cfg.enabled || !laser_cfg.droplet.enabled ||
+                 laser_cfg.beams.empty() ||
+                 laser_cfg.plasma.ionization_Z <= 0.0 )
+                throw std::invalid_argument(
+                    "laser_droplet requires droplet parameters, enabled "
+                    "beams and positive ionization_Z" );
+            initializeCase(
+                mesh, state, params,
+                LaserDroplet<M>{ laser_cfg.plasma, laser_cfg.droplet } );
+            return;
+        }
+        if ( key == "laser_linear_ramp" || key == "laser_ablation" )
+        {
+            if ( !laser_cfg.enabled || laser_cfg.beams.empty() ||
+                 laser_cfg.plasma.ionization_Z <= 0.0 )
+                throw std::invalid_argument(
+                    "laser plasma cases require enabled beams and positive "
+                    "ionization_Z" );
+            initializeCase(
+                mesh, state, params,
+                LaserPlasma<M>{ laser_cfg.plasma,
+                                laser::criticalDensity(
+                                    laser_cfg.beams.front().wavelength ),
+                                key == "laser_ablation" } );
+            return;
+        }
         if ( key == "sod" )
         {
             initializeCase( mesh, state, params, Sod<M>{} );

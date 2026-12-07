@@ -58,7 +58,10 @@ Solver::Solver( MPI_Comm comm, const io::SimulationInput& input )
     , _amr_cfg( input.amr )
     , _ibm_cfg( input.ibm )
     , _mesh( comm, input.low_corner, input.high_corner, input.num_cells,
-             input.periodic, ReconstructorType::requiredNumGhost(),
+             input.periodic,
+             input.laser.enabled && input.laser.hydro_scheme == "pcm_hlle"
+                 ? hydro::Weno1::requiredNumGhost()
+                 : ReconstructorType::requiredNumGhost(),
              input.amr.effectiveMaxLevel(), input.amr.block_cells,
              input.amr.refine_dim )
     , _state( "conserved_state", _mesh.localGrid() )
@@ -81,7 +84,7 @@ Solver::Solver( MPI_Comm comm, const io::SimulationInput& input )
     }
 
     cases::initializeCaseByName<ModelType>( input.case_name, _mesh, _state,
-                                            _params );
+                                            _params, input.laser );
     if ( useIbm() )
     {
         rebuildCutCells();
@@ -89,11 +92,21 @@ Solver::Solver( MPI_Comm comm, const io::SimulationInput& input )
     }
     prepareStateForRhs( _state );
 
+    if ( input.laser.enabled )
+    {
+        _laser = std::make_unique<laser::EnergyDeposition>( input.laser );
+        _laser->refresh( _state, _mesh, _params );
+    }
     const int max_lvl = _mesh.maxLevel();
     for ( int pass = 0; pass < max_lvl; ++pass )
     {
         auto flags = amr::evaluateLohnerFlags<ModelType>(
             _mesh, _state, _params, _amr_cfg, _cut_mesh.get() );
+        if ( _laser )
+        {
+            _laser->refresh( _state, _mesh, _params );
+            _laser->markRefinement( _mesh, flags );
+        }
         if ( useIbm() )
         {
             ibm::CutCellMesh<Scalar, Dim, MemorySpace>::
@@ -108,11 +121,13 @@ Solver::Solver( MPI_Comm comm, const io::SimulationInput& input )
         if ( useIbm() )
             rebuildCutCells();
         cases::initializeCaseByName<ModelType>( input.case_name, _mesh, _state,
-                                                _params );
+                                                _params, input.laser );
         if ( useIbm() )
             sanitizeSolidCells( _state );
         prepareStateForRhs( _state );
     }
+    if ( _laser )
+        _laser->refresh( _state, _mesh, _params );
 }
 
 //---------------------------------------------------------------------------//
@@ -293,10 +308,13 @@ Scalar Solver::computeDt( const Scalar cfl ) const
     {
         const Scalar dt_parabolic = ParabolicCFL<ModelType>::computeDt(
             _state, _mesh, _params, cfl, _cut_mesh.get() );
-        return dt_hyperbolic < dt_parabolic ? dt_hyperbolic : dt_parabolic;
+        const Scalar dt =
+            dt_hyperbolic < dt_parabolic ? dt_hyperbolic : dt_parabolic;
+        return _laser ? _laser->limitDt( _state, _mesh, _time, dt ) : dt;
     }
 #endif
-    return dt_hyperbolic;
+    return _laser ? _laser->limitDt( _state, _mesh, _time, dt_hyperbolic )
+                  : dt_hyperbolic;
 }
 
 //---------------------------------------------------------------------------//
@@ -333,6 +351,11 @@ bool Solver::regrid()
     prepareGhosts( _state );
     auto flags = amr::evaluateLohnerFlags<ModelType>(
         _mesh, _state, _params, _amr_cfg, _cut_mesh.get() );
+    if ( _laser )
+    {
+        _laser->refresh( _state, _mesh, _params );
+        _laser->markRefinement( _mesh, flags );
+    }
     if ( useIbm() )
     {
         ibm::CutCellMesh<Scalar, Dim, MemorySpace>::
@@ -357,8 +380,12 @@ bool Solver::regridWithFlags(
 //---------------------------------------------------------------------------//
 std::string Solver::writePlotFile( const io::SiloConfig& io_cfg ) const
 {
-    return io::writeSiloPlotfile<WritePolicy>( _mesh, _state, _params, _step,
-                                               _time, io_cfg, _cut_mesh.get() );
+    if ( _laser )
+        _laser->refresh( _state, _mesh, _params );
+    return io::writeSiloPlotfile<WritePolicy>(
+        _mesh, _state, _params, _step, _time, io_cfg, _cut_mesh.get(),
+        _laser && _laser->config().write_silo_fields ? &_laser->diagnostics()
+                                                     : nullptr );
 }
 
 //---------------------------------------------------------------------------//
@@ -389,8 +416,17 @@ void Solver::evolve( const Scalar t_end, const Scalar cfl,
         else
         {
             prepareGhosts( stage_state );
-            equation::computeRHS<ModelType, ReconstructorType, RiemannType>(
-                rhs_out, stage_state, _face_flux, _mesh, _params );
+            if ( _laser && _laser->config().hydro_scheme == "pcm_hlle" )
+            {
+                using robust_wave =
+                    riemann::RoeAverage<ModelType, SoundSpeedType>;
+                using robust_flux = riemann::HLLE<ModelType, robust_wave>;
+                equation::computeRHS<ModelType, hydro::Weno1, robust_flux>(
+                    rhs_out, stage_state, _face_flux, _mesh, _params );
+            }
+            else
+                equation::computeRHS<ModelType, ReconstructorType, RiemannType>(
+                    rhs_out, stage_state, _face_flux, _mesh, _params );
         }
     };
 
@@ -402,7 +438,24 @@ void Solver::evolve( const Scalar t_end, const Scalar cfl,
         last_dt = dt;
         step_dt = dt;
 
-        IntegratorType::advance( rhs_fn, _state, _stage, _rhs, _time, dt );
+        if ( _laser && _laser->config().coupling == "strang_midpoint" )
+        {
+            step_dt = 0.5 * dt;
+            IntegratorType::advance( rhs_fn, _state, _stage, _rhs, _time,
+                                     0.5 * dt );
+            _laser->deposit( _state, _mesh, _params, _time, dt, _step + 1,
+                             [this]( field_type& u ) { prepareGhosts( u ); } );
+            IntegratorType::advance( rhs_fn, _state, _stage, _rhs,
+                                     _time + 0.5 * dt, 0.5 * dt );
+        }
+        else
+        {
+            IntegratorType::advance( rhs_fn, _state, _stage, _rhs, _time, dt );
+            if ( _laser )
+                _laser->deposit( _state, _mesh, _params, _time, dt, _step + 1,
+                                 [this]( field_type& u )
+                                 { prepareGhosts( u ); } );
+        }
         _time += dt;
         ++_step;
 

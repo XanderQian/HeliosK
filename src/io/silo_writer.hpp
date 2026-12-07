@@ -20,6 +20,7 @@
 #include "ibm/cut_cell_mesh.hpp"
 #include "io/io_config.hpp"
 #include "io/write_policy.hpp"
+#include "laser/energy_deposition.hpp"
 #include "types.hpp"
 
 namespace heliosk
@@ -148,16 +149,29 @@ std::string writeSiloPlotfile(
     const Scalar time, const SiloConfig& cfg = {},
     const ibm::CutCellMesh<Scalar, MeshType::num_space_dim,
                            typename FieldType::memory_space>* cut_mesh =
-        nullptr )
+        nullptr,
+    const laser::DiagnosticView* laser_fields = nullptr )
 {
     constexpr std::size_t NSD = MeshType::num_space_dim;
     constexpr int nout = WritePolicy::ncomp();
     constexpr int silo_dtype =
         impl::SiloTypeTraits<typename FieldType::scalar_type>::value;
     const bool has_ibm = ( cut_mesh != nullptr && cut_mesh->isActive() );
+    const bool has_laser = laser_fields != nullptr;
+    laser::DiagnosticView::host_mirror_type h_laser;
+    if ( has_laser )
+        h_laser = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                       *laser_fields );
 
     const auto var_names = WritePolicy::names();
     impl::validateVarNames( var_names, nout, has_ibm );
+    if ( has_laser )
+        for ( const auto& name : var_names )
+            if ( std::find( laser::diagnostic_names.begin(),
+                            laser::diagnostic_names.end(),
+                            name ) != laser::diagnostic_names.end() )
+                throw std::runtime_error(
+                    "Silo variable collides with laser diagnostic: " + name );
 
     using cut_mesh_t =
         ibm::CutCellMesh<Scalar, NSD, typename FieldType::memory_space>;
@@ -306,6 +320,19 @@ std::string writeSiloPlotfile(
         DBPutQuadvar1( db, "amr_level", "mesh", level_buf.data(), zone_dims,
                        static_cast<int>( NSD ), nullptr, 0, DB_INT, DB_ZONECENT,
                        block_opts );
+        if ( has_laser )
+        {
+            std::vector<Scalar> sampled( cells_per_block );
+            for ( int f = 0; f < laser::num_diagnostics; ++f )
+            {
+                for ( std::size_t n = 0; n < cells_per_block; ++n )
+                    sampled[n] = h_laser( lid, n, f );
+                DBPutQuadvar1( db, laser::diagnostic_names[f].c_str(), "mesh",
+                               sampled.data(), zone_dims,
+                               static_cast<int>( NSD ), nullptr, 0, silo_dtype,
+                               DB_ZONECENT, block_opts );
+            }
+        }
 
         if ( has_ibm )
         {
@@ -441,6 +468,9 @@ std::string writeSiloPlotfile(
         for ( int c = 0; c < nout; ++c )
             writeMultivar( var_names[c] );
         writeMultivar( "amr_level" );
+        if ( has_laser )
+            for ( const auto& name : laser::diagnostic_names )
+                writeMultivar( name );
         if ( has_ibm )
         {
             writeMultivar( "volume_fraction" );

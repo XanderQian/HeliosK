@@ -1,0 +1,76 @@
+# 3D sphere with a 50 mJ Gaussian laser pulse, FWHM 7.5 ns.
+# Only the laser parameters are matched to the cited reference.
+# The target/background still use the old fixed-Z ideal-plasma DEMONSTRATION.
+# Ambient 1 atm / 293.5 K is NOT implemented by this configuration:
+# the inherited pressure-balanced background is hot, same-material plasma.
+# A=118.71, Z=1, rho_core=7000, T_core=3000 imply p0 about 2.94 GPa.
+# Coordinates m; time s; density kg/m^3; temperature K; 3D pulse power W.
+case: laser_droplet
+units:
+  system: SI
+mesh:
+  low: [0.0, -4.0e-5, -4.0e-5]
+  high: [1.2e-4, 4.0e-5, 4.0e-5]
+  ncells: [64, 48, 48]
+  periodic: [false, false, false]
+eos:
+  gamma: 1.6666666666666667
+boundary:
+  lo: [zero_gradient, zero_gradient, zero_gradient]
+  hi: [zero_gradient, zero_gradient, zero_gradient]
+amr:
+  enable: True
+  block_cells: [8, 8, 8]
+droplet:
+  center: [7.0e-5, 0.0, 0.0]
+  radius: 1.5e-5
+  interface_width: 2.5e-6  # broader than the old 2D example to resolve this grid
+  density: 7000.0
+  ambient_density: 17.85
+  temperature: 3000.0
+time:
+  cfl: 0.25
+  max_time: 1.0e-8         # 30 ns; about 10.89 ns after the pulse
+  max_steps: 200000       # still a safety limit; check that max_time is reached
+output:
+  dir: output/laser_droplet_3d_50mJ_robust
+  prefix: droplet
+  plot_interval: 100
+  num_groups: 1
+plasma:
+  model: ideal_1t
+  atomic_mass_A: 118.71
+  ionization_Z: 1.0
+  T_floor: 300.0
+laser:
+  enabled: true
+  scheme: cell_avg
+  coupling: strang_midpoint
+  hydro_scheme: pcm_hlle  # conservative first-order fluxes for strong local heating
+  dt_heating_cfl: 0.2
+  pulses:
+    - id: 0
+      type: gaussian
+      start: 0.0
+      end: 1.91097405064804261e-08  # 6 sigma, as in the paper; about 19.11 ns
+      center: 9.55487025324021306e-09
+      sigma: 3.18495675108007116e-09  # FWHM / (2 sqrt(2 ln 2))
+      peak_power: 6.27986955844268110e+06  # W; finite-support integral is exactly 0.050 J
+  beams:
+    - id: 0
+      pulse_id: 0
+      wavelength: 0.351e-6  # inherited from old demo; not specified in the excerpt
+      num_rays: 256
+      grid_type: radial
+      profile: gaussian
+      lens_position: [-1.0e-5, 0.0, 0.0]
+      target_position: [7.0e-5, 0.0, 0.0]
+      # Locally collimated approximation, not the paper's full diffracting focus.
+      # I(r) ~ exp[-2 (r/w0)^2], w0=7.5 um, aperture=3*w0=22.5 um.
+      lens_semi_axes: [2.25e-5, 2.25e-5]
+      target_semi_axes: [2.25e-5, 2.25e-5]
+      decay_radii: [5.30330085889910604e-06, 5.30330085889910604e-06]
+  diagnostics:
+    write_silo_fields: true
+    write_ray_paths_every: 0
+    summary_csv: output/laser_droplet_3d_50mJ_robust/laser_summary.csv
