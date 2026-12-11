@@ -189,6 +189,17 @@ class SharpInterfaceModel
                Kokkos::isfinite( u[CIdx::alpha] ) &&
                u[CIdx::alpha] >= -1.0e-12 && u[CIdx::alpha] <= 1.0 + 1.0e-12;
     }
+    //! Both phase extensions must remain thermodynamically admissible during
+    //! AMR interpolation, including the phase not selected at the cell center.
+    KOKKOS_INLINE_FUNCTION static bool validPhaseStates( const Scalar* p )
+    {
+        for ( int offset : { PIdx::liquid, PIdx::gas } )
+            if ( !Kokkos::isfinite( p[offset] ) || p[offset] <= 1.0e-13 ||
+                 !Kokkos::isfinite( p[offset + Dim + 1] ) ||
+                 p[offset + Dim + 1] <= 1.0e-13 )
+                return false;
+        return true;
+    }
     static std::vector<std::string> primitiveVarNames()
     {
         return { "rho",

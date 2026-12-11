@@ -45,9 +45,9 @@ Solver::Solver(
     , _face_flux( _mesh.localGrid() )
 {
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
-    if ( _mesh.maxLevel() != 0 || _mesh.haloWidth() < 4 )
+    if ( _mesh.haloWidth() < 4 )
         throw std::invalid_argument(
-            "sharp_interface requires max_level=0 and four ghost layers" );
+            "sharp_interface requires four ghost layers" );
 #endif
 #if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
     defined( HELIOSK_MODEL_SHARP_INTERFACE )
@@ -102,10 +102,10 @@ Solver::Solver( MPI_Comm comm, const io::SimulationInput& input )
     , _output_cfg( input.output )
 {
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
-    if ( _mesh.maxLevel() != 0 || input.laser.enabled ||
-         _ibm_cfg.hasGeometry() || !EOSType::valid( _params ) )
+    if ( input.laser.enabled || _ibm_cfg.hasGeometry() ||
+         !EOSType::valid( _params ) )
         throw std::invalid_argument(
-            "sharp_interface requires a uniform 2D mesh, valid materials, no "
+            "sharp_interface requires a 2D mesh, valid materials, no "
             "laser and no IBM" );
 #endif
 #ifdef HELIOSK_MODEL_TWO_PHASE
@@ -153,6 +153,9 @@ Solver::Solver( MPI_Comm comm, const io::SimulationInput& input )
         if ( _params.surface_tension > 0.0 ||
              ( _laser && _laser->config().metal_optics.enabled ) )
             amr::markMaterialInterface<ModelType>( _mesh, _state, flags );
+#endif
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+        amr::markMaterialInterface<ModelType>( _mesh, _state, flags );
 #endif
         if ( useIbm() )
         {
@@ -500,6 +503,9 @@ bool Solver::regrid()
          ( _laser && _laser->config().metal_optics.enabled ) )
         amr::markMaterialInterface<ModelType>( _mesh, _state, flags );
 #endif
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+    amr::markMaterialInterface<ModelType>( _mesh, _state, flags );
+#endif
     if ( useIbm() )
     {
         ibm::CutCellMesh<Scalar, Dim, MemorySpace>::
@@ -518,7 +524,17 @@ bool Solver::regridWithFlags(
         return false;
 
     prepareGhosts( _state );
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+    if ( local_flags.size() !=
+         static_cast<std::size_t>( _mesh.numLocalBlocks() ) )
+        throw std::invalid_argument(
+            "refinement flags must match local block count" );
+    auto protected_flags = local_flags;
+    amr::markMaterialInterface<ModelType>( _mesh, _state, protected_flags );
+    return applyAdaptation( protected_flags );
+#else
     return applyAdaptation( local_flags );
+#endif
 }
 
 //---------------------------------------------------------------------------//

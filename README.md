@@ -80,15 +80,18 @@ expansion fans, tail recompression shocks, and unsteady wake vortex shedding.
 ## Oscillating drop with surface tension
 
 <p align="center">
-  <img src="assets/oscillating_drop_0_1s_25fps.gif" alt="Density evolution of a two-dimensional liquid drop oscillating under surface tension with a sharp Level Set interface" width="880">
+  <img src="assets/oscillating_drop_0_1s_25fps_density.gif" alt="Density evolution of a two-dimensional liquid drop oscillating under surface tension" width="49%">
+  <img src="assets/oscillating_drop_0_1s_25fps_pressure.gif" alt="Pressure evolution of a two-dimensional liquid drop oscillating under surface tension" width="49%">
 </p>
 
 Two-dimensional liquid-drop oscillation from *t* = 0 to *t* = 1, with an initial
 radius of 0.4, liquid/gas densities of 100/5, and surface tension of 200. An initial
 straining velocity deforms the drop, while surface tension drives its shape
 oscillations. A signed-distance Level Set tracks the sharp liquid/gas interface,
-and a Ghost Fluid Riemann treatment imposes the capillary pressure jump. The
-animation shows the density field throughout the oscillation.
+and a Ghost Fluid Riemann treatment imposes the capillary pressure jump. Left:
+density field, showing drop deformation and the liquid/gas interface. Right:
+pressure field, showing the accompanying pressure redistribution during the
+oscillation.
 
 ## Dependencies
 

@@ -596,7 +596,14 @@ SimulationInput parseNode( const YAML::Node& root )
                 out["plot_time_interval"].as<double>();
         if ( out["step_digits"] )
             cfg.output.step_digits = out["step_digits"].as<int>();
+        if ( out["filename_by_time"] )
+            cfg.output.filename_by_time = out["filename_by_time"].as<bool>();
+        if ( out["time_digits"] )
+            cfg.output.time_digits = out["time_digits"].as<int>();
     }
+    if ( cfg.output.time_digits < 0 || cfg.output.time_digits > 17 )
+        throw std::runtime_error(
+            "output.time_digits must be between 0 and 17" );
     if ( !std::isfinite( cfg.output.plot_time_interval ) ||
          cfg.output.plot_time_interval < 0.0 )
         throw std::runtime_error(
@@ -877,9 +884,8 @@ SimulationInput parseNode( const YAML::Node& root )
 
     cfg.laser = laser::parseLaserInput( root, cfg.eos_params.gamma );
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
-    if ( cfg.amr.effectiveMaxLevel() != 0 || cfg.ibm.hasGeometry() ||
-         cfg.laser.enabled )
-        throw std::runtime_error( "sharp_interface currently supports uniform "
+    if ( cfg.ibm.hasGeometry() || cfg.laser.enabled )
+        throw std::runtime_error( "sharp_interface currently supports "
                                   "2D inviscid flow without laser or IBM" );
     for ( auto type : cfg.boundaries.types )
         if ( type != boundary::Type::Symmetry &&

@@ -11,7 +11,12 @@ boundary:
   hi: [zero_gradient, zero_gradient]
 amr:
   enable: false
+  max_level: 1  # finest resolution equivalent to 256 by 256
   block_cells: [16, 16]
+  regrid_interval: 20
+  refine_threshold: 0.2
+  derefine_threshold: 0.05
+  safety_zone: 1
 multiphase:
   method: sharp_interface_level_set
   surface_tension: 200.0
@@ -41,5 +46,7 @@ time:
 output:
   dir: output/oscillating_drop_sharp_2d
   prefix: phase
+  filename_by_time: true
+  time_digits: 6
   plot_interval: 0
   plot_time_interval: 0.01

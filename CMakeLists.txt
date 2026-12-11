@@ -96,7 +96,8 @@ if(HELIOSK_MODEL STREQUAL "two_phase")
     test/multiphase/test_interface_amr.cpp
     test/physics/test_ionization.cpp test/laser/test_metal_optics.cpp)
 elseif(HELIOSK_MODEL STREQUAL "sharp_interface")
-  set(heliosk_test_sources test/test_runtime.cpp test/multiphase/test_sharp_interface.cpp)
+  set(heliosk_test_sources test/test_runtime.cpp test/multiphase/test_sharp_interface.cpp
+    test/io/test_silo_time.cpp)
 endif()
 add_executable(heliosk_tests ${heliosk_test_sources})
 target_link_libraries(heliosk_tests PRIVATE heliosk_core Catch2::Catch2WithMain)

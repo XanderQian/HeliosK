@@ -405,6 +405,9 @@ void computeRhs( Field& rhs, const Field& state, FaceFlux& faces,
 {
     computeFlux<0>( state, faces.template flux<0>(), mesh, params );
     computeFlux<1>( state, faces.template flux<1>(), mesh, params );
+    // Interface stencils are finest-level locked. In pure-phase regions,
+    // restrict fine Euler fluxes onto their coarse faces before divergence.
+    faces.synchronize();
     const auto u = state.view(), r = rhs.view();
     const auto fx = faces.template flux<0>().view(),
                fy = faces.template flux<1>().view();

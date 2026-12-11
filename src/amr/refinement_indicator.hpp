@@ -266,6 +266,9 @@ isAdmissibleState( const Scalar* U,
     if constexpr ( requires { ModelType::validComposition( U ); } )
         if ( !ModelType::validComposition( U ) )
             return false;
+    if constexpr ( requires { ModelType::validPhaseStates( P ); } )
+        if ( !ModelType::validPhaseStates( P ) )
+            return false;
     return rho_finite && p_finite && ( rho > Scalar( 1.0e-13 ) ) &&
            ( p > Scalar( 1.0e-13 ) );
 }
@@ -364,8 +367,9 @@ std::vector<Cabana::Grid::RefineFlag> evaluateLohnerFlags(
 }
 
 /*! \brief Keep the liquid/gas interface and its geometry stencil at max level.
-    Inspect the regularized indicator including up to two ghost layers. This
-    protects neighboring stencil donors as the interface moves between regrids.
+    Inspect the regularized indicator and two ghost layers for diffuse states;
+    for sharp states inspect signed distance, all ghost layers and an 8h band.
+    This protects neighboring stencil donors between regrids.
     The mixed band supplements Lohner's indicator, which can vanish at a
     locally linear alpha=1/2 crossing. Pure-phase regions remain adaptive.
 */
@@ -381,12 +385,15 @@ void markMaterialInterface( const MeshType& mesh, const FieldType& state,
         return;
     const auto u = state.view();
     const auto shape = mesh.blockCells();
-    const int ng = mesh.haloWidth(), reach = ng < 2 ? ng : 2;
+    const int ng = mesh.haloWidth();
+    constexpr bool sharp = requires { ModelType::has_sharp_interface; };
+    const int reach = sharp ? ng : ( ng < 2 ? ng : 2 );
+    const auto spacing = mesh.template blockCellSizes<mem_space>();
     Kokkos::View<int*, mem_space> band( "material_interface_band", count );
     Kokkos::parallel_for(
         "mark_material_interface", Kokkos::RangePolicy<exec_space>( 0, count ),
         KOKKOS_LAMBDA( int b ) {
-            Scalar low = 1.0, high = 0.0;
+            Scalar low = sharp ? 1.0e100 : 1.0, high = sharp ? -1.0e100 : 0.0;
             for ( int i = ng - reach; i < ng + shape[0] + reach; ++i )
                 for ( int j = ng - reach; j < ng + shape[1] + reach; ++j )
                     for ( int k = NSD == 3 ? ng - reach : 0;
@@ -394,22 +401,49 @@ void markMaterialInterface( const MeshType& mesh, const FieldType& state,
                           ++k )
                     {
                         Scalar alpha;
+                        constexpr int component = []
+                        {
+                            if constexpr ( sharp )
+                                return ModelType::CIdx::phi;
+                            else
+                                return ModelType::CIdx::alpha;
+                        }();
                         if constexpr ( NSD == 3 )
-                            alpha = u( b, i, j, k, ModelType::CIdx::alpha );
+                            alpha = u( b, i, j, k, component );
                         else
-                            alpha = u( b, i, j, ModelType::CIdx::alpha );
+                            alpha = u( b, i, j, component );
                         low = Kokkos::fmin( low, alpha );
                         high = Kokkos::fmax( high, alpha );
                     }
-            band( b ) = low < 0.95 && high > 0.05;
+            if constexpr ( sharp )
+            {
+                Scalar h = spacing( b, 0 );
+                for ( int d = 1; d < static_cast<int>( NSD ); ++d )
+                    h = Kokkos::fmax( h, spacing( b, d ) );
+                // Keep reinitialization (6h), curvature and ghost-fluid
+                // donors on the finest level, with a further 2h margin.
+                const Scalar distance =
+                    Kokkos::fmin( Kokkos::abs( low ), Kokkos::abs( high ) );
+                const bool crossing = low <= 0.0 && high >= 0.0;
+                // A wider keep band prevents siblings from coarsening only
+                // to be flagged again by their parent's wider 8h stencil.
+                band( b ) = crossing || distance <= 8.0 * h
+                                ? 2
+                                : ( distance <= ( 16.0 + reach ) * h ? 1 : 0 );
+            }
+            else
+                band( b ) = low < 0.95 && high > 0.05;
         } );
     const auto host =
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), band );
     for ( int b = 0; b < count; ++b )
-        if ( host( b ) )
+        if ( host( b ) && ( !sharp || host( b ) == 2 ) )
             flags[b] = mesh.globalGrid()->localLeaf( b ).level < mesh.maxLevel()
                            ? Cabana::Grid::RefineFlag::Refine
                            : Cabana::Grid::RefineFlag::Keep;
+        else if ( sharp && host( b ) == 1 &&
+                  flags[b] == Cabana::Grid::RefineFlag::Derefine )
+            flags[b] = Cabana::Grid::RefineFlag::Keep;
 }
 
 } // namespace amr

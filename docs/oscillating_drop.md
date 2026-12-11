@@ -20,7 +20,7 @@ bash scripts/run.sh --cluster --oscillating-drop
 Monitor the live log from the local terminal:
 
 ```bash
-ssh sugon 'tail -f ~/HeliosK/heliosk_oscillating_drop.log'
+ssh sugon 'tail -f ~/HeliosK/Log/heliosk_oscillating_drop.log'
 ```
 
 The input is `examples/oscillating_drop_2d.yaml`. Its reference is
