@@ -77,7 +77,7 @@ bow shock (stagnation pressure *p*<sub>max</sub> = 12.063 vs. theoretical Raylei
 0.02% error; stagnation density *ρ*<sub>max</sub> = 6.026 vs. 6.012, 0.23% error), Prandtl–Meyer
 expansion fans, tail recompression shocks, and unsteady wake vortex shedding.
 
-## Oscillating drop with surface tension
+## Level Set
 
 <p align="center">
   <img src="assets/oscillating_drop_0_1s_25fps_density.gif" alt="Density evolution of a two-dimensional liquid drop oscillating under surface tension" width="49%">
