@@ -37,9 +37,9 @@ conservation as the interface crosses cells. Diagnostics reconstruct phase mass
 geometrically; mass drift and period convergence must be measured. No global
 volume correction or mass clipping conceals interface transport errors.
 
-The first supported scope is a uniform Cartesian **2D inviscid** mesh with
+The supported scope is a Cartesian **2D inviscid** mesh with optional block AMR,
 periodic, symmetry or zero-gradient boundaries, constant surface tension, and
-no phase change. AMR, laser deposition, IBM and viscous/thermal walls are
+no phase change. Laser deposition, IBM and viscous/thermal walls are
 explicitly rejected for this model. Existing diffuse-interface laser cases
 remain a separate `two_phase` build.
 
@@ -61,6 +61,15 @@ There is no `interface_width`, `compression_speed` or
 The numerical controls are `reinitialization_interval`, `reinitialization_steps`
 and `reinitialization_cfl`. An interval of zero disables reinitialization.
 
+The example defaults to a uniform 128 by 128 grid with `amr.enable: false`.
+Set `amr.enable: true` to use the retained `max_level: 1` configuration (finest
+spacing 1/256), with 16 by 16 cells per block and regridding every 20 steps.
+Signed-distance interface blocks and their ghost/curvature/reinitialization
+stencils stay at the finest level; pure-phase regions use the Lohner indicator.
+Euler flux restriction synchronizes coarse/fine faces. State transfer checks
+both material states for admissibility. This does not remove the Ghost Fluid
+method's interfacial conservation limitations described above.
+
 ## Build and run on the cluster
 
 From the local HeliosK checkout:
@@ -69,13 +78,18 @@ From the local HeliosK checkout:
 bash scripts/run.sh --sharp-drop
 ```
 
-The command synchronizes sources and submits an eight-core PBS job to `batch`
-with a four-hour walltime. The job configures `build/sharp2d` with
-`-DHELIOSK_MODEL=sharp_interface -DHELIOSK_DIM=2`, compiles, and runs eight MPI
+The command synchronizes sources and submits a four-core PBS job to `batch`
+with an eight-hour walltime limit. The job configures `build/sharp2d` with
+`-DHELIOSK_MODEL=sharp_interface -DHELIOSK_DIM=2`, compiles, and runs four MPI
 processes with one OpenMP thread each. Thread variables are explicitly exported
 to ranks, and rank shells bind to the Linux CPUs corresponding to their PBS
 core slots. PBS host aliases are retained for MPI launch. Rank zero logs directly
-to the shared file to avoid MPI buffering of carriage-return progress lines.
+to the shared file in `Log/` to avoid MPI buffering of carriage-return progress
+lines. PBS stdout/stderr go to `/dev/null`; no extra `.pbs.log` is created.
+
+The script uses the `noamr_4core` log/output suffix when AMR is disabled, and
+`amr_4core` when `enable` is true and `max_level` is positive. Both modes use
+the same YAML and four MPI ranks.
 
 On an already synchronized cluster checkout:
 
@@ -86,8 +100,8 @@ bash scripts/run.sh --cluster --sharp-drop
 Monitor and download from a local terminal:
 
 ```bash
-ssh sugon 'tail -f ~/HeliosK/heliosk_sharp_drop.log'
-rsync -avz sugon:~/HeliosK/output/oscillating_drop_sharp_2d/ \
+ssh sugon 'tail -f ~/HeliosK/Log/heliosk_sharp_drop_noamr_4core.log'
+rsync -avz sugon:~/HeliosK/output/oscillating_drop_sharp_2d_noamr_4core/ \
   /mnt/hgfs/D/linux_windows/heliosk_sharp_drop/
 ```
 
@@ -95,6 +109,17 @@ Open `phase.visit` and plot `level_set=0`. The 0.5 contour used by the diffuse
 case is not the interface in this build. `rho,u,v,p` are the selected physical
 state. `liquid_*` and `gas_*` also include nonphysical-side ghost extensions;
 mask them by the distance sign when visualizing physical phases.
+
+The example uses `output.filename_by_time: true` with `time_digits: 6`, naming
+snapshots `phase_t0.000000.silo`, `phase_t0.010000.silo`, and so on. Actual
+solver steps and physical times remain stored in Silo metadata. The default
+for other inputs remains step-based filenames. If two output times round to
+the same filename, the writer stops before overwriting a frame; increase
+`time_digits` for smaller time scales. `phase.visit` lists the resulting names.
+Time naming passed a regression covering Silo cycle/time metadata, parallel
+file groups, unchanged step naming and collision protection with one and two
+MPI processes. A four-rank short run to t=0.02 wrote the three expected
+time-named frames, which the existing postprocessor read successfully.
 
 The postprocessor recognizes sharp output and integrates `liquid_rho` weighted
 by geometric `volume_fraction`. It uses the liquid-side velocity for kinetic
@@ -110,7 +135,15 @@ geometric mass drift require resolution studies before quantitative use.
 
 ## CPU verification (2026-12-11)
 
-Cluster `hpc` builds passed ten sharp-interface test cases with one and two MPI
+The AMR extension passed all 13 sharp-interface tests with one and two MPI
+processes, including interface refinement/coarsening protection, serial/MPI
+agreement during regridding, and pure-phase mass/momentum/energy conservation
+across coarse/fine faces. A four-rank short run of the 128 by 128 root grid with
+one AMR level reached t=0.002 in 525 steps, wrote three readable snapshots, and
+reported maximum relative geometric liquid-mass drift 4.9983e-6. This is a short
+AMR validation, not a complete-period or grid-convergence assessment.
+
+Before AMR was enabled, cluster `hpc` builds passed ten sharp-interface test cases with one and two MPI
 processes. These cover nonlinear interface Riemann states and Laplace balance,
 exact planar cut areas, unmixed physical output, resting and translating drops,
 anchored reinitialization, curvature refinement, rejected unsupported input,

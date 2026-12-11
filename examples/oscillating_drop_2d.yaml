@@ -45,5 +45,7 @@ time:
 output:
   dir: output/oscillating_drop_2d
   prefix: phase
+  filename_by_time: true
+  time_digits: 6
   plot_interval: 0
   plot_time_interval: 0.01  # 101 frames including t=0 and t=1

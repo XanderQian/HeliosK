@@ -4,6 +4,8 @@
 #PBS -l nodes=1:ppn=8
 #PBS -l walltime=04:00:00
 #PBS -j oe
+#PBS -o /dev/null
+#PBS -e /dev/null
 
 set -eo pipefail
 repo_dir=${PBS_O_WORKDIR:?Submit from the HeliosK project directory}
@@ -15,10 +17,11 @@ run_suffix=${HELIOSK_RUN_SUFFIX:-}
 [[ "$run_suffix" =~ ^[a-zA-Z0-9_]*$ ]] || {
     printf 'Invalid HELIOSK_RUN_SUFFIX: %s\n' "$run_suffix" >&2; exit 1;
 }
-log_file="$repo_dir/heliosk_oscillating_drop_8core.log"
+mkdir -p "$repo_dir/Log"
+log_file="$repo_dir/Log/heliosk_oscillating_drop_8core.log"
 simulation=${HELIOSK_CASE:-oscillating_drop}
 if [[ "$simulation" == sharp_drop ]]; then
-    log_file="$repo_dir/heliosk_sharp_drop${run_suffix:+_$run_suffix}.log"
+    log_file="$repo_dir/Log/heliosk_sharp_drop${run_suffix:+_$run_suffix}.log"
 fi
 : > "$log_file"
 exec >> "$log_file" 2>&1

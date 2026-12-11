@@ -18,7 +18,7 @@ Usage:
   bash scripts/run.sh --cluster --oscillating-drop
       Submit that comparison from the cluster checkout.
   bash scripts/run.sh --sharp-drop
-      Sync and submit the sharp-interface oscillating drop on eight cores.
+      Sync and submit the sharp-interface oscillating drop on four cores.
   bash scripts/run.sh --cluster --sharp-drop
       Submit the sharp case from the cluster checkout.
 
@@ -29,11 +29,18 @@ With --oscillating-drop it runs examples/oscillating_drop_2d.yaml and computes
 liquid-mass and oscillation-period diagnostics after the solver completes.
 This option requests sixteen CPU cores and uses sixteen MPI processes,
 with one OpenMP thread per process, and a four-hour walltime limit.
+With --sharp-drop it builds sharp_interface in build/sharp2d and uses four
+MPI processes with an eight-hour walltime limit. AMR is read from
+examples/oscillating_drop_sharp_2d.yaml (disabled in the default example).
+Its log is Log/heliosk_sharp_drop_noamr_4core.log and its results are in
+output/oscillating_drop_sharp_2d_noamr_4core/. Enabling AMR with max_level > 0
+in that YAML selects the amr_4core suffix instead. PBS output is discarded;
+each job writes its build and solver output directly to its Log/ file.
 
 The build uses build/two_phase2d. PBS is written to laser_2d.pbs, the log to
-heliosk_laser.log, and results to the YAML-configured output directory.
+Log/heliosk_laser.log, and results to the YAML-configured output directory.
 The oscillating-drop option uses oscillating_drop_2d.pbs,
-heliosk_oscillating_drop.log, and output/oscillating_drop_2d/.
+Log/heliosk_oscillating_drop.log, and output/oscillating_drop_2d/.
 HELP
 }
 
@@ -87,15 +94,32 @@ command -v qsub >/dev/null || {
     printf '%s\n' 'qsub is unavailable. Run --cluster on the PBS login node.' >&2
     exit 1
 }
+mkdir -p "$repo_dir/Log"
 if [[ "$simulation" == sharp_drop ]]; then
-    sed -e 's/^#PBS -N heliosk_drop8$/#PBS -N heliosk_sharp8/' \
+    # Match the output suffix to the effective AMR switch in the source YAML.
+    # Physics and output timing continue to be configured in that one file.
+    run_suffix=$(awk '
+        /^amr:/ { in_amr=1; next }
+        in_amr && /^[^[:space:]#]/ { in_amr=0 }
+        in_amr && $1 == "enable:" { enabled=tolower($2) }
+        in_amr && $1 == "max_level:" { level=$2+0 }
+        END {
+            active=(enabled=="true" || enabled=="yes" || enabled=="on" || enabled=="1") && level>0
+            print active ? "amr_4core" : "noamr_4core"
+        }
+    ' examples/oscillating_drop_sharp_2d.yaml)
+    sed -e 's/^#PBS -N heliosk_drop8$/#PBS -N heliosk_sharp4/' \
+        -e 's/^#PBS -l nodes=1:ppn=8$/#PBS -l nodes=1:ppn=4/' \
+        -e 's/^#PBS -l walltime=04:00:00$/#PBS -l walltime=08:00:00/' \
+        -e 's/HELIOSK_CORES:-8/HELIOSK_CORES:-4/' \
+        -e "s/HELIOSK_RUN_SUFFIX:-}/HELIOSK_RUN_SUFFIX:-$run_suffix}/" \
         -e 's/HELIOSK_CASE:-oscillating_drop/HELIOSK_CASE:-sharp_drop/' \
         scripts/oscillating_drop_8core.pbs > sharp_drop_2d.pbs
-    job_id=$(qsub -N heliosk_sharp8 -v HELIOSK_CASE=sharp_drop \
-        -o "$repo_dir/sharp_drop_2d.pbs.log" sharp_drop_2d.pbs)
+    job_id=$(qsub -N heliosk_sharp4 -v HELIOSK_CASE=sharp_drop \
+        -o /dev/null -e /dev/null sharp_drop_2d.pbs)
     printf 'Submitted sharp-interface PBS job: %s\n' "$job_id"
-    printf 'Log: %s/heliosk_sharp_drop.log\n' "$repo_dir"
-    printf 'Results: %s/output/oscillating_drop_sharp_2d/phase.visit\n' "$repo_dir"
+    printf 'Log: %s/Log/heliosk_sharp_drop_%s.log\n' "$repo_dir" "$run_suffix"
+    printf 'Results: %s/output/oscillating_drop_sharp_2d_%s/phase.visit\n' "$repo_dir" "$run_suffix"
     printf 'Check status: qstat %s\n' "$job_id"
     exit 0
 fi
@@ -127,11 +151,13 @@ cat > "$repo_dir/$pbs_stem.pbs" <<'PBS'
 #PBS -l nodes=1:ppn=4
 #PBS -l walltime=01:00:00
 #PBS -j oe
+#PBS -o /dev/null
+#PBS -e /dev/null
 
 set -eo pipefail
 repo_dir=${PBS_O_WORKDIR:?Submit this PBS file from the HeliosK project directory}
 # Write directly to the shared project log instead of waiting for PBS to
-# deliver its compute-node stdout spool. Keep PBS's own output separate.
+# deliver its compute-node stdout spool. Discard the redundant PBS output.
 simulation=${HELIOSK_CASE:-laser}
 log_stem=heliosk_laser
 input_file=examples/two_phase_laser_2d.yaml
@@ -141,7 +167,8 @@ if [[ "$simulation" == oscillating_drop ]]; then
     input_file=examples/oscillating_drop_2d.yaml
     cpu_cores=16
 fi
-exec > "$repo_dir/$log_stem.log" 2>&1
+mkdir -p "$repo_dir/Log"
+exec > "$repo_dir/Log/$log_stem.log" 2>&1
 
 # Conda activation scripts may reference unset variables; enable nounset after
 # activation. Prefer the current cluster installation, retaining the older path.
@@ -203,10 +230,10 @@ sed -i -e "s/^#PBS -N heliosk2d$/#PBS -N $job_name/" \
 
 # PBS may append when delivering output to an existing file. Start this
 # submission with an empty log so previous runs do not appear in its output.
-: > "$repo_dir/$log_stem.log"
+: > "$repo_dir/Log/$log_stem.log"
 job_id=$(qsub -N "$job_name" -v "HELIOSK_CASE=$simulation" \
-    -o "$repo_dir/$pbs_stem.pbs.log" "$repo_dir/$pbs_stem.pbs")
+    -o /dev/null -e /dev/null "$repo_dir/$pbs_stem.pbs")
 printf '\nSubmitted PBS job: %s\n' "$job_id"
-printf 'Build/run log: %s/%s.log\n' "$repo_dir" "$log_stem"
+printf 'Build/run log: %s/Log/%s.log\n' "$repo_dir" "$log_stem"
 printf 'Results: %s/output/%s/phase.visit\n' "$repo_dir" "$result_dir"
 printf 'Check status on the cluster: qstat %s\n' "$job_id"

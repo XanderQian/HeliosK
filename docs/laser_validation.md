@@ -186,7 +186,7 @@ is tested independently. These checks establish numerical stability for this
 case; vaporization/ablation physics and mesh convergence remain unvalidated.
 
 The submission script now directs compute-node stdout/stderr straight to
-`heliosk_laser.log`; PBS's own output goes to `laser_2d.pbs.log`. Failure
+`Log/heliosk_laser.log`; redundant PBS output is discarded via `/dev/null`. Failure
 diagnostics report the first offending local cell, step, time, density,
 liquid partial density, indicator and pressure.
 

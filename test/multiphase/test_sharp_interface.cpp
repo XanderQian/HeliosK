@@ -30,6 +30,8 @@ io::SimulationInput input( int resolution = 32 )
     auto result = io::loadInputFile( example.string() );
     result.num_cells.fill( resolution );
     result.amr.block_cells.fill( 8 );
+    result.amr.enabled = false;
+    result.amr.max_level = 0;
     result.output.plot_interval = 0;
     result.output.plot_time_interval = 0.0;
     result.two_phase.strain_rate = 0.0;
@@ -288,11 +290,8 @@ TEST_CASE(
     const auto location = wrong.find( "  surface_tension:" );
     wrong.insert( location, "  interface_width: 0.01\n" );
     CHECK_THROWS( io::parseInputString( wrong ) );
-    wrong = yaml;
-    wrong.replace( wrong.find( "enable: false" ),
-                   std::string( "enable: false" ).size(),
-                   "enable: true\n  max_level: 1" );
-    CHECK_THROWS( io::parseInputString( wrong ) );
+    const auto adaptive = io::parseInputString( yaml );
+    CHECK( adaptive.amr.effectiveMaxLevel() == 1 );
     wrong = yaml;
     wrong.replace( wrong.find( "enabled: false" ),
                    std::string( "enabled: false" ).size(), "enabled: true" );
@@ -377,6 +376,153 @@ TEST_CASE( "Sharp ghost extensions give matching serial and distributed "
            Catch::Approx( reference.max_speed ).epsilon( 1.0e-10 ) );
     CHECK( parallel.phi_error ==
            Catch::Approx( reference.phi_error ).margin( 1.0e-11 ) );
+}
+
+TEST_CASE(
+    "Sharp AMR protects interface donors during refinement and coarsening",
+    "[sharp_interface][amr][mpi]" )
+{
+    auto cfg = test::sharp::input( 64 );
+    cfg.amr.enabled = true;
+    cfg.amr.max_level = 1;
+    cfg.amr.safety_zone = 0;
+    cfg.amr.regrid_interval = 2;
+    cfg.eos_params.surface_tension = 0.0;
+    // Isolate AMR transfer from the geometric changes of reinitialization.
+    cfg.eos_params.reinitialization_interval = 0;
+    cfg.max_time = 0.001;
+    run::Solver solver( MPI_COMM_WORLD, cfg );
+    const auto before = test::sharp::measure( solver, cfg );
+    std::vector<Cabana::Grid::RefineFlag> flags(
+        solver.mesh().numLocalBlocks(), Cabana::Grid::RefineFlag::Derefine );
+    solver.regridWithFlags( flags );
+    int local_levels[2] = { 0, 0 }, levels[2]{};
+    const auto u = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{},
+                                                        solver.state().view() );
+    const auto dx = solver.mesh().blockCellSizes<Kokkos::HostSpace>();
+    const int ng = solver.mesh().haloWidth();
+    int bad = 0, global_bad = 0;
+    for ( int b = 0; b < solver.mesh().numLocalBlocks(); ++b )
+    {
+        const int level = solver.mesh().globalGrid()->localLeaf( b ).level;
+        ++local_levels[level];
+        for ( int i = ng; i < ng + solver.mesh().blockCells()[0]; ++i )
+            for ( int j = ng; j < ng + solver.mesh().blockCells()[1]; ++j )
+                if ( std::abs( u( b, i, j, ModelType::CIdx::phi ) ) <=
+                         4.0 * dx( b, 0 ) &&
+                     level != 1 )
+                    ++bad;
+    }
+    MPI_Allreduce( local_levels, levels, 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD );
+    MPI_Allreduce( &bad, &global_bad, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD );
+    CHECK( levels[0] > 0 );
+    CHECK( levels[1] > 0 );
+    CHECK( global_bad == 0 );
+    const auto regridded = test::sharp::measure( solver, cfg );
+    CHECK( regridded.area == Catch::Approx( before.area ).epsilon( 1.0e-12 ) );
+    CHECK( regridded.liquid_mass ==
+           Catch::Approx( before.liquid_mass ).epsilon( 1.0e-12 ) );
+    solver.run();
+    const auto after = test::sharp::measure( solver, cfg );
+    CHECK( after.invalid == 0 );
+    CHECK( after.max_speed < 1.0e-10 );
+    CHECK( after.liquid_mass ==
+           Catch::Approx( before.liquid_mass ).epsilon( 1.0e-12 ) );
+}
+
+TEST_CASE( "Sharp adaptive oscillation agrees across MPI decompositions",
+           "[sharp_interface][amr][mpi][decomposition]" )
+{
+    auto cfg = test::sharp::input( 64 );
+    cfg.amr.enabled = true;
+    cfg.amr.max_level = 1;
+    cfg.amr.safety_zone = 0;
+    cfg.amr.regrid_interval = 3;
+    cfg.two_phase.strain_rate = 2.5;
+    cfg.max_time = 0.001;
+    run::Solver distributed( MPI_COMM_WORLD, cfg );
+    distributed.run();
+    const auto parallel = test::sharp::measure( distributed, cfg );
+    run::Solver serial( MPI_COMM_SELF, cfg );
+    serial.run();
+    const auto reference = test::sharp::measure( serial, cfg, MPI_COMM_SELF );
+    CHECK( parallel.invalid == 0 );
+    CHECK( parallel.area ==
+           Catch::Approx( reference.area ).epsilon( 1.0e-10 ) );
+    CHECK( parallel.liquid_mass ==
+           Catch::Approx( reference.liquid_mass ).epsilon( 1.0e-10 ) );
+    CHECK( parallel.max_speed ==
+           Catch::Approx( reference.max_speed ).epsilon( 1.0e-10 ) );
+    CHECK( parallel.phi_error ==
+           Catch::Approx( reference.phi_error ).margin( 1.0e-11 ) );
+}
+
+TEST_CASE( "Sharp pure-phase AMR synchronizes fluxes conservatively",
+           "[sharp_interface][amr][mpi][conservation]" )
+{
+    auto cfg = test::sharp::input( 32 );
+    cfg.amr.enabled = true;
+    cfg.amr.max_level = 1;
+    cfg.amr.safety_zone = 0;
+    cfg.amr.regrid_interval = 0;
+    cfg.two_phase.radius = 10.0;
+    cfg.eos_params.surface_tension = 0.0;
+    cfg.periodic.fill( true );
+    cfg.boundaries.types.fill( boundary::Type::Periodic );
+    cfg.max_time = 0.001;
+    run::Solver solver( MPI_COMM_WORLD, cfg );
+    const auto low = solver.mesh().blockLowCorners<Kokkos::HostSpace>();
+    std::vector<Cabana::Grid::RefineFlag> flags(
+        solver.mesh().numLocalBlocks(), Cabana::Grid::RefineFlag::Keep );
+    for ( int b = 0; b < solver.mesh().numLocalBlocks(); ++b )
+        if ( low( b, 0 ) < 0.5 )
+            flags[b] = Cabana::Grid::RefineFlag::Refine;
+    REQUIRE( solver.regridWithFlags( flags ) );
+    auto host = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{},
+                                                     solver.state().view() );
+    const auto corners = solver.mesh().blockLowCorners<Kokkos::HostSpace>();
+    const auto dx = solver.mesh().blockCellSizes<Kokkos::HostSpace>();
+    const int ng = solver.mesh().haloWidth();
+    for ( int b = 0; b < solver.mesh().numLocalBlocks(); ++b )
+        for ( int i = ng; i < ng + solver.mesh().blockCells()[0]; ++i )
+            for ( int j = ng; j < ng + solver.mesh().blockCells()[1]; ++j )
+            {
+                const Scalar x =
+                    corners( b, 0 ) + ( i - ng + 0.5 ) * dx( b, 0 );
+                Scalar liquid[4] = {
+                    100.0, 0.1, 0.0,
+                    10000.0 + 100.0 * std::sin( 6.283185307179586 * x ) };
+                Scalar q[4];
+                model::SharpPhaseModel::primToCons( liquid, q,
+                                                    solver.params().liquid );
+                for ( int c = 0; c < 4; ++c )
+                    host( b, i, j, c ) = q[c];
+                host( b, i, j, ModelType::CIdx::phi ) = 10.0;
+                host( b, i, j, ModelType::CIdx::alpha ) = 1.0;
+            }
+    Kokkos::deep_copy( solver.state().view(), host );
+    solver.prepareGhosts( solver.state() );
+    const auto totals = [&]()
+    {
+        const auto u = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace{}, solver.state().view() );
+        std::array<Scalar, 4> local{}, global{};
+        for ( int b = 0; b < solver.mesh().numLocalBlocks(); ++b )
+            for ( int i = ng; i < ng + solver.mesh().blockCells()[0]; ++i )
+                for ( int j = ng; j < ng + solver.mesh().blockCells()[1]; ++j )
+                    for ( int c = 0; c < 4; ++c )
+                        local[c] += u( b, i, j, c ) * dx( b, 0 ) * dx( b, 1 );
+        MPI_Allreduce( local.data(), global.data(), 4, MPI_DOUBLE, MPI_SUM,
+                       MPI_COMM_WORLD );
+        return global;
+    };
+    const auto before = totals();
+    solver.run();
+    const auto after = totals();
+    for ( int c = 0; c < 4; ++c )
+        CHECK(
+            after[c] ==
+            Catch::Approx( before[c] ).epsilon( 1.0e-11 ).margin( 1.0e-10 ) );
 }
 
 #endif // end HELIOSK_MODEL_SHARP_INTERFACE
