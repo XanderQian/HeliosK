@@ -77,6 +77,19 @@ bow shock (stagnation pressure *p*<sub>max</sub> = 12.063 vs. theoretical Raylei
 0.02% error; stagnation density *ρ*<sub>max</sub> = 6.026 vs. 6.012, 0.23% error), Prandtl–Meyer
 expansion fans, tail recompression shocks, and unsteady wake vortex shedding.
 
+## Oscillating drop with surface tension
+
+<p align="center">
+  <img src="assets/oscillating_drop_0_1s_25fps.gif" alt="Density evolution of a two-dimensional liquid drop oscillating under surface tension with a sharp Level Set interface" width="880">
+</p>
+
+Two-dimensional liquid-drop oscillation from *t* = 0 to *t* = 1, with an initial
+radius of 0.4, liquid/gas densities of 100/5, and surface tension of 200. An initial
+straining velocity deforms the drop, while surface tension drives its shape
+oscillations. A signed-distance Level Set tracks the sharp liquid/gas interface,
+and a Ghost Fluid Riemann treatment imposes the capillary pressure jump. The
+animation shows the density field throughout the oscillation.
+
 ## Dependencies
 
 A C++20 compiler, CMake ≥ 3.28, Ninja, and an MPI implementation (tested with OpenMPI) are
@@ -464,7 +477,11 @@ the same failure was reproduced in an isolated, unmodified GitHub baseline.
 ## Oscillating drop (2D)
 
 The sharp-interface version is selected with `bash scripts/run.sh --sharp-drop`.
-It uses a signed-distance zero contour, separate material states and an
+It submits four MPI ranks on a uniform 128 by 128 grid by default. Enable
+`amr.enable` in its YAML for one refinement level (256 by 256 finest resolution).
+Logs are in `Log/`; default results are in
+`output/oscillating_drop_sharp_2d_noamr_4core/` (the AMR mode uses `amr_4core`). It uses a signed-distance zero
+contour, separate material states and an
 interfacial Riemann Ghost Fluid treatment of surface tension. See
 [sharp-interface scope and limitations](docs/sharp_interface.md).
 
