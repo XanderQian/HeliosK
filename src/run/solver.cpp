@@ -1,5 +1,10 @@
 #include "run/solver.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <iomanip>
+#include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -13,6 +18,9 @@
 #include "io/silo_writer.hpp"
 #include "run/cfl.hpp"
 #include "run/progress_display.hpp"
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+#include "multiphase/sharp_interface.hpp"
+#endif
 
 namespace heliosk
 {
@@ -36,6 +44,20 @@ Solver::Solver(
     , _rhs( "rhs", _mesh.localGrid() )
     , _face_flux( _mesh.localGrid() )
 {
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+    if ( _mesh.maxLevel() != 0 || _mesh.haloWidth() < 4 )
+        throw std::invalid_argument(
+            "sharp_interface requires max_level=0 and four ghost layers" );
+#endif
+#if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
+    defined( HELIOSK_MODEL_SHARP_INTERFACE )
+    if ( _params.surface_tension > 0.0 && _mesh.haloWidth() < 2 )
+        throw std::invalid_argument(
+            "surface tension requires at least two ghost layers" );
+    if ( _ibm_cfg.enable || !EOSType::valid( _params ) )
+        throw std::invalid_argument( "two_phase requires valid material "
+                                     "parameters and no cut-cell IBM" );
+#endif
     if ( _mesh.haloWidth() < ReconstructorType::requiredNumGhost() )
     {
         throw std::runtime_error( "Solver: mesh halo width is smaller than "
@@ -59,9 +81,15 @@ Solver::Solver( MPI_Comm comm, const io::SimulationInput& input )
     , _ibm_cfg( input.ibm )
     , _mesh( comm, input.low_corner, input.high_corner, input.num_cells,
              input.periodic,
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+             4, // MUSCL's two ghost cells plus the ghost-extension radius.
+#elif defined( HELIOSK_MODEL_TWO_PHASE )
+             2,
+#else
              input.laser.enabled && input.laser.hydro_scheme == "pcm_hlle"
                  ? hydro::Weno1::requiredNumGhost()
                  : ReconstructorType::requiredNumGhost(),
+#endif
              input.amr.effectiveMaxLevel(), input.amr.block_cells,
              input.amr.refine_dim )
     , _state( "conserved_state", _mesh.localGrid() )
@@ -73,6 +101,20 @@ Solver::Solver( MPI_Comm comm, const io::SimulationInput& input )
     , _max_steps( input.max_steps )
     , _output_cfg( input.output )
 {
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+    if ( _mesh.maxLevel() != 0 || input.laser.enabled ||
+         _ibm_cfg.hasGeometry() || !EOSType::valid( _params ) )
+        throw std::invalid_argument(
+            "sharp_interface requires a uniform 2D mesh, valid materials, no "
+            "laser and no IBM" );
+#endif
+#ifdef HELIOSK_MODEL_TWO_PHASE
+    if ( _ibm_cfg.enable || !EOSType::valid( _params ) ||
+         input.laser.hydro_scheme != "configured" )
+        throw std::invalid_argument(
+            "two_phase requires valid materials, no cut-cell IBM and "
+            "configured laser hydro scheme" );
+#endif
     if ( _ibm_cfg.hasGeometry() )
     {
         _ibm_scene = std::make_shared<ibm::GeometryScene<Dim, MemorySpace>>(
@@ -83,8 +125,8 @@ Solver::Solver( MPI_Comm comm, const io::SimulationInput& input )
             field_type( "tentative_conserved_state", _mesh.localGrid() );
     }
 
-    cases::initializeCaseByName<ModelType>( input.case_name, _mesh, _state,
-                                            _params, input.laser );
+    cases::initializeCaseByName<ModelType>(
+        input.case_name, _mesh, _state, _params, input.laser, input.two_phase );
     if ( useIbm() )
     {
         rebuildCutCells();
@@ -107,6 +149,11 @@ Solver::Solver( MPI_Comm comm, const io::SimulationInput& input )
             _laser->refresh( _state, _mesh, _params );
             _laser->markRefinement( _mesh, flags );
         }
+#ifdef HELIOSK_MODEL_TWO_PHASE
+        if ( _params.surface_tension > 0.0 ||
+             ( _laser && _laser->config().metal_optics.enabled ) )
+            amr::markMaterialInterface<ModelType>( _mesh, _state, flags );
+#endif
         if ( useIbm() )
         {
             ibm::CutCellMesh<Scalar, Dim, MemorySpace>::
@@ -121,7 +168,8 @@ Solver::Solver( MPI_Comm comm, const io::SimulationInput& input )
         if ( useIbm() )
             rebuildCutCells();
         cases::initializeCaseByName<ModelType>( input.case_name, _mesh, _state,
-                                                _params, input.laser );
+                                                _params, input.laser,
+                                                input.two_phase );
         if ( useIbm() )
             sanitizeSolidCells( _state );
         prepareStateForRhs( _state );
@@ -282,6 +330,97 @@ void Solver::prepareGhosts( field_type& u ) const
     auto fill_level_bc = [this, &u]( const int level )
     { _boundaries.fillPhysicalBoundaries( _mesh, u, _params, level ); };
     u.fillGhosts( is_admissible, fill_level_bc );
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+    int bad = multiphase::sharp::extendPhaseStates( u, _mesh, _params );
+    const auto values = u.view();
+    const auto owned = _mesh.localGrid()->indexSpace(
+        Cabana::Grid::Own(), Cabana::Grid::Cell(), Cabana::Grid::Local() );
+    const auto params = _params;
+    int invalid = 0;
+    Kokkos::parallel_reduce(
+        "sharp_state_admissibility",
+        Cabana::Grid::createExecutionPolicy( owned,
+                                             field_type::execution_space() ),
+        KOKKOS_LAMBDA( int b, int i, int j, int& count ) {
+            Scalar q[ModelType::ncons()];
+            for ( int c = 0; c < ModelType::ncons(); ++c )
+                q[c] = values( b, i, j, c );
+            if ( !amr::isAdmissibleState<ModelType>( q, params ) )
+                ++count;
+        },
+        invalid );
+    bad += invalid;
+    int global_bad = 0;
+    MPI_Allreduce( &bad, &global_bad, 1, MPI_INT, MPI_SUM,
+                   _mesh.globalGrid()->comm() );
+    if ( global_bad )
+        throw std::runtime_error(
+            "sharp_interface: inadmissible material state or unsupported "
+            "vacuum Riemann problem" );
+#endif
+#ifdef HELIOSK_MODEL_TWO_PHASE
+    const auto view = u.view();
+    Kokkos::Array<int, 3> shape{ 1, 1, 1 };
+    int cells = 1;
+    for ( std::size_t d = 0; d < Dim; ++d )
+    {
+        shape[d] = _mesh.blockCells()[d];
+        cells *= shape[d];
+    }
+    const int ng = _mesh.haloWidth();
+    const auto params = _params;
+    int bad = 0, global_bad = 0;
+    Kokkos::parallel_reduce(
+        "two_phase_admissibility",
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(
+            0, _mesh.numLocalBlocks() * cells ),
+        KOKKOS_LAMBDA( int q, int& count ) {
+            const int b = q / cells, n = q % cells;
+            const int i = n % shape[0] + ng,
+                      j = ( n / shape[0] ) % shape[1] + ng;
+            const int k = Dim == 3 ? n / ( shape[0] * shape[1] ) + ng : 0;
+            Scalar conserved[ModelType::ncons()];
+            for ( int c = 0; c < ModelType::ncons(); ++c )
+                conserved[c] = multiphase::cellAt( view, b, i, j, k, c );
+            if ( !amr::isAdmissibleState<ModelType>( conserved, params ) )
+                ++count;
+        },
+        bad );
+    MPI_Allreduce( &bad, &global_bad, 1, MPI_INT, MPI_SUM,
+                   _mesh.globalGrid()->comm() );
+    if ( global_bad )
+    {
+        const auto host =
+            Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), view );
+        for ( int q = 0; q < _mesh.numLocalBlocks() * cells; ++q )
+        {
+            const int b = q / cells, n = q % cells;
+            const int i = n % shape[0] + ng;
+            const int j = ( n / shape[0] ) % shape[1] + ng;
+            const int k = Dim == 3 ? n / ( shape[0] * shape[1] ) + ng : 0;
+            Scalar conserved[ModelType::ncons()], primitive[ModelType::nprim()];
+            for ( int c = 0; c < ModelType::ncons(); ++c )
+                conserved[c] = multiphase::cellAt( host, b, i, j, k, c );
+            if ( amr::isAdmissibleState<ModelType>( conserved, params ) )
+                continue;
+            ModelType::consToPrim( conserved, primitive, params );
+            std::cerr << std::setprecision( 17 )
+                      << "two_phase invalid state: rank="
+                      << _mesh.globalGrid()->commRank() << " block=" << b
+                      << " cell=(" << i << ',' << j << ',' << k
+                      << ") step=" << _step << " time=" << _time
+                      << " rho=" << conserved[ModelType::CIdx::rho]
+                      << " liquid_mass="
+                      << conserved[ModelType::CIdx::liquid_mass]
+                      << " alpha=" << conserved[ModelType::CIdx::alpha]
+                      << " pressure=" << primitive[ModelType::PIdx::p] << '\n';
+            break;
+        }
+        throw std::runtime_error(
+            "two_phase: nonphysical phase mass, level set, density or "
+            "pressure; reduce CFL/compression speed or refine the interface" );
+    }
+#endif
 }
 
 //---------------------------------------------------------------------------//
@@ -356,6 +495,11 @@ bool Solver::regrid()
         _laser->refresh( _state, _mesh, _params );
         _laser->markRefinement( _mesh, flags );
     }
+#ifdef HELIOSK_MODEL_TWO_PHASE
+    if ( _params.surface_tension > 0.0 ||
+         ( _laser && _laser->config().metal_optics.enabled ) )
+        amr::markMaterialInterface<ModelType>( _mesh, _state, flags );
+#endif
     if ( useIbm() )
     {
         ibm::CutCellMesh<Scalar, Dim, MemorySpace>::
@@ -392,10 +536,19 @@ std::string Solver::writePlotFile( const io::SiloConfig& io_cfg ) const
 void Solver::evolve( const Scalar t_end, const Scalar cfl,
                      const io::SiloConfig& io_cfg, const int max_steps )
 {
-    if ( io_cfg.plot_interval > 0 && _step == 0 )
+    const bool timed_output = io_cfg.plot_time_interval > 0.0;
+    const bool output_enabled = io_cfg.plot_interval > 0 || timed_output;
+    long long output_index =
+        timed_output ? static_cast<long long>(
+                           std::floor( _time / io_cfg.plot_time_interval ) ) +
+                           1
+                     : 0;
+    Scalar next_output =
+        timed_output ? output_index * io_cfg.plot_time_interval : t_end;
+    if ( output_enabled && _step == 0 )
         writePlotFile( io_cfg );
 
-    int last_written_step = ( io_cfg.plot_interval > 0 && _step == 0 ) ? 0 : -1;
+    int last_written_step = ( output_enabled && _step == 0 ) ? 0 : -1;
     ProgressDisplay progress( _mesh.globalGrid()->commRank(), _time, t_end,
                               _step, max_steps );
     Scalar last_dt = Scalar( 0.0 );
@@ -405,6 +558,8 @@ void Solver::evolve( const Scalar t_end, const Scalar cfl,
                                     field_type& rhs_out,
                                     const Scalar /*stage_time*/ )
     {
+#if !defined( HELIOSK_MODEL_TWO_PHASE ) &&                                     \
+    !defined( HELIOSK_MODEL_SHARP_INTERFACE )
         if ( hasIbm() )
         {
             prepareStateForRhs( stage_state );
@@ -414,6 +569,7 @@ void Solver::evolve( const Scalar t_end, const Scalar cfl,
                 *_cut_mesh, _params, step_dt, _ibm_cfg.mix_threshold );
         }
         else
+#endif
         {
             prepareGhosts( stage_state );
             if ( _laser && _laser->config().hydro_scheme == "pcm_hlle" )
@@ -435,6 +591,8 @@ void Solver::evolve( const Scalar t_end, const Scalar cfl,
         Scalar dt = computeDt( cfl );
         if ( _time + dt > t_end )
             dt = t_end - _time;
+        if ( timed_output && _time + dt > next_output )
+            dt = next_output - _time;
         last_dt = dt;
         step_dt = dt;
 
@@ -459,23 +617,42 @@ void Solver::evolve( const Scalar t_end, const Scalar cfl,
         _time += dt;
         ++_step;
 
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+        if ( _params.reinitialization_interval > 0 &&
+             _step % _params.reinitialization_interval == 0 )
+            multiphase::sharp::reinitialize( _state, _stage, _mesh, _params,
+                                             [this]( field_type& state )
+                                             { prepareGhosts( state ); } );
+#endif
+
         if ( _mesh.maxLevel() > 0 && _amr_cfg.regrid_interval > 0 &&
              ( _step % _amr_cfg.regrid_interval == 0 ) )
         {
             regrid();
         }
 
-        if ( io_cfg.plot_interval > 0 && ( _step % io_cfg.plot_interval == 0 ) )
+        const Scalar time_tolerance =
+            16.0 * std::numeric_limits<Scalar>::epsilon() *
+            std::max( std::abs( _time ), io_cfg.plot_time_interval );
+        const bool output_due =
+            timed_output && _time >= next_output - time_tolerance;
+        if ( output_due || ( io_cfg.plot_interval > 0 &&
+                             ( _step % io_cfg.plot_interval == 0 ) ) )
         {
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+            prepareGhosts( _state );
+#endif
             writePlotFile( io_cfg );
             last_written_step = _step;
         }
+        if ( output_due )
+            next_output = ++output_index * io_cfg.plot_time_interval;
 
         progress.update( _step, _time, dt, _mesh.numGlobalBlocks() );
     }
     prepareStateForRhs( _state );
 
-    if ( io_cfg.plot_interval > 0 && _step != last_written_step )
+    if ( output_enabled && _step != last_written_step )
         writePlotFile( io_cfg );
 
     progress.finish( _step, _time, last_dt, _mesh.numGlobalBlocks() );

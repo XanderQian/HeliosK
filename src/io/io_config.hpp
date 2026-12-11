@@ -20,6 +20,8 @@ struct SiloConfig
     int step_digits = 5;
     int num_groups = 1;
     int plot_interval = 0;
+    //! Physical-time output spacing; zero disables this schedule.
+    double plot_time_interval = 0.0;
 };
 
 } // namespace io

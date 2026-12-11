@@ -147,6 +147,27 @@ struct LohnerBlockEvaluator
                 chi = cr;
             if ( cp > chi )
                 chi = cp;
+            if constexpr ( requires { ModelType::has_level_set; } )
+            {
+                Scalar center, minus, plus;
+                if constexpr ( NSD == 3 )
+                {
+                    center = u( lid, i, j, k, ModelType::CIdx::alpha );
+                    minus = u( lid, i - di, j - dj, k - dk,
+                               ModelType::CIdx::alpha );
+                    plus = u( lid, i + di, j + dj, k + dk,
+                              ModelType::CIdx::alpha );
+                }
+                else
+                {
+                    center = u( lid, i, j, ModelType::CIdx::alpha );
+                    minus = u( lid, i - di, j - dj, ModelType::CIdx::alpha );
+                    plus = u( lid, i + di, j + dj, ModelType::CIdx::alpha );
+                }
+                const Scalar ca = lohner1D( minus, center, plus, eps );
+                if ( ca > chi )
+                    chi = ca;
+            }
         }
         return chi;
     }
@@ -242,6 +263,9 @@ isAdmissibleState( const Scalar* U,
     // infinities fail x - x == 0 (inf - inf is NaN).
     const bool rho_finite = ( rho == rho ) && ( rho - rho == Scalar( 0 ) );
     const bool p_finite = ( p == p ) && ( p - p == Scalar( 0 ) );
+    if constexpr ( requires { ModelType::validComposition( U ); } )
+        if ( !ModelType::validComposition( U ) )
+            return false;
     return rho_finite && p_finite && ( rho > Scalar( 1.0e-13 ) ) &&
            ( p > Scalar( 1.0e-13 ) );
 }
@@ -337,6 +361,55 @@ std::vector<Cabana::Grid::RefineFlag> evaluateLohnerFlags(
         flags[lid] = static_cast<RefineFlag>( h_flags( lid ) );
 
     return flags;
+}
+
+/*! \brief Keep the liquid/gas interface and its geometry stencil at max level.
+    Inspect the regularized indicator including up to two ghost layers. This
+    protects neighboring stencil donors as the interface moves between regrids.
+    The mixed band supplements Lohner's indicator, which can vanish at a
+    locally linear alpha=1/2 crossing. Pure-phase regions remain adaptive.
+*/
+template <class ModelType, class MeshType, class FieldType>
+void markMaterialInterface( const MeshType& mesh, const FieldType& state,
+                            std::vector<Cabana::Grid::RefineFlag>& flags )
+{
+    constexpr auto NSD = FieldType::num_space_dim;
+    using exec_space = typename FieldType::execution_space;
+    using mem_space = typename FieldType::memory_space;
+    const int count = mesh.numLocalBlocks();
+    if ( mesh.maxLevel() == 0 || count == 0 )
+        return;
+    const auto u = state.view();
+    const auto shape = mesh.blockCells();
+    const int ng = mesh.haloWidth(), reach = ng < 2 ? ng : 2;
+    Kokkos::View<int*, mem_space> band( "material_interface_band", count );
+    Kokkos::parallel_for(
+        "mark_material_interface", Kokkos::RangePolicy<exec_space>( 0, count ),
+        KOKKOS_LAMBDA( int b ) {
+            Scalar low = 1.0, high = 0.0;
+            for ( int i = ng - reach; i < ng + shape[0] + reach; ++i )
+                for ( int j = ng - reach; j < ng + shape[1] + reach; ++j )
+                    for ( int k = NSD == 3 ? ng - reach : 0;
+                          k < ( NSD == 3 ? ng + shape[NSD - 1] + reach : 1 );
+                          ++k )
+                    {
+                        Scalar alpha;
+                        if constexpr ( NSD == 3 )
+                            alpha = u( b, i, j, k, ModelType::CIdx::alpha );
+                        else
+                            alpha = u( b, i, j, ModelType::CIdx::alpha );
+                        low = Kokkos::fmin( low, alpha );
+                        high = Kokkos::fmax( high, alpha );
+                    }
+            band( b ) = low < 0.95 && high > 0.05;
+        } );
+    const auto host =
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), band );
+    for ( int b = 0; b < count; ++b )
+        if ( host( b ) )
+            flags[b] = mesh.globalGrid()->localLeaf( b ).level < mesh.maxLevel()
+                           ? Cabana::Grid::RefineFlag::Refine
+                           : Cabana::Grid::RefineFlag::Keep;
 }
 
 } // namespace amr

@@ -1,0 +1,49 @@
+# ALPACA testsuite/InputFiles/Physics/2D/OscillatingDrop.xml comparison.
+# Same quarter domain, radius, densities, surface tension and liquid strain.
+# Tait p=A-B+B*(rho/rho0)^gamma, A=10500, B=100000, rho0=100.
+# The stiffened-gas liquid matches its initial state and smooth isentrope
+# with p_inf=B-A=89500, p_liquid=10500 and c_liquid=sqrt(7150).
+# This diffuse-interface energy model is not ALPACA's sharp-interface Tait EOS.
+case: two_phase_droplet
+mesh:
+  low: [0.0, 0.0]
+  high: [1.0, 1.0]
+  ncells: [128, 128]
+  periodic: [false, false]
+boundary:
+  lo: [symmetry, symmetry]
+  hi: [zero_gradient, zero_gradient]
+amr:
+  enable: false
+  block_cells: [16, 16]
+multiphase:
+  method: conservative_level_set
+  compressible_volume_fraction: true
+  interface_width: 0.00390625  # dx/2; the indicator is diffuse
+  compression_speed: 1.0
+  surface_tension: 200.0
+  capillary_cfl: 0.5
+  liquid:
+    gamma: 7.15
+    pressure_offset: 89500.0
+  gas:
+    gamma: 1.4
+    pressure_offset: 0.0
+  droplet:
+    center: [0.0, 0.0]
+    radius: 0.4
+    liquid_density: 100.0
+    gas_density: 5.0
+    pressure: 10000.0  # liquid adds sigma/R=500
+    strain_rate: 2.5  # u_liquid=-x/0.4, v_liquid=+y/0.4; gas initially at rest
+laser:
+  enabled: false
+time:
+  cfl: 0.5
+  max_time: 1.0
+  max_steps: 300000
+output:
+  dir: output/oscillating_drop_2d
+  prefix: phase
+  plot_interval: 0
+  plot_time_interval: 0.01  # 101 frames including t=0 and t=1
