@@ -37,6 +37,8 @@
 #include "model/eos/idealgas.hpp"
 #include "model/euler_model.hpp"
 #include "model/ns_model.hpp"
+#include "model/sharp_interface_model.hpp"
+#include "model/two_phase_model.hpp"
 #include "time_integrator/explicit_euler.hpp"
 #include "time_integrator/ssprk3.hpp"
 
@@ -51,20 +53,34 @@ using MemorySpace = Kokkos::DefaultExecutionSpace::memory_space;
 //! the default zero-viscosity-overhead configuration; configuring CMake with
 //! HELIOSK_MODEL=navier_stokes selects the independent compressible
 //! Navier-Stokes model and its runtime transport coefficients.
+#if defined( HELIOSK_MODEL_SHARP_INTERFACE )
+using EOSType = model::SharpInterfaceEOS;
+using ModelType = model::SharpInterfaceModel;
+#elif defined( HELIOSK_MODEL_TWO_PHASE )
+using EOSType = model::TwoPhaseEOS;
+using ModelType = model::TwoPhaseModel;
+#else
 using EOSType = model::eos::IdealGas;
 #ifdef HELIOSK_MODEL_NAVIER_STOKES
 using ModelType = model::NSModel<EOSType>;
 #else
 using ModelType = model::EulerModel<EOSType>;
 #endif
+#endif
 using EOSParams = ModelType::Params;
 
 //! Acoustic closure, wave-speed estimate, and Riemann solver.
 using SoundSpeedType = hydro::Adiabatic<ModelType>;
+#if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
+    defined( HELIOSK_MODEL_SHARP_INTERFACE )
+using WaveSpeedType = riemann::RoeAverage<ModelType, SoundSpeedType>;
+using RiemannType = riemann::HLLC<ModelType, WaveSpeedType>;
+#else
 using WaveSpeedType = riemann::PVRS<ModelType, SoundSpeedType>;
 // using WaveSpeedType = riemann::RoeAverage<ModelType, SoundSpeedType>;
 using RiemannType =
     riemann::HLLC<ModelType, WaveSpeedType, riemann::LowMachOn<0.1>>;
+#endif
 // using RiemannType = riemann::HLLE<ModelType, WaveSpeedType>;
 // using RiemannType = riemann::HLL<ModelType, WaveSpeedType>;
 // Low-Mach dissipation correction (HLLC-LM, Fleischmann et al. JCP 2020):
@@ -80,7 +96,12 @@ using RiemannType =
 //! Cell-to-face spatial reconstruction scheme.
 // using ReconstructorType = hydro::Weno5JS;
 // using ReconstructorType = hydro::Weno5Z;
+#if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
+    defined( HELIOSK_MODEL_SHARP_INTERFACE )
+using ReconstructorType = hydro::Weno1;
+#else
 using ReconstructorType = hydro::Weno7JS;
+#endif
 // using ReconstructorType = hydro::Weno7Z;
 // using ReconstructorType = hydro::Weno9JS;
 // using ReconstructorType = hydro::Weno3Z;

@@ -8,12 +8,19 @@ Correctness baseline: macOS CPU builds are the trusted reference.
 
 ## Environment
 
-**Never run computation on this local machine** (user rule, 2026-12): the local machine is a weak 2-core/4-thread box for code editing and git operations only. All compilation, unit-test runs, and solver jobs must run on the remote cluster (`zqshi2023@10.0.45.7`, repo at `~/xinxiangsama/HeliosK`). Sync sources there with rsync and build/test over SSH instead of running local builds.
+**Never run computation on this local machine** (user rule, 2026-12): the local machine is a weak 2-core/4-thread box for code editing and git operations only. Edit and manage Git locally; all compilation, unit-test runs, and solver jobs must run on the remote cluster (`jlwang2026@10.0.45.7`, repo at `~/HeliosK`; account corrected by the user on 2026-12-09). Sync sources there with rsync and build/test over SSH instead of running local builds. This account's `hpc` environment is at `~/micromamba/envs/hpc`.
 
 Use the conda `hpc` environment for all builds and tests:
 
 ```bash
 conda activate hpc
+```
+
+On the new `jlwang2026` account, initialize the shell explicitly if needed:
+
+```bash
+source ~/micromamba/envs/hpc/etc/profile.d/conda.sh
+conda activate ~/micromamba/envs/hpc
 ```
 
 The environment provides the conda-forge GCC toolchain, CMake, Ninja, OpenMPI, and Catch2. Use the conda OpenMPI in this environment; do not mix it with the system Intel MPI wrappers.

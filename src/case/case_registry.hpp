@@ -14,6 +14,7 @@
 #include "case/riemann2d.hpp"
 #include "case/sod.hpp"
 #include "case/taylor_green_vortex.hpp"
+#include "case/two_phase_droplet.hpp"
 
 namespace heliosk
 {
@@ -55,15 +56,27 @@ inline bool isKnownCase( std::string_view name )
            key == "lid_driven_cavity" || key == "cavity" || key == "ldc" ||
            key == "taylor_green_vortex" || key == "taylor_green" ||
            key == "tgv" || key == "laser_linear_ramp" ||
-           key == "laser_ablation" || key == "laser_droplet";
+           key == "laser_ablation" || key == "laser_droplet" ||
+           key == "two_phase_droplet";
 }
 
 template <class M, class MeshType, class FieldType>
 void initializeCaseByName( std::string_view name, const MeshType& mesh,
                            FieldType& state, const typename M::Params& params,
-                           const laser::LaserConfig& laser_cfg = {} )
+                           const laser::LaserConfig& laser_cfg = {},
+                           const TwoPhaseDropletConfig& two_phase_cfg = {} )
 {
     const std::string key = normalizeCaseName( name );
+    if constexpr (
+        requires { M::has_level_set; } || requires { M::has_sharp_interface; } )
+    {
+        if ( key != "two_phase_droplet" )
+            throw std::invalid_argument(
+                "two_phase build requires case: two_phase_droplet" );
+        initializeCase( mesh, state, params,
+                        TwoPhaseDroplet<M>{ two_phase_cfg } );
+        return;
+    }
     if constexpr ( model::UsesEulerFlux<M>::value )
     {
         if ( key == "laser_droplet" )

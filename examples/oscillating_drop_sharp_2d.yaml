@@ -1,0 +1,45 @@
+# ALPACA quarter-drop conditions using a sharp Ghost Fluid interface.
+# Separate stiffened-gas liquid and ideal-gas states; no mixture EOS/CSF.
+case: two_phase_droplet
+mesh:
+  low: [0.0, 0.0]
+  high: [1.0, 1.0]
+  ncells: [128, 128]
+  periodic: [false, false]
+boundary:
+  lo: [symmetry, symmetry]
+  hi: [zero_gradient, zero_gradient]
+amr:
+  enable: false
+  block_cells: [16, 16]
+multiphase:
+  method: sharp_interface_level_set
+  surface_tension: 200.0
+  capillary_cfl: 0.5
+  reinitialization_interval: 50
+  reinitialization_steps: 4
+  reinitialization_cfl: 0.3
+  liquid:
+    gamma: 7.15
+    pressure_offset: 89500.0
+  gas:
+    gamma: 1.4
+    pressure_offset: 0.0
+  droplet:
+    center: [0.0, 0.0]
+    radius: 0.4
+    liquid_density: 100.0
+    gas_density: 5.0
+    pressure: 10000.0  # p_liquid = p_gas + sigma/R = 10500
+    strain_rate: 2.5
+laser:
+  enabled: false
+time:
+  cfl: 0.4
+  max_time: 1.0
+  max_steps: 300000
+output:
+  dir: output/oscillating_drop_sharp_2d
+  prefix: phase
+  plot_interval: 0
+  plot_time_interval: 0.01

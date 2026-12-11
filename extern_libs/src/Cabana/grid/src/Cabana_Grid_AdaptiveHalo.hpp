@@ -80,7 +80,11 @@ struct DevicePatchTask
 };
 
 //! Compile-time cap on components per cell for register-resident temporaries.
-inline constexpr int device_halo_max_comp = 8;
+#ifndef CABANA_GRID_ADAPTIVE_MAX_COMPONENTS
+#define CABANA_GRID_ADAPTIVE_MAX_COMPONENTS 8
+#endif
+inline constexpr int device_halo_max_comp = CABANA_GRID_ADAPTIVE_MAX_COMPONENTS;
+static_assert( device_halo_max_comp > 0 );
 
 //! Geometry/context constants shared by all pack/unpack device kernels.
 struct DeviceHaloCtx
@@ -534,32 +538,30 @@ struct DeviceFluxPackFunctor
         const int nsub = rx * ry * rz;
         const Scalar inv_nsub = Scalar( 1 ) / static_cast<Scalar>( nsub );
 
-        Scalar acc[device_halo_max_comp];
-        for ( int m = 0; m < ncomp; ++m )
-            acc[m] = Scalar( 0 );
-
         const FaceView& fv = fviews[t.dir];
         const int fb = t.fine_local_id;
-        if constexpr ( NSD == 3 )
-        {
-            for ( int oz = 0; oz < rz; ++oz )
-                for ( int oy = 0; oy < ry; ++oy )
-                    for ( int ox = 0; ox < rx; ++ox )
-                        for ( int m = 0; m < ncomp; ++m )
-                            acc[m] += fv( fb, fi0 + ox, fj0 + oy, fk0 + oz, m );
-        }
-        else
-        {
-            for ( int oy = 0; oy < ry; ++oy )
-                for ( int ox = 0; ox < rx; ++ox )
-                    for ( int m = 0; m < ncomp; ++m )
-                        acc[m] += fv( fb, fi0 + ox, fj0 + oy, m );
-        }
-
         Scalar* out = ( ti < num_local ) ? local_out : send_out;
         const long base = t.data_offset + ( w - t.cell_offset ) * ncomp;
+        // One scalar accumulation per component avoids the halo state's
+        // register-array cap. Face fluxes may include extra capillary fields.
         for ( int m = 0; m < ncomp; ++m )
-            out[base + m] = acc[m] * inv_nsub;
+        {
+            Scalar acc = Scalar( 0 );
+            if constexpr ( NSD == 3 )
+            {
+                for ( int oz = 0; oz < rz; ++oz )
+                    for ( int oy = 0; oy < ry; ++oy )
+                        for ( int ox = 0; ox < rx; ++ox )
+                            acc += fv( fb, fi0 + ox, fj0 + oy, fk0 + oz, m );
+            }
+            else
+            {
+                for ( int oy = 0; oy < ry; ++oy )
+                    for ( int ox = 0; ox < rx; ++ox )
+                        acc += fv( fb, fi0 + ox, fj0 + oy, m );
+            }
+            out[base + m] = acc * inv_nsub;
+        }
     }
 };
 
@@ -2017,13 +2019,6 @@ class AdaptiveFluxSync
              _recv_tasks.empty() )
         {
             return;
-        }
-
-        if ( _num_comp > Impl::device_halo_max_comp )
-        {
-            throw std::runtime_error(
-                "Cabana::Grid::AdaptiveFluxSync: num_comp exceeds device "
-                "register cap" );
         }
 
         const std::size_t nlocal = _local_tasks.size();
