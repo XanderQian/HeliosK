@@ -21,15 +21,16 @@ namespace laser
 {
 using DiagnosticView =
     Kokkos::View<Scalar***, Kokkos::LayoutRight, MemorySpace>;
-inline constexpr int num_diagnostics = 5;
+inline constexpr int num_diagnostics = 6;
 inline const std::array<std::string, num_diagnostics> diagnostic_names{
-    "laser_depo", "laser_energy_density", "ne", "Te", "ne_over_nc" };
+    "laser_depo", "laser_energy_density", "ne", "Te", "ne_over_nc", "Z_eff" };
 
 struct PowerAudit
 {
     Scalar input = 0.0;
     Scalar deposited = 0.0;
-    Scalar escaped = 0.0;
+    Scalar escaped =
+        0.0; //!< Includes light reflected by an opaque metal surface.
     Scalar cutoff = 0.0;
     Scalar missed = 0.0;
     Scalar relative_error = 0.0;

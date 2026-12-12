@@ -6,6 +6,7 @@
 
 #include "amr/amr_config.hpp"
 #include "boundary/boundary_set.hpp"
+#include "case/two_phase_droplet.hpp"
 #include "config.hpp"
 #include "ibm/ibm_config.hpp"
 #include "io/io_config.hpp"
@@ -52,6 +53,7 @@ struct SimulationInput
     amr::AmrConfig amr{};
     ibm::IbmConfig ibm{};
     laser::LaserConfig laser{};
+    cases::TwoPhaseDropletConfig two_phase{};
 
     SimulationInput()
     {

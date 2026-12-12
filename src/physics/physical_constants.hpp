@@ -2,7 +2,7 @@
 #define HELIOSK_PHYSICS_PHYSICAL_CONSTANTS_HPP
 
 /*! \file physical_constants.hpp
-    \brief SI constants used by the fully ionized, single-temperature plasma. */
+    \brief SI constants used by material, ionization and laser models. */
 namespace heliosk
 {
 namespace physics

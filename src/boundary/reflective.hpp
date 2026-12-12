@@ -79,7 +79,14 @@ void fillReflective( FieldType& field, const int dir, const int side,
                 for ( int c = 0; c < ncons; ++c )
                 {
                     Scalar v = view( b, src[0], src[1], src[2], c );
-                    if ( c == CIdx::rhou + dir )
+                    if constexpr ( requires {
+                                       Model::isNormalMomentum( c, dir );
+                                   } )
+                    {
+                        if ( Model::isNormalMomentum( c, dir ) )
+                            v = -v;
+                    }
+                    else if ( c == CIdx::rhou + dir )
                         v = -v;
                     view( b, i, j, k, c ) = v;
                 }
@@ -105,7 +112,14 @@ void fillReflective( FieldType& field, const int dir, const int side,
                 for ( int c = 0; c < ncons; ++c )
                 {
                     Scalar v = view( b, src[0], src[1], c );
-                    if ( c == CIdx::rhou + dir )
+                    if constexpr ( requires {
+                                       Model::isNormalMomentum( c, dir );
+                                   } )
+                    {
+                        if ( Model::isNormalMomentum( c, dir ) )
+                            v = -v;
+                    }
+                    else if ( c == CIdx::rhou + dir )
                         v = -v;
                     view( b, i, j, c ) = v;
                 }

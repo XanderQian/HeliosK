@@ -1,0 +1,41 @@
+# Numerical transport validation; material constants are not calibrated for tin.
+case: two_phase_droplet
+mesh:
+  low: [0.0, 0.0]
+  high: [1.0, 1.0]
+  ncells: [64, 64]
+  periodic: [true, true]
+amr:
+  enable: false
+  block_cells: [16, 16]
+multiphase:
+  method: conservative_level_set
+  interface_width: 0.015625
+  compression_speed: 0.1
+  liquid:
+    gamma: 4.4
+    pressure_offset: 6.0
+    heat_capacity: 1.0
+    atomic_mass_A: 118.71
+    ionization_Z: 0.0
+  gas:
+    gamma: 1.4
+    pressure_offset: 0.0
+    heat_capacity: 1.0
+    atomic_mass_A: 28.97
+    ionization_Z: 0.0
+  droplet:
+    center: [0.35, 0.5]
+    radius: 0.15
+    liquid_density: 1000.0
+    gas_density: 1.0
+    pressure: 2.0
+    velocity: [0.5, 0.0]
+time:
+  cfl: 0.2
+  max_time: 0.3
+  max_steps: 10000
+output:
+  dir: output/two_phase_droplet_2d
+  prefix: phase
+  plot_interval: 20

@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <locale>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -61,6 +62,15 @@ inline std::string formatStepTag( const std::string& prefix, const int step,
 {
     std::ostringstream oss;
     oss << prefix << std::setw( digits ) << std::setfill( '0' ) << step;
+    return oss.str();
+}
+
+inline std::string formatTimeTag( const std::string& prefix, const double time,
+                                  const int digits )
+{
+    std::ostringstream oss;
+    oss.imbue( std::locale::classic() );
+    oss << prefix << "_t" << std::fixed << std::setprecision( digits ) << time;
     return oss.str();
 }
 
@@ -213,10 +223,36 @@ std::string writeSiloPlotfile(
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), dev_sampled );
 
     const std::string base_tag =
-        impl::formatStepTag( cfg.prefix, step, cfg.step_digits );
+        cfg.filename_by_time
+            ? impl::formatTimeTag( cfg.prefix, static_cast<double>( time ),
+                                   cfg.time_digits )
+            : impl::formatStepTag( cfg.prefix, step, cfg.step_digits );
     const std::filesystem::path out_dir( cfg.output_dir );
     const std::string root_filepath =
         ( out_dir / impl::groupRelativeFilename( base_tag, 0 ) ).string();
+
+    // The initial frame starts a new series. Later frames must have distinct
+    // time labels, even when the final step is close to a scheduled output.
+    int repeated_time_label = 0;
+    if ( cfg.filename_by_time && step != 0 && comm_rank == 0 )
+    {
+        std::ifstream manifest( out_dir / ( cfg.prefix + ".visit" ) );
+        const auto filename = impl::groupRelativeFilename( base_tag, 0 );
+        for ( std::string entry; std::getline( manifest, entry ); )
+            if ( entry == filename )
+            {
+                repeated_time_label = 1;
+                break;
+            }
+    }
+    if ( cfg.filename_by_time )
+    {
+        MPI_Bcast( &repeated_time_label, 1, MPI_INT, 0, comm );
+        if ( repeated_time_label )
+            throw std::runtime_error(
+                "Silo time filename already occurs in the current .visit "
+                "series; increase output.time_digits or change output.prefix" );
+    }
 
     // 2. Baton-passed per-block write via PMPIO.
     PMPIO_baton_t* baton =

@@ -21,7 +21,7 @@ namespace equation
   \file face_flux.hpp
   \brief Reusable face-centered flux storage with coarse-fine flux sync.
 */
-template <class CellFieldType>
+template <class CellFieldType, int NumExtra = 0>
 class FaceFlux
 {
   public:
@@ -31,7 +31,8 @@ class FaceFlux
     using mesh_type = typename CellFieldType::mesh_type;
 
     static constexpr std::size_t num_space_dim = CellFieldType::num_space_dim;
-    static constexpr int num_components = CellFieldType::num_components;
+    static constexpr int num_components =
+        CellFieldType::num_components + NumExtra;
 
     template <int Dir>
     using face_field_type =

@@ -2,6 +2,7 @@
 #define HELIOSK_LASER_PLASMA_STATE_HPP
 
 #include "laser/laser_config.hpp"
+#include "multiphase/level_set.hpp"
 #include "physics/physical_constants.hpp"
 #include <Kokkos_Core.hpp>
 #include <limits>
@@ -10,7 +11,7 @@
 #include <stdexcept>
 
 /*! \file plasma_state.hpp
-    \brief Fixed-ionization 1T material bridge and positive, limited cell
+    \brief Single-temperature material/propagation states and limited cell
    reconstruction. */
 namespace heliosk
 {
@@ -62,6 +63,11 @@ struct PlasmaField
 {
     using view_type = Kokkos::View<Scalar***, Kokkos::LayoutRight, Space>;
     view_type values;
+    //! Full material electron state for output; ray propagation may be
+    //! gas-only.
+    view_type material;
+    //! Liquid indicator and negative distance gradient for surface incidence.
+    view_type liquid;
     Kokkos::Array<int, 3> extent{ 0, 0, 1 };
     int ng = 0;
 
@@ -73,10 +79,9 @@ struct PlasmaField
 
 //! Hydro ghosts must already have been exchanged, including physical fills.
 template <class Model, class State, class Mesh>
-PlasmaField<typename State::memory_space>
-buildPlasmaField( const State& state, const Mesh& mesh,
-                  const typename Model::Params& eos,
-                  const PlasmaConfig& material )
+PlasmaField<typename State::memory_space> buildPlasmaField(
+    const State& state, const Mesh& mesh, const typename Model::Params& eos,
+    const PlasmaConfig& material, const MetalOptics& metal_optics = {} )
 {
     using space = typename State::memory_space;
     using exec = typename State::execution_space;
@@ -87,9 +92,16 @@ buildPlasmaField( const State& state, const Mesh& mesh,
     const int count = p.extent[0] * p.extent[1] * p.extent[2];
     p.values = typename PlasmaField<space>::view_type(
         "laser_plasma", mesh.numLocalBlocks(), count, 3 + 2 * Dim );
+    p.material = typename PlasmaField<space>::view_type(
+        "laser_material", mesh.numLocalBlocks(), count, 3 );
+    p.liquid = typename PlasmaField<space>::view_type(
+        "laser_liquid", mesh.numLocalBlocks(), count, 1 + Dim );
     Kokkos::deep_copy( p.values, 0.0 );
+    Kokkos::deep_copy( p.liquid, 0.0 );
     const auto u = state.view();
     const auto v = p.values;
+    const auto full = p.material;
+    const auto liquid = p.liquid;
     const auto extent = p.extent;
     Kokkos::View<int, space> invalid( "laser_invalid_plasma" );
     Kokkos::deep_copy( invalid, 0 );
@@ -110,7 +122,38 @@ buildPlasmaField( const State& state, const Mesh& mesh,
             if ( !Kokkos::isfinite( rho ) || !Kokkos::isfinite( pressure ) ||
                  rho < 0.0 || pressure < 0.0 )
                 Kokkos::atomic_add( &invalid(), 1 );
-            const auto s = plasmaState( rho, pressure, material );
+            auto s = plasmaState( rho, pressure, material );
+            if constexpr ( requires {
+                               Model::electronState(
+                                   conserved, prim, eos, s.electron_density,
+                                   s.electron_temperature, s.effective_charge );
+                           } )
+            {
+                Model::electronState( conserved, prim, eos, s.electron_density,
+                                      s.electron_temperature,
+                                      s.effective_charge );
+                s.electron_temperature = Kokkos::fmax(
+                    s.electron_temperature, material.temperature_floor );
+            }
+            full( b, n, 0 ) = s.electron_density;
+            full( b, n, 1 ) = s.electron_temperature;
+            full( b, n, 2 ) = s.effective_charge;
+            if constexpr ( requires { Model::has_level_set; } )
+            {
+                liquid( b, n, 0 ) = Kokkos::fmin(
+                    1.0, Kokkos::fmax( 0.0, prim[Model::PIdx::alpha] ) );
+                if ( metal_optics.enabled )
+                {
+                    // Diffuse liquid tails are not a physical plasma corona.
+                    // Condensed material is handled at alpha=1/2; only the
+                    // gas contributes to propagation outside that surface.
+                    Model::electronState(
+                        conserved, prim, eos, s.electron_density,
+                        s.electron_temperature, s.effective_charge, false );
+                    s.electron_temperature = Kokkos::fmax(
+                        s.electron_temperature, material.temperature_floor );
+                }
+            }
             v( b, n, 0 ) = s.electron_density;
             v( b, n, 1 ) = s.electron_temperature;
             v( b, n, 2 ) = s.effective_charge;
@@ -184,6 +227,18 @@ buildPlasmaField( const State& state, const Mesh& mesh,
             const int coord[3] = { n % extent[0], ( n / extent[0] ) % extent[1],
                                    n / ( extent[0] * extent[1] ) };
             const int stride[3] = { 1, extent[0], extent[0] * extent[1] };
+            if constexpr ( requires { Model::has_level_set; } )
+                if ( metal_optics.enabled )
+                    for ( std::size_t d = 0; d < Dim; ++d )
+                        if ( coord[d] > 0 && coord[d] + 1 < extent[d] )
+                            liquid( b, n, 1 + d ) =
+                                ( multiphase::levelSetDistance(
+                                      liquid( b, n - stride[d], 0 ),
+                                      eos.interface_width ) -
+                                  multiphase::levelSetDistance(
+                                      liquid( b, n + stride[d], 0 ),
+                                      eos.interface_width ) ) /
+                                ( 2.0 * dx( b, d ) );
             for ( int f = 0; f < 2; ++f )
             {
                 Scalar slope[Dim], excursion = 0.0;

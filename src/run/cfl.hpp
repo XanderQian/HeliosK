@@ -14,6 +14,7 @@
 
 #include "ibm/cut_cell_mesh.hpp"
 #include "model/model.hpp"
+#include "physics/physical_constants.hpp"
 #include "types.hpp"
 
 namespace heliosk
@@ -31,6 +32,8 @@ namespace run
   Global stable step:
       dt = cfl / max_{b,i} sigma   (reduced across Kokkos threads and MPI
   ranks).
+  Two-phase rates also include conservative interface regularization and,
+  when enabled, an independent capillary_cfl*sqrt(rho*h^3/(8*pi*sigma)) bound.
 */
 template <model::PhysicalModel M, class S>
 struct HyperbolicCFL
@@ -42,12 +45,41 @@ struct HyperbolicCFL
     template <std::size_t NSD>
     KOKKOS_INLINE_FUNCTION static Scalar
     inverseDt( const Scalar* P, const Kokkos::Array<Scalar, NSD>& inv_dx,
-               const Params& params ) noexcept
+               const Params& params, Scalar cfl = 1.0 ) noexcept
     {
-        const Scalar c = S::evaluate( P, params );
+        Scalar c = S::evaluate( P, params );
+        if constexpr ( requires { M::frozenSoundSpeedSquared( P, params ); } )
+            c = Kokkos::fmax(
+                c, Kokkos::sqrt( M::frozenSoundSpeedSquared( P, params ) ) );
         Scalar rate = 0.0;
         for ( std::size_t d = 0; d < NSD; ++d )
+        {
             rate += ( Kokkos::fabs( P[M::PIdx::u + d] ) + c ) * inv_dx[d];
+            if constexpr ( requires { M::has_level_set; } )
+                rate += params.compression_speed *
+                        ( 2.0 * inv_dx[d] + 2.0 * params.interface_width *
+                                                inv_dx[d] * inv_dx[d] );
+        }
+        if constexpr (
+            requires { M::has_level_set; } ||
+            requires { M::has_sharp_interface; } )
+        {
+            if ( params.surface_tension > 0.0 )
+            {
+                Scalar max_inv_dx = inv_dx[0];
+                for ( std::size_t d = 1; d < NSD; ++d )
+                    max_inv_dx = Kokkos::fmax( max_inv_dx, inv_dx[d] );
+                const Scalar h = 1.0 / max_inv_dx;
+                // ALPACA's explicit capillary scaling uses 8*pi*sigma/rho.
+                // Reducing over all mixture cells includes the light phase.
+                const Scalar dt_capillary =
+                    params.capillary_cfl *
+                    Kokkos::sqrt(
+                        M::getDensity( P ) * h * h * h /
+                        ( 8.0 * physics::pi * params.surface_tension ) );
+                rate = Kokkos::fmax( rate, cfl / dt_capillary );
+            }
+        }
         return rate;
     }
 
@@ -119,7 +151,7 @@ struct HyperbolicCFL
                         Kokkos::Array<Scalar, 3> block_inv_dx = {
                             inv_dx( b, 0 ), inv_dx( b, 1 ), inv_dx( b, 2 ) };
                         const Scalar r =
-                            inverseDt<3>( P, block_inv_dx, params );
+                            inverseDt<3>( P, block_inv_dx, params, cfl );
                         if ( r > max_rate )
                             max_rate = r;
                     },
@@ -147,7 +179,7 @@ struct HyperbolicCFL
                         Kokkos::Array<Scalar, 2> block_inv_dx = {
                             inv_dx( b, 0 ), inv_dx( b, 1 ) };
                         const Scalar r =
-                            inverseDt<2>( P, block_inv_dx, params );
+                            inverseDt<2>( P, block_inv_dx, params, cfl );
                         if ( r > max_rate )
                             max_rate = r;
                     },

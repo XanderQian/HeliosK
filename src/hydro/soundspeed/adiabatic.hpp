@@ -5,8 +5,8 @@
 
 #include <Kokkos_Core.hpp>
 
-#include "types.hpp"
 #include "soundspeed.hpp"
+#include "types.hpp"
 
 namespace heliosk
 {
@@ -28,8 +28,11 @@ class Adiabatic : public SoundSpeed<Adiabatic<M>, M>
     KOKKOS_INLINE_FUNCTION static Scalar
     evaluate_impl( const Scalar* P, const typename M::Params& params ) noexcept
     {
-        return Kokkos::sqrt( M::EOSType::soundSpeedSquared(
-            M::getDensity( P ), P[M::PIdx::p], params ) );
+        if constexpr ( requires { M::soundSpeedSquared( P, params ); } )
+            return Kokkos::sqrt( M::soundSpeedSquared( P, params ) );
+        else
+            return Kokkos::sqrt( M::EOSType::soundSpeedSquared(
+                M::getDensity( P ), P[M::PIdx::p], params ) );
     }
 };
 

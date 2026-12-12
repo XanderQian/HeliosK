@@ -1,0 +1,99 @@
+# SI liquid-tin/neutral-argon heating approximation with constant surface tension.
+# The liquid reference is rho=6980 kg/m^3, T=593 K, cv=210 J/kg/K, c=2471 m/s.
+# Stiffened-gas gamma/pinf are jointly fitted to that state in this code's EOS.
+# Thomas-Fermi supplies the local mean charge, not ionization kinetics/latent heat.
+# Reference Fresnel constants describe the cold metal; no vaporization model is added.
+# Laser parameters only: Qian et al., arXiv:2601.07486v1, section 5.4.
+# 1064 nm, 10 ns temporal FWHM, 115 um spot FWHM diameter, 7 mJ in 3D.
+# The 2D beam matches the central section of that circular Gaussian beam.
+# Only the y=8 um +/-8 um window lies in this domain; its energy is 7.4407895 J/m.
+# The 3 um radius is retained; the diffuse interface is refined by AMR.
+case: two_phase_droplet
+units: {system: SI}
+mesh:
+  low: [0.0, 0.0]
+  high: [1.6e-5, 1.6e-5]
+  ncells: [64, 64]
+  periodic: [false, false]
+boundary:
+  lo: [zero_gradient, zero_gradient]
+  hi: [zero_gradient, zero_gradient]
+amr:
+  enable: true
+  max_level: 1         # finest grid spacing 0.125 um on the 64x64 base mesh
+  block_cells: [8, 8]
+  regrid_interval: 20
+  refine_threshold: 0.2
+  derefine_threshold: 0.05
+  safety_zone: 1
+multiphase:
+  method: conservative_level_set
+  compressible_volume_fraction: true  # pressure-equilibrium phase-volume response
+  interface_width: 5.0e-7
+  compression_speed: 0.0
+  surface_tension: 0.55  # N/m; constant planar CSF model
+  capillary_cfl: 0.25
+  liquid:
+    gamma: 7.5200487803964435
+    pressure_offset: 5667251563.866927
+    heat_capacity: 210.0
+    atomic_mass_A: 118.71
+    atomic_number: 50
+    ionization_model: thomas_fermi
+  gas:
+    gamma: 1.6666666666666667
+    pressure_offset: 0.0
+    heat_capacity: 312.1982055200548
+    atomic_mass_A: 39.948
+    ionization_model: neutral  # ambient Ar; gas breakdown is outside this model
+  droplet:
+    center: [8.0e-6, 8.0e-6]
+    radius: 3.0e-6
+    liquid_density: 6980.0
+    gas_density: 1.6227671749620471  # Ar at 101325 Pa, 300 K
+    pressure: 101325.0  # ambient Pa; liquid adds a smooth sigma/R Laplace jump
+plasma: {model: ideal_1t, T_floor: 300.0}
+laser:
+  enabled: true
+  scheme: cell_avg
+  coupling: strang_midpoint
+  dt_heating_cfl: 0.2
+  metal_optics:
+    model: fresnel
+    wavelength: 1.064e-6
+    # Liquid-Sn reference n,k near 1.2 eV (~1033 nm), used near 1064 nm.
+    # R(normal)=0.841662; A(normal)=0.158338. Not a hot-plasma fit.
+    refractive_index: 3.92
+    extinction_coefficient: 8.65
+  pulses:
+    - id: 0
+      type: gaussian
+      start: 0.0
+      end: 3.397287201152076e-8    # finite support: center +/-4 sigma
+      center: 1.698643600576038e-8
+      sigma: 4.246609001440095e-9  # 10 ns / (2 sqrt(2 ln 2))
+      peak_power: 6.990597861911998e8  # W/m in the simulated transverse window
+  beams:
+    - id: 0
+      pulse_id: 0
+      wavelength: 1.064e-6
+      num_rays: 128   # one transverse sample per finest-level cell
+      grid_type: uniform_1d
+      profile: gaussian
+      lens_position: [-1.0e-6, 8.0e-6]
+      target_position: [8.0e-6, 8.0e-6]
+      # This aperture crops the larger physical beam to the 16 um domain.
+      # Equal lens/target apertures give a locally collimated section.
+      lens_semi_axes: [8.0e-6]
+      target_semi_axes: [8.0e-6]
+      decay_radii: [6.906453850522087e-5]  # 115 um / (2 sqrt(ln 2))
+  diagnostics:
+    summary_csv: output/tin_laser_2d/laser_summary.csv
+time:
+  cfl: 0.2
+  max_time: 4.0e-8     # 40 ns; pulse ends at 33.972872 ns, followed by ~6 ns evolution
+  max_steps: 200000    # safety limit; confirm that the run reaches max_time
+output:
+  dir: output/tin_laser_2d
+  prefix: phase
+  plot_interval: 100   # every 100 steps, plus the initial and final states

@@ -45,7 +45,12 @@ class Solver
     using field_type =
         field::Field<Scalar, Dim, ModelType::CIdx::ncons, Cabana::Grid::Cell,
                      LayoutType, MemorySpace>;
+#ifdef HELIOSK_MODEL_TWO_PHASE
+    // Contact velocity, capillary pressure and surface-tension curvature.
+    using face_flux_type = equation::FaceFlux<field_type, 3>;
+#else
     using face_flux_type = equation::FaceFlux<field_type>;
+#endif
     using boundary_set_type = boundary::BoundarySet<ModelType, Dim>;
 
     //! Construct directly from an existing mesh (programmatic / unit tests).
@@ -101,6 +106,7 @@ class Solver
 
     //! Evolve until t_end while writing plotfiles every io_cfg.plot_interval
     //! steps (plus step 0 and the final step when plot_interval > 0).
+    //! plot_time_interval additionally clips steps to physical output times.
     void evolve( Scalar t_end, Scalar cfl, const io::SiloConfig& io_cfg = {},
                  int max_steps = 1000000 );
 
