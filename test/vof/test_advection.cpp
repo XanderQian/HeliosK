@@ -1,0 +1,398 @@
+//---------------------------------------------------------------------------//
+/*!
+  \file test_advection.cpp
+  \brief Distributed geometric transport, stress divergence and explicit time
+  step.
+*/
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
+#include <vector>
+
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include "vof/advection.hpp"
+#include "vof/initial_condition.hpp"
+
+namespace heliosk
+{
+namespace vof
+{
+namespace advection_test
+{
+
+template <class F>
+void cells( const Mesh& mesh, F&& f )
+{
+    const auto low = mesh.blockLowCorners();
+    const auto h = mesh.blockCellSizes();
+    const int g = mesh.haloWidth();
+    const auto n = mesh.blockCells();
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+        for ( int i = g; i < g + n[0]; ++i )
+            for ( int j = g; j < g + n[1]; ++j )
+                for ( int k = g; k < g + n[2]; ++k )
+                {
+                    const Vector x = {
+                        low( b, 0 ) + h( b, 0 ) * ( i - g + 0.5 ),
+                        low( b, 1 ) + h( b, 1 ) * ( j - g + 0.5 ),
+                        low( b, 2 ) + h( b, 2 ) * ( k - g + 0.5 ) };
+                    f( b, i, j, k, x );
+                }
+}
+
+//! Place a coarse-fine interface at x = 1/2 and another at the periodic seam.
+inline void refineRightHalf( Mesh& mesh )
+{
+    using Flag = Cabana::Grid::RefineFlag;
+    std::vector<Flag> flags( mesh.numLocalBlocks(), Flag::Keep );
+    const auto low = mesh.blockLowCorners();
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+        if ( low( b, 0 ) >= 0.5 )
+            flags[b] = Flag::Refine;
+    mesh.adapt( flags, 0 );
+}
+
+} // namespace advection_test
+
+//---------------------------------------------------------------------------//
+TEST_CASE( "A translating sphere conserves phase volume, momentum and uniform "
+           "velocity across MPI blocks and a periodic seam",
+           "[vof][advection][mpi]" )
+{
+    Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 1, 1, 1 }, { 32, 32, 32 },
+               { true, true, true }, 4, 0, { 8, 8, 8 } );
+    const Liquid liquid{ 10000, 1, 0, 0, 0 };
+    InitialCondition drop;
+    drop.center = { 0.803, 0.52, 0.49 };
+    drop.radius = 0.1875;
+    drop.velocity = { 1, -0.5, 0.25 };
+    State state( "translating", mesh.localGrid() ),
+        previous( "old", mesh.localGrid() );
+    Faces<4> flux( mesh.localGrid() );
+    Faces<1> velocity( mesh.localGrid() );
+    const auto w = faceViews( velocity );
+    for ( int d = 0; d < 3; ++d )
+        Kokkos::deep_copy( w[d], drop.velocity[d] );
+    initialize( state, mesh, liquid, drop );
+    const Scalar h = mesh.cellSize( 0 );
+    const Scalar dt = 0.25 * h;
+    constexpr int steps =
+        12; // Two complete permutations of the six sweep orders.
+    for ( int step = 0; step < steps; ++step )
+        advect( state, previous, flux, velocity, mesh, liquid, dt, step );
+
+    const auto q = state.view();
+    Scalar integral[6]{}; // volume, three momenta, shape error, wrapped volume
+    Scalar error[2]{};
+    advection_test::cells(
+        mesh,
+        [&]( int b, int i, int j, int k, Vector x )
+        {
+            const Scalar c = q( b, i, j, k, 0 );
+            const Scalar dv = h * h * h;
+            integral[0] += c * dv;
+            if ( x[0] < 0.125 )
+                integral[5] += c * dv;
+            error[0] = std::max( { error[0], -c, c - 1 } );
+            for ( int d = 0; d < 3; ++d )
+            {
+                const Scalar momentum = q( b, i, j, k, d + 1 );
+                integral[d + 1] += momentum * dv;
+                error[1] = std::max( error[1],
+                                     std::abs( momentum / liquid.density( c ) -
+                                               drop.velocity[d] ) );
+                x[d] -= drop.center[d] + steps * dt * drop.velocity[d];
+                x[d] = ( x[d] - std::round( x[d] ) ) / drop.radius;
+            }
+            const Scalar a = h / drop.radius;
+            const auto exact = droplet::liquidPortion( x, { a, a, a }, 0 );
+            integral[4] += std::abs( exact.fraction - c ) * dv;
+        } );
+    MPI_Allreduce( MPI_IN_PLACE, integral, 6, MPI_DOUBLE, MPI_SUM,
+                   MPI_COMM_WORLD );
+    MPI_Allreduce( MPI_IN_PLACE, error, 2, MPI_DOUBLE, MPI_MAX,
+                   MPI_COMM_WORLD );
+    const Scalar volume = 4 * physics::pi * std::pow( drop.radius, 3 ) / 3;
+    REQUIRE( integral[0] == Catch::Approx( volume ).epsilon( 1.e-11 ) );
+    for ( int d = 0; d < 3; ++d )
+        REQUIRE( integral[d + 1] ==
+                 Catch::Approx( liquid.density( volume ) * drop.velocity[d] )
+                     .epsilon( 1.e-11 ) );
+    REQUIRE( integral[4] / volume < 0.15 );
+    REQUIRE( integral[5] / volume > 0.05 );
+    REQUIRE( error[0] == 0 );
+    REQUIRE( error[1] < 1.e-8 );
+}
+
+//---------------------------------------------------------------------------//
+TEST_CASE( "A pure phase carries steady shear and damps by the discrete "
+           "viscous Fourier factor",
+           "[vof][advection][viscosity][mpi]" )
+{
+    Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 1, 1, 1 }, { 16, 16, 16 },
+               { true, true, true }, 4, 0, { 8, 8, 8 } );
+    const Liquid liquid{ 10, 1, 0.5, 0.2, 0 };
+    State state( "shear", mesh.localGrid() ), old( "old", mesh.localGrid() );
+    Faces<4> flux( mesh.localGrid() );
+    Faces<1> velocity( mesh.localGrid() );
+    const auto q = state.view();
+    const auto w = faceViews( velocity );
+    Kokkos::deep_copy( w[1], Scalar( 0 ) );
+    Kokkos::deep_copy( w[2], Scalar( 0 ) );
+    const Scalar h = mesh.cellSize( 0 );
+    const Scalar dt = h * h / ( 12 * 0.2 );
+    for ( Scalar c : { 0., 1. } )
+    {
+        const Scalar rho = liquid.density( c );
+        const Scalar nu = liquid.viscosity( c ) / rho;
+        Kokkos::deep_copy( q, Scalar( 0 ) );
+        advection_test::cells( mesh,
+                               [&]( int b, int i, int j, int k, Vector x )
+                               {
+                                   const Scalar ux =
+                                       std::sin( 2 * physics::pi * x[1] );
+                                   q( b, i, j, k, 0 ) = c;
+                                   q( b, i, j, k, 1 ) = rho * ux;
+                                   w[0]( b, i, j, k, 0 ) = ux;
+                                   w[0]( b, i + 1, j, k, 0 ) = ux;
+                               } );
+        REQUIRE( stableStep( mesh, velocity, liquid, 0.5, 1 ) ==
+                 Catch::Approx( dt ) );
+        advect( state, old, flux, velocity, mesh, liquid, dt, 0 );
+        diffuse( state, flux, mesh, liquid, dt );
+        const Scalar factor =
+            1 - 4 * nu * dt / ( h * h ) *
+                    std::pow( std::sin( physics::pi * h ), 2 );
+        Scalar error = 0;
+        advection_test::cells(
+            mesh,
+            [&]( int b, int i, int j, int k, Vector x )
+            {
+                const Scalar exact =
+                    rho * factor * std::sin( 2 * physics::pi * x[1] );
+                error = std::max( { error, std::abs( q( b, i, j, k, 0 ) - c ),
+                                    std::abs( q( b, i, j, k, 1 ) - exact ),
+                                    std::abs( q( b, i, j, k, 2 ) ),
+                                    std::abs( q( b, i, j, k, 3 ) ) } );
+            } );
+        MPI_Allreduce( MPI_IN_PLACE, &error, 1, MPI_DOUBLE, MPI_MAX,
+                       MPI_COMM_WORLD );
+        REQUIRE( error < 1.e-12 );
+    }
+}
+
+//---------------------------------------------------------------------------//
+TEST_CASE( "The finest blocks constrain the global transport and capillary "
+           "time steps",
+           "[vof][advection][mpi]" )
+{
+    Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 1, 1, 1 }, { 16, 16, 16 },
+               { true, true, true }, 4, 1, { 8, 8, 8 } );
+    {
+        Faces<1> rest( mesh.localGrid() );
+        Faces<4> flux( mesh.localGrid() );
+        const auto faces = faceViews( rest );
+        for ( int d = 0; d < 3; ++d )
+            Kokkos::deep_copy( faces[d], Scalar( 0 ) );
+        const Liquid viscous{ 10, 1, 10, 0, 0 };
+        REQUIRE( stableStep( mesh, rest, viscous, 0.4, 1, &flux ) ==
+                 Catch::Approx( 1. / ( 16 * 16 * 12 ) ) );
+    }
+    std::vector<Cabana::Grid::RefineFlag> flags(
+        mesh.numLocalBlocks(), Cabana::Grid::RefineFlag::Keep );
+    if ( mesh.globalGrid()->localBeginGid() == 0 && !flags.empty() )
+        flags[0] = Cabana::Grid::RefineFlag::Refine;
+    mesh.adapt( flags, 0 );
+    Faces<1> velocity( mesh.localGrid() );
+    const auto w = faceViews( velocity );
+    Liquid liquid{ 10, 1, 0, 0, 0 };
+    for ( int d = 0; d < 3; ++d )
+        Kokkos::deep_copy( w[d], Scalar( 0 ) );
+    const Scalar h = 1. / 32;
+    const Scalar cfl = 0.4;
+    REQUIRE( stableStep( mesh, velocity, liquid, cfl, 2 ) == 2 );
+    Kokkos::deep_copy( w[0], Scalar( 2 ) );
+    Kokkos::deep_copy( w[1], Scalar( -1 ) );
+    Kokkos::deep_copy( w[2], Scalar( 0.5 ) );
+    const Scalar transport = cfl * h / 3.5;
+    REQUIRE( stableStep( mesh, velocity, liquid, cfl, 2 ) ==
+             Catch::Approx( transport ) );
+    REQUIRE( stableStep( mesh, velocity, liquid, cfl, transport / 2 ) ==
+             transport / 2 );
+    liquid.sigma = 100;
+    const Scalar capillary =
+        0.5 * std::sqrt( 11 * h * h * h / ( 2 * physics::pi * liquid.sigma ) );
+    REQUIRE( stableStep( mesh, velocity, liquid, cfl, 2 ) ==
+             Catch::Approx( capillary ) );
+}
+
+//---------------------------------------------------------------------------//
+TEST_CASE( "Fine ghosts split a mixed parent PLIC up to block and wall corners",
+           "[vof][advection][amr][mpi]" )
+{
+    Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 1, 1, 1 }, { 16, 16, 16 },
+               { false, false, false }, 4, 1, { 8, 8, 8 } );
+    advection_test::refineRightHalf( mesh );
+    const Liquid liquid{ 10000, 1, 0, 0, 0 };
+    State state( "plane", mesh.localGrid() );
+    const auto q = state.view();
+    const auto h = mesh.blockCellSizes();
+    const auto low = mesh.blockLowCorners();
+    const int g = mesh.haloWidth();
+    const auto n = mesh.blockCells();
+    Kokkos::deep_copy( q, std::numeric_limits<Scalar>::quiet_NaN() );
+    // The final coarse cell has C = 3/4. Its two x halves have C = 1
+    // and C = 1/2. Tangential symmetry walls leave the x velocity intact.
+    const Scalar cut = 0.5 - 0.25 / 16;
+    advection_test::cells( mesh,
+                           [&]( int b, int i, int j, int k, Vector x )
+                           {
+                               const Scalar c = std::clamp(
+                                   0.5 + ( cut - x[0] ) / h( b, 0 ), 0., 1. );
+                               q( b, i, j, k, 0 ) = c;
+                               q( b, i, j, k, 1 ) = liquid.density( c );
+                               q( b, i, j, k, 2 ) = q( b, i, j, k, 3 ) = 0;
+                           } );
+    fillBoundary( state, mesh, true, PhaseTransfer{ liquid } );
+    int count = 0;
+    Scalar error = 0;
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+        if ( low( b, 0 ) == 0.5 )
+            for ( int i = g - 2; i < g; ++i )
+                for ( int j = 0; j < n[1] + 2 * g; ++j )
+                    for ( int k = 0; k < n[2] + 2 * g; ++k )
+                    {
+                        const Scalar exact = i == g - 2 ? 1 : 0.5;
+                        const Scalar c = q( b, i, j, k, 0 );
+                        const Scalar u =
+                            q( b, i, j, k, 1 ) / liquid.density( exact );
+                        if ( !std::isfinite( c + u ) )
+                            error = 1;
+                        error = std::max( { error, std::abs( c - exact ),
+                                            std::abs( u - 1 ) } );
+                        ++count;
+                    }
+    MPI_Allreduce( MPI_IN_PLACE, &count, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD );
+    MPI_Allreduce( MPI_IN_PLACE, &error, 1, MPI_DOUBLE, MPI_MAX,
+                   MPI_COMM_WORLD );
+    REQUIRE( count == 16 * 2 * ( n[1] + 2 * g ) * ( n[2] + 2 * g ) );
+    REQUIRE( error < 1.e-13 );
+}
+
+//---------------------------------------------------------------------------//
+TEST_CASE( "An oblique liquid sheet crosses mixed coarse-fine faces in both "
+           "directions",
+           "[vof][advection][amr][mpi]" )
+{
+    Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 1, 1, 1 }, { 16, 16, 16 },
+               { true, true, true }, 4, 1, { 8, 8, 8 } );
+    advection_test::refineRightHalf( mesh );
+    const Liquid liquid{ 10000, 1, 0, 0, 0 };
+    State state( "sheet", mesh.localGrid() ), old( "old", mesh.localGrid() );
+    Faces<4> flux( mesh.localGrid() );
+    Faces<1> velocity( mesh.localGrid() );
+    const auto w = faceViews( velocity );
+    const auto q = state.view();
+    const auto h = mesh.blockCellSizes();
+    constexpr int steps = 12;
+    constexpr Scalar width = 0.36;
+    // The two faces of the periodic sheet cannot intersect the same cell.
+    // Opposite normals give equal volumes in the centred cube.
+    const auto sheet = []( Vector x, Scalar dx )
+    {
+        const Scalar z = x[0] + x[1] + x[2] - 0.37;
+        const Scalar distance = std::abs( z - std::round( z ) );
+        const Plane plane{ { 1, 1, 1 }, ( 0.5 * width - distance ) / dx };
+        return fraction( plane, { -0.5, -0.5, -0.5 }, { 0.5, 0.5, 0.5 } );
+    };
+    for ( Scalar sign : { 1., -1. } )
+    {
+        const Vector u{ sign, -0.5 * sign, 0.25 * sign };
+        for ( int d = 0; d < 3; ++d )
+            Kokkos::deep_copy( w[d], u[d] );
+        advection_test::cells( mesh,
+                               [&]( int b, int i, int j, int k, Vector x )
+                               {
+                                   const Scalar c = sheet( x, h( b, 0 ) );
+                                   q( b, i, j, k, 0 ) = c;
+                                   for ( int d = 0; d < 3; ++d )
+                                       q( b, i, j, k, d + 1 ) =
+                                           liquid.density( c ) * u[d];
+                               } );
+        const Scalar dt = stableStep( mesh, velocity, liquid, 0.4, 1, &flux );
+        REQUIRE( dt == Catch::Approx( 0.4 / ( 32 * 1.75 ) ) );
+        for ( int step = 0; step < steps; ++step )
+            advect( state, old, flux, velocity, mesh, liquid, dt, step, true );
+
+        Scalar integral[5]{}; // Liquid volume, momenta and shape error.
+        Scalar error[2]{};    // Bounds and velocity.
+        advection_test::cells(
+            mesh,
+            [&]( int b, int i, int j, int k, Vector x )
+            {
+                const Scalar dx = h( b, 0 );
+                const Scalar dv = dx * dx * dx;
+                const Scalar c = q( b, i, j, k, 0 );
+                integral[0] += c * dv;
+                error[0] = std::max( { error[0], -c, c - 1 } );
+                for ( int d = 0; d < 3; ++d )
+                {
+                    const Scalar m = q( b, i, j, k, d + 1 );
+                    integral[d + 1] += m * dv;
+                    error[1] = std::max(
+                        error[1], std::abs( m / liquid.density( c ) - u[d] ) );
+                    x[d] -= steps * dt * u[d];
+                }
+                integral[4] += std::abs( c - sheet( x, dx ) ) * dv;
+            } );
+        MPI_Allreduce( MPI_IN_PLACE, integral, 5, MPI_DOUBLE, MPI_SUM,
+                       MPI_COMM_WORLD );
+        MPI_Allreduce( MPI_IN_PLACE, error, 2, MPI_DOUBLE, MPI_MAX,
+                       MPI_COMM_WORLD );
+        REQUIRE( integral[0] == Catch::Approx( width ).epsilon( 1.e-11 ) );
+        for ( int d = 0; d < 3; ++d )
+            REQUIRE( integral[d + 1] ==
+                     Catch::Approx( liquid.density( width ) * u[d] )
+                         .epsilon( 1.e-11 ) );
+        REQUIRE( integral[4] < 0.04 );
+        REQUIRE( error[0] == 0 );
+        REQUIRE( error[1] < 1.e-8 );
+    }
+}
+
+//---------------------------------------------------------------------------//
+TEST_CASE( "A zero net coarse face speed still admits subface inflow",
+           "[vof][advection][amr][mpi]" )
+{
+    Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 1, 1, 1 }, { 16, 16, 16 },
+               { true, true, true }, 4, 1, { 8, 8, 8 } );
+    advection_test::refineRightHalf( mesh );
+    const Liquid liquid{ 10000, 1, 0, 0, 0 };
+    Faces<4> flux( mesh.localGrid() );
+    Faces<1> velocity( mesh.localGrid() );
+    const auto w = faceViews( velocity );
+    const auto levels = mesh.blockLevels();
+    const int g = mesh.haloWidth();
+    Kokkos::deep_copy( w[2], Scalar( 0 ) );
+    advection_test::cells(
+        mesh,
+        [&]( int b, int i, int j, int k, Vector )
+        {
+            const Scalar ux = levels( b ) ? ( ( j - g ) % 2 ? 0.5 : -0.5 ) : 0;
+            const Scalar uy = levels( b ) ? 0 : 1;
+            w[0]( b, i, j, k, 0 ) = w[0]( b, i + 1, j, k, 0 ) = ux;
+            w[1]( b, i, j, k, 0 ) = w[1]( b, i, j + 1, k, 0 ) = uy;
+        } );
+    // The coarse cell receives a full y flux plus 1/2 on half its x face.
+    const Scalar dt = 0.4 / 16;
+    REQUIRE( stableStep( mesh, velocity, liquid, 0.4, 1 ) ==
+             Catch::Approx( dt ) );
+    REQUIRE( stableStep( mesh, velocity, liquid, 0.4, 1, &flux ) ==
+             Catch::Approx( dt / 1.25 ) );
+}
+
+} // namespace vof
+} // namespace heliosk

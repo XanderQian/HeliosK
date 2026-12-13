@@ -1,0 +1,39 @@
+# SI. Stationary off-centre tin sphere. Test pressure jump and parasitic flow.
+# No forcing. The initial pressure projection does not advance time.
+mesh:
+  low_corner:  [-1.28e-4, -1.28e-4, -1.28e-4]
+  high_corner: [ 1.28e-4,  1.28e-4,  1.28e-4]
+  num_cells: [32, 32, 32]
+  periodic: [false, false, false]
+amr:
+  enable: true
+  max_level: 1
+  block_cells: [8, 8, 8]
+  regrid_interval: 2
+phases:
+  rho_liquid: 7000.0
+  rho_gas: 0.7
+  mu_liquid: 1.8e-3
+  mu_gas: 1.8e-5
+  sigma: 0.54
+droplet:
+  center: [1.1e-6, -1.6e-6, 0.7e-6]
+  radius: 3.35e-5
+  velocity: [0, 0, 0]
+  propulsion: 0
+  width: 1.5
+  degree: 32
+  perturbation: 0
+  mode: 6
+time:
+  end: 4.0e-7
+  max_dt: 1.0e-8
+  max_steps: 600
+  cfl: 0.4
+projection:
+  tolerance: 1.0e-11
+  max_iterations: 1000
+output:
+  directory: tin_static
+  plot_interval: 20
+  fragments: true
