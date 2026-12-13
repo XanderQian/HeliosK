@@ -1,10 +1,12 @@
 #include <array>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include <Cabana_Grid.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include "mesh/mesh.hpp"
 #include "types.hpp"
 
 using Cabana::Grid::AdaptiveBlockId;
@@ -124,4 +126,115 @@ TEST_CASE( "GlobalGrid<AdaptiveMesh> enforces 2:1 balance across faces, edges, "
         REQUIRE( ggrid->checkBalanceInvariant() );
     }
     REQUIRE( ggrid->numGlobalLeaves() == 16 );
+}
+
+TEST_CASE(
+    "Checkpoint leaves retain global ids and rebuild distributed geometry",
+    "[amr][octree][restart]" )
+{
+    using Mesh = heliosk::mesh::Mesh<Scalar, Dim>;
+    std::array<Scalar, Dim> low{}, high{};
+    high.fill( 1 );
+    std::array<int, Dim> cells{}, blocks{};
+    cells.fill( 16 );
+    blocks.fill( 8 );
+    std::array<bool, Dim> periodic{};
+    periodic[0] = true;
+
+    // Build each copy on one rank and recover it on the full communicator.
+    Mesh source( MPI_COMM_SELF, low, high, cells, periodic, 3, 2, blocks );
+    for ( int pass = 0; pass < 2; ++pass )
+    {
+        std::vector<RefineFlag> flags( source.numLocalBlocks(),
+                                       RefineFlag::Keep );
+        flags.front() = RefineFlag::Refine;
+        REQUIRE( source.adapt( flags, 0 ) );
+    }
+    std::vector<AdaptiveBlockId<Dim>> leaves;
+    for ( int g = 0; g < source.numGlobalBlocks(); ++g )
+        leaves.push_back( source.globalGrid()->globalLeaf( g ) );
+
+    Mesh mesh( MPI_COMM_WORLD, low, high, cells, periodic, 3, 2, blocks );
+    auto roots = mesh.localGrid();
+    mesh.restoreLeaves( leaves );
+    const auto grid = mesh.globalGrid();
+    REQUIRE( grid->numGlobalLeaves() == source.numGlobalBlocks() );
+    REQUIRE( roots->globalGrid().numGlobalLeaves() == ( 1 << Dim ) );
+    REQUIRE( grid->checkBalanceInvariant() );
+    std::vector<RefineFlag> keep( mesh.numLocalBlocks(), RefineFlag::Keep );
+    REQUIRE_FALSE( mesh.adapt( keep, 0 ) );
+    const auto levels = mesh.blockLevels<Kokkos::HostSpace>();
+    const auto corners = mesh.blockLowCorners<Kokkos::HostSpace>();
+    const auto widths = mesh.blockCellSizes<Kokkos::HostSpace>();
+    const auto masks = mesh.physicalBoundaryMasks<Kokkos::HostSpace>();
+    REQUIRE( levels.extent_int( 0 ) == grid->numLocalLeaves() );
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+    {
+        const int g = grid->localBeginGid() + b;
+        const auto& blk = leaves[g];
+        REQUIRE( grid->localLeaf( b ) == blk );
+        REQUIRE( grid->findLeafGid( blk ) == g );
+        REQUIRE( grid->ownerRank( g ) == grid->commRank() );
+        REQUIRE( grid->globalToLocal( g ) == b );
+        REQUIRE( levels( b ) == blk.level );
+        for ( std::size_t d = 0; d < Dim; ++d )
+        {
+            REQUIRE( corners( b, d ) ==
+                     source.globalGrid()->blockLowCorner( blk )[d] );
+            REQUIRE( widths( b, d ) == source.cellSize( blk.level, d ) );
+            for ( int s = 0; s < 2; ++s )
+                REQUIRE( masks( b, 2 * d + s ) ==
+                         source.globalGrid()->isPhysicalBoundary( blk, d, s ) );
+        }
+    }
+}
+
+TEST_CASE(
+    "Checkpoint forests must tile the domain and respect periodic balance",
+    "[amr][octree][restart]" )
+{
+    std::array<Scalar, Dim> low{}, high{};
+    high.fill( 1 );
+    std::array<int, Dim> cells{}, blocks{};
+    cells.fill( 1 );
+    blocks.fill( 1 );
+    cells[0] = 24;
+    blocks[0] = 8;
+    std::array<bool, Dim> periodic{};
+    periodic[0] = true;
+    heliosk::mesh::Mesh<Scalar, Dim> mesh( MPI_COMM_WORLD, low, high, cells,
+                                           periodic, 3, 2, blocks );
+    using Forest = std::vector<AdaptiveBlockId<Dim>>;
+    const Forest valid{
+        { 1, { 0 } }, { 1, { 1 } }, { 0, { 1 } }, { 0, { 2 } } };
+    mesh.restoreLeaves( valid );
+    const auto original = mesh.localGrid();
+    auto reject = [&]( const Forest& leaves )
+    {
+        REQUIRE_THROWS_AS( mesh.restoreLeaves( leaves ), std::runtime_error );
+        REQUIRE( mesh.localGrid() == original );
+    };
+    reject( {} );
+    reject( { { 0, { 0 } }, { 0, { 1 } } } );
+    for ( const auto& bad : Forest{ { -1, { 0 } },
+                                    { 3, { 0 } },
+                                    { 1, { 6 } },
+                                    { 1, { 0, 1 } },
+                                    { 1, { 1 } } } )
+    {
+        auto corrupt = valid;
+        corrupt.front() = bad;
+        reject( corrupt );
+    }
+    auto reversed = valid;
+    std::swap( reversed[0], reversed[1] );
+    reject( reversed );
+    // Correct total volume but the first root overlaps its children.
+    reject( { { 0, { 0 } }, { 1, { 0 } }, { 1, { 1 } }, { 0, { 2 } } } );
+    // Only the periodic join from x = 0 to x = 1 violates 2:1 here.
+    reject( { { 2, { 0 } },
+              { 2, { 1 } },
+              { 1, { 1 } },
+              { 0, { 1 } },
+              { 0, { 2 } } } );
 }
