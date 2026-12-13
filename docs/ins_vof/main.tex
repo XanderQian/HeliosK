@@ -1,0 +1,656 @@
+% !TeX program = xelatex
+% 从本目录编译两遍 xelatex main.tex，或 latexmk -xelatex main.tex。
+\documentclass[UTF8,a4paper,12pt,fontset=fandol,scheme=plain]{ctexart}
+\usepackage[margin=23mm,top=24mm,bottom=24mm,headheight=15pt,headsep=8mm]{geometry}
+\usepackage{amsmath,amssymb,bm,booktabs,array,tabularx,enumitem}
+\usepackage{xcolor,tikz,fancyhdr}
+\usetikzlibrary{arrows.meta,calc}
+\usepackage[unicode,colorlinks,bookmarksnumbered]{hyperref}
+\definecolor{ink}{HTML}{142F44}
+\definecolor{sea}{HTML}{006D70}
+\definecolor{light}{HTML}{EAF4F3}
+\definecolor{muted}{HTML}{496479}
+\definecolor{warm}{HTML}{B45123}
+\hypersetup{pdftitle={HeliosK | 激光驱动锡滴展平、液丝生成与破碎},pdfauthor={HeliosK},linkcolor=sea,citecolor=sea,urlcolor=sea}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\small\color{ink}\sffamily\bfseries HeliosK\quad\textbar\quad INS / VOF}
+\fancyhead[R]{\small\color{muted}液锡自由界面动力学 \quad $\cdot$ \quad CPU / MPI}
+\fancyfoot[L]{\footnotesize\color{muted}设计基线 \texttt{ace8e01}\quad 2026 年 12 月}
+\fancyfoot[R]{\color{sea}\bfseries \thepage}
+\renewcommand\headrulewidth{0.3pt}
+\ctexset{section={format=\raggedright\color{ink}\sffamily\bfseries\LARGE,beforeskip=0pt,afterskip=13pt},
+subsection={format=\raggedright\color{sea}\sffamily\bfseries\large,beforeskip=11pt,afterskip=5pt}}
+\setlength\parindent{0pt}\setlength\parskip{4.5pt}
+\linespread{1.20}\setlength\emergencystretch{2em}
+\setlist{leftmargin=1.7em,nosep,itemsep=4pt,topsep=3pt}
+\setlist[enumerate]{label=\textcolor{sea}{\bfseries\arabic*.}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcolumntype{P}[1]{>{\raggedright\arraybackslash}p{#1}}
+\renewcommand{\arraystretch}{1.24}
+\newcommand{\secpage}[1]{\clearpage\section{#1}}
+\newcommand{\sub}[1]{\subsection*{#1}}
+\newcommand{\markbox}[1]{\par\medskip\begingroup\setlength\fboxsep{9pt}\noindent
+\colorbox{light}{\parbox{\dimexpr\linewidth-2\fboxsep}{\color{ink}#1}}\par\endgroup}
+\newcommand{\code}[1]{{\small\ttfamily\detokenize{#1}}}
+\newcommand{\dd}{\,\mathrm{d}}
+\newcommand{\uvec}{\bm u}
+\newcommand{\nvec}{\bm n}
+\newcommand{\qvec}{\bm q}
+\newcommand{\xvec}{\bm x}
+\newcommand{\We}{\mathrm{We}}
+\newcommand{\Rey}{\mathrm{Re}}
+\newcommand{\Oh}{\mathrm{Oh}}
+\newcommand{\um}{\,\mu\mathrm{m}}
+\newcommand{\us}{\,\mu\mathrm{s}}
+\newcommand{\ms}{\,\mathrm{m\,s^{-1}}}
+\newcommand{\Div}{\mathcal D}
+\newcommand{\Grad}{\mathcal G}
+\newcommand{\avg}[1]{\left\langle #1\right\rangle}
+\newcommand{\Hk}{\textsf{HeliosK}}
+\newcommand{\route}[2]{\textcolor{sea}{\textbf{#1}}\quad #2\par}
+\allowdisplaybreaks
+\raggedbottom
+\begin{document}
+\pdfbookmark[1]{研究判断}{start}
+{\color{sea}\sffamily\bfseries 数值方法设计与实验验证 \hfill 3D \enspace / \enspace BLOCK AMR}\par
+\vspace{5mm}
+{\color{ink}\bfseries\sffamily\fontsize{25}{34}\selectfont
+激光驱动锡滴的展平与破碎\par}
+{\color{muted}\large 面向 HeliosK 的不可压缩几何 VOF 求解器技术路线}\par
+\vspace{3mm}
+\begin{center}
+\begin{tikzpicture}[x=1cm,y=1cm,line join=round,>=Stealth]
+  \foreach \y in {-.30,0,.30}
+    \draw[warm,line width=.8pt,->] (-.55,\y)--(.11,\y);
+  \draw[ink,fill=light,thick] (1.01,0) circle(.82);
+  \draw[warm,very thick] (1.01,0) ++(125:.82) arc(125:235:.82);
+  \draw[sea,->,thick] (1.01,0)--(2.24,0);
+  \node[ink] at (1.02,-2.10) {\small 冲量驱动};
+  \begin{scope}[shift={(4.50,0)}]
+    \draw[ink,fill=light,thick] (0,0) ellipse(1.46 and .43);
+    \draw[sea,line width=2.5pt] (0,0) ellipse(1.46 and .43);
+    \draw[sea,thick,->] (0,.57)--(0,1.13);
+    \draw[sea,thick,->] (0,-.57)--(0,-1.13);
+    \node[ink] at (0,-2.10) {\small 液膜与厚边缘};
+  \end{scope}
+  \begin{scope}[shift={(8.48,0)}]
+    \draw[ink,fill=light,thick] plot[domain=0:360,samples=241,smooth cycle]
+       ({\x}:{1.18+.17*cos(11*\x)+.042*sin(5*\x)});
+    \draw[sea,thick] (0,0) circle(.94);
+    \node[ink] at (0,-2.10) {\small 周向起伏};
+  \end{scope}
+  \begin{scope}[shift={(12.60,0)}]
+    \foreach \a/\r in {8/1.62,49/1.22,75/1.42,110/1.55,161/1.23,195/1.60,224/1.28,257/1.55,299/1.21,326/1.44}{
+      \draw[sea,line width=3.2pt,line cap=round] (\a:.83)--(\a:\r);
+      \fill[sea] (\a:\r) circle(.107);
+    }
+    \draw[sea,fill=light,line width=2.6pt] (0,0) circle(.91);
+    \foreach \a/\r/\s in {49/1.59/.12,49/1.94/.043,76/1.8/.068,159/1.72/.10,194/1.97/.096,226/1.71/.07,298/1.46/.048,299/1.78/.13,327/1.87/.095}
+      \fill[warm] (\a:\r) circle(\s);
+    \node[ink] at (0,-2.10) {\small 液丝与脱落碎滴};
+  \end{scope}
+\end{tikzpicture}
+
+{\footnotesize\color{muted}机制示意。前两图为侧视和斜视，后两图沿光轴观察。形状与液丝数只用于说明测量对象。}
+\end{center}
+\markbox{\textbf{建议采用三维几何 VOF。} 用 PLIC 重构液相，用同一份扫掠体积输运质量与动量，用高度函数和离散平衡力处理表面张力，再在所有 AMR 叶单元上做一次复合压力投影。首版全层同步步进，每个 MPI 进程使用 Kokkos Serial。}
+\sub{先回答哪三个问题}
+\route{驱动}{用实测质心速度 $U$ 和初始展平速度 $V$ 约束压力冲量，预测液膜半径、弯曲方向与厚度。现有能量沉积结果没有提供液锡表面牵引力。}
+\route{失稳}{辨别液缘减速、毛细失稳和网格扰动各起多大作用。比较液缘周向模态、首次可见起伏和液丝数，保留完整 $2\pi$ 方位角。}
+\route{断裂}{把尖端夹断、长丝多点断裂和膜内穿孔分开。以有分辨率下限的脱落质量、时间与速度为主要结果，逐项验证其网格收敛性。}
+\sub{适用范围}
+基线是自由飞行熔融锡滴受纳秒预脉冲作用后，在低压环境中的惯性与毛细演化。若实验出现空腔、壳层或背面剥落，先用可压缩模型处理早期状态。初版验收见第~\ref{sec:implemented} 节。最新曲率、网格验证与液缘结论见第~\ref{sec:newcurvature}--\ref{sec:rimgrid} 节。
+
+{\small\color{muted}阅读路径\quad \hyperref[sec:why]{方法选择}\quad
+\hyperref[sec:force]{冲量初值}\quad \hyperref[sec:vof]{离散算法}\quad
+\hyperref[sec:amr]{AMR}\quad \hyperref[sec:budget]{算力边界}\quad
+\hyperref[sec:validate]{验收实验}\quad \hyperref[sec:papers]{文献索引}\quad \hyperref[sec:sections]{实算截面}}
+
+\secpage{为什么选几何 VOF}\label{sec:why}
+本问题最敏感的量是液缘向液丝供给的体积流率、颈部最小截面与断开瞬间的动量。整体质量守恒是必要条件，但只要薄膜提前一个时间段穿孔，供液就会中断，后续液丝的长度和碎滴速度都会改变。断缘实验直接显示了供液对破碎的影响~\cite{T08}。
+
+\sub{比较时固定压力、黏性和表面张力离散}
+{\small
+\begin{tabularx}{\linewidth}{@{}P{25mm}YY@{}}
+\toprule
+考察项 & 代数 VOF，例如有界压缩格式或 THINC & 几何 VOF，首选分方向 PLIC \\
+\midrule
+输运与守恒 & 由面插值、限流或双曲正切剖面构造相通量。保守形式也能精确抵消共享面通量。 & 反求平面截距，使切割体积匹配 $C$。面扫掠体与液体半空间相交给出通量。\\
+薄膜与液丝 & 界面厚度、压缩强度和网格方向会改变截面。THINC 可保持锐利，具体表现依赖重构。 & 截面、法向、子格体积和供液均可从同一几何描述计算。单平面仍无法表示一格内的两张界面。\\
+张力与高密度比 & 仍需一致质量通量、可靠曲率和压力平衡。单纯增大压缩可能放大曲率噪声。 & 方便用高度函数、切面质心拟合和守恒细化。几何输运本身不消除寄生流。\\
+CPU 与 AMR & 实现简单，通常每步开销小。重网格之后要复核厚度和动量。 & 增加裁剪、重构和跨块交换。规则直角块可只对混合格做几何运算，纯相走直接通量。\\
+\bottomrule
+\end{tabularx}}
+一类代数方法的附加压缩项为 $\nabla\cdot[C(1-C)\uvec_c]$，$\uvec_c$ 为人为锐化速度。若将此项放在输运方程左端，所得压缩通量也必须计入质量和动量通量，避免引入虚假速度。THINC 则在单元内构造陡变剖面，两者的控制参数和误差不同。
+\sub{证据如何约束选择}
+Aniszewski 等在耦合水平集的对照中认可 THINC/SW 的简洁性，也发现强碎裂及液滴振荡下简化方法更依赖分辨率。其结论受水平集耦合影响，不能推广到所有代数格式~\cite{V05}。Di Giorgio 等分开考察速度对流和界面张力对能量收支的影响~\cite{V09}。据此，不能将两套完整软件的差异都归因于相分数输运。另见低马赫框架的同代码比较~\cite{V13}。
+
+Popinet 已经把树网格、几何 VOF、高度函数和平衡力放进同一个验证体系~\cite{V01}。Arrufat 等和 Pal 等说明了大密度差下动量与相通量的一致性要求~\cite{V03,V04}。后两项使用交错网格，其输运原则适用，网格位置需重新推导。
+\markbox{\textbf{如何复核选择。} 若要比较 THINC，在同一求解器中仅替换液相面通量，分别按相同网格和相同 CPU 时间比较反转涡输运误差、静滴寄生流、断裂前颈径、首滴时间、脱落质量。允许代数方案凭这些量的收敛速度胜出。首版只维护一个 PLIC 实现。}
+
+\secpage{用哪组实验定义成功}\label{sec:data}
+推荐从 Liu 等的单脉冲实验开始~\cite{M09}。它给出平动和展平速度、侧视与近正视图像及双帧测速。先用第一行校准。其余各行若输入 $U,V$，只将后续演化视为预测。若要检验驱动本身，需要独立给定载荷。表中能量用于识别工况，无法直接转成界面压强。
+\sub{首选复现实验}
+{\small\begin{tabularx}{\linewidth}{@{}rrrrrrY@{}}
+\toprule
+$D_0$ ($\mu$m)&$E$ (mJ)&$U$ (m/s)&$V$ (m/s)&$\tau_L$ ($\mu$s)&$\We_{e,D}$&用途\\
+\midrule
+67&7&19.7&37.9&25.2&1231&图 2 的时间序列\\
+67&20&36.6&62.7&25.2&3354&同尺寸更强驱动\\
+39&10&28.9&50.5&11.3&1274&另一直径，图 6\\
+39&40&62.5&92.2&11.3&4240&高展平速率\\
+\bottomrule
+\end{tabularx}}
+
+{\small\color{muted}摘自 M09 表 I。$V=\dot R(0^+)$，以早期展平轨迹拟合。保留原表的无量纲数与时间，使用正文取整物性重算会有小幅差异。该组实验采用 1064 nm、10 ns FWHM、约 $135\um$ 光斑直径。}
+\sub{把图像转换成可检验事件}
+\begin{center}
+\begin{tikzpicture}[x=.82cm,y=1cm,>=Stealth]
+\draw[->,thick,muted] (0,0)--(17.5,0) node[above] {\small $t\,(\mu\mathrm{s})$};
+\foreach \t/\a/\s in {0/1/初始球,3/-1/可见起伏,7/1/液丝伸出,10/-1/端部脱滴,11/1/部分并丝,13/-1/长液丝,16/1/多点断裂}{
+\draw[sea] (\t,0)--(\t,.68*\a);
+\fill[sea] (\t,0) circle (2pt);
+\node[font=\small,ink] at (\t,.94*\a) {\s};
+\node[font=\small,muted,fill=white,inner sep=1pt] at (\t,-.29*\a) {\t};}
+\end{tikzpicture}
+\end{center}
+第一行实验的观测时序来自 M09 图 2。大多数延时对应不同发次，最后两帧才是同一液丝相隔 $3\us$ 的图像。这些时刻用于检查阶段顺序和统计范围，不能把每帧当作同一次实验的精确转变时刻。
+
+\sub{用不同资料限制不同误差}
+\begin{itemize}
+\item \textbf{驱动与形状。} 用早期 $V/U$ 和液膜弯曲检验冲量宽度~\cite{T04,T06}。低驱动另参照 Kharbedia 等~\cite{T12} 的振荡、回缩破碎、成膜三段，分界约在其直径定义的 $\We_{e,D}=5,60$，限于所测系列。
+\item \textbf{供液。} 用膜厚剖面、液缘质量和碎滴累计体积分数分别检查输运~\cite{M11,T13,M10}。辅助蒸发脉冲用于诊断厚度，在单脉冲模型中不施加第二次冲量。后续等离子体形成另见~\cite{T10}。
+\item \textbf{机理。} 连接液缘与主动切离液缘的动力学不同~\cite{T08}。强气流破碎、双液缘碰撞和有机溶剂受激的结果仅用于设计诊断或单项测试~\cite{M05,T14,T05}。
+\end{itemize}
+
+\secpage{时间尺度、物性与模型切换}
+\sub{先区分激光作用和液体运动}
+记滴径 $D_0=2R_0$，$c_\ell$ 为液相声速，$\tau_p$ 为有效载荷持续时间，$U$ 为沿光束的质心速度，$V$ 为垂直光轴的初始径向展平速度。分别定义
+\begin{equation}
+ t_a=R_0/c_\ell,\qquad t_i=R_0/V,\qquad
+ \tau_R=\sqrt{\rho_\ell R_0^3/\sigma},\qquad
+ \tau_L=\sqrt{\rho_\ell D_0^3/(6\sigma)}=\sqrt{4/3}\,\tau_R .
+\end{equation}
+若 $\max(t_a,\tau_p)\ll t_i,\tau_R$，且冲击后无持续声学、空化或热蒸发反馈，可用等效冲量给定后期初值。还应检查 $\max|\uvec|/c_\ell$、载荷峰值相对于 $\rho_\ell c_\ell^2$ 的大小和腔泡影像。$\tau_p\lesssim t_a$ 时早期可压缩效应尤其重要~\cite{T02,T07,M02}。后期低马赫数单独不足以排除先前的空化。
+
+\sub{液锡和外域}
+\begin{tabularx}{\linewidth}{@{}P{31mm}YY@{}}
+\toprule
+量（SI）&实验复现基线~\cite{M09}&温度敏感性~\cite{M01}，$T$ 用 K\\
+\midrule
+$\rho_\ell$，kg/m$^3$ &7000&$6979-0.652(T-505.08)$\\
+$\mu_\ell$，Pa\,s &$1.8\times10^{-3}$ &$3.908\times10^{-4}\exp(790.7/T)$\\
+$\sigma$，N/m &0.54 &$0.606-9.1\times10^{-5}T$\\
+$c_\ell$，m/s &仅用于检查尺度 &$2605-0.258T$\\
+\bottomrule
+\end{tabularx}
+
+按 M01 式 (1)、(4)、(15)、(16)，在 $533.15$ K 下依次约为 $6961$、$0.00172$、$0.557$、$2467$。密度和黏度关联式的适用范围分别为 506--1950 K、506--1280 K。上述数值反映不同物性选择。复现实验时整套采用原文物性，再独立作敏感性分析。常系数模型要求液态持续、温差引起的物性变化和切向张力可忽略。
+
+外域先取数值轻相，$\rho_g/\rho_\ell=\mu_g/\mu_\ell=10^{-4}$，参照 T06 第 3 节。以 $10^{-3},10^{-4},10^{-5}$ 独立扫描这两个比值，报告液缘速度、膜厚和碎滴统计。其作用是以可求解的双流体系统近似自由表面。若外气体滑移、稀薄效应或反压影响目标量，应转向给定外牵引的单液相自由表面模型或引入适用的气体描述，禁止直接置 $\rho_g=0$。
+
+\sub{一个量级检查}
+以 $67\um$、7 mJ 算例为例，$t_a\simeq13.6$ ns，$t_i\simeq0.884\us$，$\tau_R\simeq22.08\us$，$\tau_L\simeq25.49\us$，$V/c_\ell\simeq0.015$。脉冲与声学时间相当，支持从脉冲后的实验状态开始。直接用不可压缩方程解析十纳秒内压力传播缺乏依据。
+
+\secpage{从光束到液滴初值}\label{sec:force}
+取光束方向为 $+\bm e_z$，入射极指向 $-\bm e_z$，极角 $\theta=0$ 位于被照亮的前极。外压增量为正时向液体内推。给定表面压力冲量（单位 Pa\,s）
+\begin{equation}
+ J_s(\theta)=\int_{t_b}^{t_h}(p_{\rm ext}-p_\infty)\dd t
+ =J_0 f_W(\theta),\qquad
+ f_W=\tfrac12[1+\cos(\pi\theta/W)]\,\mathbf 1_{\theta\le W}.
+\end{equation}
+$W$ 是角宽（弧度），和焦斑直径的关系需要校准。可对比截断余弦及高斯，记录参数化偏差。固定球域内积分无黏动量方程并用不可压缩约束，得到~\cite{T11,T04,T06}
+\begin{align}
+ \nabla^2 J&=0,\quad J|_{r=R_0}=J_s,\qquad
+ \uvec^+-\uvec^-=-\nabla J/\rho_\ell,\\
+ J(r,\theta)&=J_0\sum_{l=0}^{L} a_l(r/R_0)^l P_l(\cos\theta),\qquad
+ a_l=\frac{2l+1}{2}\int_0^W f_W P_l(\cos\theta)\sin\theta\dd\theta .
+\end{align}
+常数项无速度贡献，$l=1$ 为平动。用球谐正交性和格林公式可得初始动能比
+\begin{equation}
+ U=\frac{J_0 a_1}{\rho_\ell R_0},\qquad
+ \frac{K_{\rm def}}{K_{\rm cm}}=
+ \frac{3}{a_1^2}\sum_{l=2}^L\frac{l\,a_l^2}{2l+1},
+ \qquad K_{\rm cm}=\tfrac12 M_\ell U^2 .
+\end{equation}
+同时检查 $M_\ell U\bm e_z=-\int_\Gamma J_s\nvec\dd A$。式中 $M_\ell$ 指初始球的实际建模质量。若使用烧蚀后的等效半径，所有冲量计算统一改用该半径。
+\sub{校准顺序}
+\begin{enumerate}
+\item 给定 $W$，由实测 $U$ 定 $J_0$。在质心惯性系减去 $U\bm e_z$，以解析实心球谐的梯度求速度，避免球心差分奇点。按切割体积积分初始动量。
+\item 在质心系对 $l\ge2$ 的速度势（$\uvec=\nabla\Phi$）作外域延拓，令
+\[
+ \Phi_{\ell,l}=B_l(r/R_0)^lP_l,\quad
+ \Phi_{g,l}=-\frac{l}{l+1}B_l(R_0/r)^{l+1}P_l,\qquad B_l=-J_0a_l/\rho_\ell .
+\]
+两势在球面法向导数相同，切向速度未必连续。用液侧切向速度向轻相近邻平滑延拓，保持液相初始动量，再做全域投影。检查延拓宽度以及投影对冲量和形变能的影响。
+\item 用短时模拟的 $V/U$ 反求 $W$，拟合时间窗与实验一致。以弯曲方向、膜厚作独立检验。T06 图 15 表明其单参数模型在强正弯曲时难以同时给出 $V/U>1$。失配时增加独立形状参数或换用上游载荷，保留验证数据。
+\end{enumerate}
+\markbox{运行 \code{python3 impulse.py} 可复核推导。取 $W=1.5$、$L=32$ 和第一行速度时，$a_1=0.35370$，$J_0=13.061$ Pa\,s，$K_{\rm def}/K_{\rm cm}=1.3773$。这是示例角宽，尚未经展平速度标定。}
+
+\secpage{不可压缩两相控制方程}
+令 $\chi_\ell$ 为液体指示函数，$C_i=V_i^{-1}\int_{\Omega_i}\chi_\ell\dd V$ 为单元液相体积分数。连续式中 $C$ 表示指示函数的弱形式。两相均为等温、互不相溶的牛顿流体，各自常密度，无界面相变。记 $\bm S=\tfrac12(\nabla\uvec+\nabla\uvec^\mathsf T)$，$\bm T=-p\bm I+2\mu\bm S$。
+\begin{align}
+ \rho&=\rho_g+(\rho_\ell-\rho_g)C,\qquad
+ \mu=\mu_g+(\mu_\ell-\mu_g)C,\qquad \qvec=\rho\uvec,\\
+ \nabla\cdot\uvec&=0,\qquad
+ \partial_t C+\nabla\cdot(C\uvec)=0,\qquad
+ \partial_t\rho+\nabla\cdot(\rho\uvec)=0,\\
+ \partial_t\qvec+\nabla\cdot(\qvec\otimes\uvec)
+ &=-\nabla p+\nabla\cdot(2\mu\bm S)+\rho\bm g+
+ \sigma\kappa\nabla C+\bm f_{\rm load}.
+\end{align}
+密度连续式由前两式推出，离散上也要保持该依赖关系。$p$ 由约束决定。这里没有理想气体内能闭合。若 $\mathrm{Bo}=(\rho_\ell-\rho_g)gD_0^2/\sigma\ll1$，并验证重力位移远小于关注尺度，可在随滴自由落体系令 $\bm g=0$。
+
+\sub{符号、界面和外边界}
+法向 $\nvec$ 从液体指向气体，$\nabla C=-\nvec\delta_\Gamma$，$\kappa=\nabla_s\cdot\nvec$，球面 $\kappa=2/R$。无相变界面满足
+\begin{equation}
+ [\uvec]=0,\qquad v_{\Gamma,n}=\uvec\cdot\nvec,\qquad
+ (\bm T_g-\bm T_\ell)\nvec=\sigma\kappa\nvec .
+\end{equation}
+故静止球应有 $p_\ell-p_g=2\sigma/R$。采用冲量初值时 $\bm f_{\rm load}=0$。若经论证可直接施加有限时外压，则改用 $\bm f_{\rm load}=p_r(\xvec,t)\nabla C$，使 $p_\ell-p_g$ 的静态法向平衡项增加 $p_r$，避免重复施加冲量。单元混合黏度用于基线，跨界面切应力需专门测试。
+
+生产计算首选随质心平移的足够大盒子。基线取远场无穿透、自由滑移边界，$\uvec\cdot\nvec_b=0$、$\partial_n \uvec_t=0$，相通量为零。按最大预期扩展和碎滴飞行距离定盒长，扩大一倍对照。若需出流，改用给定环境牵引、入流只允许轻相的开放边界，逐面记录质量动量通量。不可同时指定压力和法向速度。
+
+\sub{守恒诊断}
+在上述封闭边界、无重力和无外载阶段，连续系统满足
+\begin{equation}
+ \frac{\dd}{\dd t}\left[\int_\Omega \tfrac12\rho|\uvec|^2\dd V+\sigma A_\Gamma\right]
+ =-\int_\Omega 2\mu\,\bm S:\bm S\dd V .
+\end{equation}
+分别记下黏性耗散、表面功、几何面积变化和重网格引起的能量跳变。边界开放时加入流出动能、应力功和界面能通量。压力边界合力也要计入总动量审计。
+
+\secpage{上游耦合与物理适用边界}
+\sub{三种互斥输入}
+{\small\begin{tabularx}{\linewidth}{@{}P{30mm}YY@{}}
+\toprule
+输入 & 所需数据 & 适用和检查\\
+\midrule
+球形冲量初值 & $R_0,U,W$，载荷的方位扰动谱和初始物性 & 无明显空化的脉冲后液体。检验平动、展平和弯曲。\\
+时变界面压力 & 已标定的 $p_r(\theta,\phi,t)$，空间基准、时钟、有效持续时间 & 载荷演化慢于液体声学调整，质量损失可忽略。校核界面总冲量和外力功。\\
+可压缩场交接 & $t_h$ 的液相体积、质量、动量、温度、气穴拓扑、残余牵引 & 存在显著声学加工或烧蚀。声波衰减、液相近等密度，且后续热反馈弱时切换。\\
+\bottomrule
+\end{tabularx}}
+\sub{从早期辐射流体到晚期 VOF}
+现有 \code{docs/laser_droplet_reference_3d.md} 对应半径 $15\um$ 的平滑密度球，固定电离、单材料理想等离子体、初始核心 3000 K。即使射线功率闭合，\code{laser_depo} 的体积加热率也不能直接当作法向压强或压力冲量。金属推进实验~\cite{T01} 和辐射两相模型~\cite{T07,M02} 提供上游建模参考，前者使用合金，不能无条件移植到纯锡。
+
+\begin{enumerate}
+\item 上游需给出有物理意义的凝聚相标识、液锡 EOS、能量沉积、传热和相变描述。按残余声压振幅、液相密度偏离、累计烧蚀量及剩余冲量选取交接区间。比较两个相邻交接时刻。不要照搬其他论文的固定纳秒数。
+\item 由新旧网格相交体积保守映射液体质量 $m_i$ 和动量 $\bm P_i$。检查 $m_i/(\rho_\ell V_i)$ 是否可实现。若液相仍压缩到该值超过 1，先处理等密度松弛及体积变化，或延后交接，禁止逐格截断。
+\item 重建 $C$ 和液相速度，设置外域，再解变系数投影。比较投影前后 $\sum m_i$、$\sum\bm P_i$、角动量和形变动能。交接损失与随后的黏性耗散分开报告。持续膨胀的空腔有独立气压与相变动力学，不能简单填入数值轻相。
+\end{enumerate}
+
+\sub{何时必须增加方程}
+若表面温差不可忽略，可在无相变、常相密度下增解各相
+$\rho c_p D_t T=\nabla\cdot(k\nabla T)+Q$，取界面温度及法向热流连续，动量中增加 $\delta_\Gamma\nabla_s\sigma(T)$，相焓随几何相通量输运。若有蒸发质量通量 $j>0$，须改为 $v_{\Gamma,n}=u_{\ell,n}-j/\rho_\ell$，$[u_n]_{g-\ell}=j(1/\rho_g-1/\rho_\ell)$，同时修改投影散度源、动量跳跃与潜热平衡。此时需要真实气相闭合。发生凝固则需潜热、固相约束及固液界面模型~\cite{M01,M06,T09}。
+
+\secpage{从展平到断裂的可检验假设}
+\sub{避免混用 Weber 数}
+以 $D_0,V,\rho_\ell$ 无量纲化，黏性和张力前的系数为 $\Rey_{e,D}^{-1}$ 和 $\We_{e,D}^{-1}$。同时保留平动标度和无量纲黏性
+\begin{equation}
+ \We_{U,D}=\frac{\rho_\ell U^2D_0}{\sigma},\quad
+ \We_{e,D}=\frac{\rho_\ell V^2D_0}{\sigma},\quad
+ \Rey_{e,D}=\frac{\rho_\ell VD_0}{\mu_\ell},\quad
+ \Oh_D=\frac{\sqrt{\We_{e,D}}}{\Rey_{e,D}} .
+\end{equation}
+M09、M10、T08 与 T12 的展平 Weber 数用直径，T06 用半径，故 $\We_{e,R}=\We_{e,D}/2$。Klein 等~\cite{T03} 式 (4.1)--(4.2) 的定义还涉及能量分配。设 $T=t/\tau_R$，则
+\begin{equation}
+ \We_K=\frac{K_{\rm def}}{K_{\rm cm}}\frac{\We_{U,D}}{2},\qquad
+ \frac{R(t)-R_0}{R_0}\simeq \sqrt{3\We_K}\,T (1-\sqrt{3}\,T/2)^2 .
+\end{equation}
+只在采用此近似模型的起始斜率时才有 $\We_{e,R}=3\We_K$。不要用这个系数硬性折算独立实验。M09 首例按取整物性得到 $\Rey_{e,D}\simeq9875$、$\Oh_D\simeq0.00358$，惯性很强，但局部颈缩时基于颈径的 $\Oh$ 会上升。
+
+\sub{液缘起伏、拉丝和断裂}
+液膜持续给液缘供液，液缘受张力减速。令 $b$ 为液缘直径、$a=-\ddot R>0$。可比较局部 $\rho_\ell a b^2/\sigma$ 是否接近 1~\cite{T17}。平面近似下 Rayleigh--Taylor 模式有
+$s^2\simeq[(\rho_\ell-\rho_g)ak-\sigma k^3]/(\rho_\ell+\rho_g)$。这给出减速选择的波长量级，实际液缘有曲率、拉伸和流入，不能据此预定液丝数。
+
+孤立、无黏、静止圆柱半径 $r_j$ 的 Rayleigh--Plateau 模态给出对照
+\begin{equation}
+ s^2=\frac{\sigma}{\rho_\ell r_j^3}\,x(1-x^2)\frac{I_1(x)}{I_0(x)},
+ \qquad x=k r_j,\qquad x_{\rm max}\simeq0.697 .
+\end{equation}
+$I_0,I_1$ 为修正贝塞尔函数。$x<1$ 才不稳定，最快波长约 $9.02r_j$。与有限丝尖端回缩的时间竞争决定能否发展为多滴~\cite{M08,M09}。测量长径比、端部鼓包、颈径和轴向扰动，不把所有夹断都判为同一机制。
+
+\markbox{T03 图 10、11 给出 $t_r/\tau_R\simeq1.1\We_K^{-3/8}$ 和 $N_r\simeq4.4\We_K^{3/8}$。前者量的是起伏可见时刻，后者是展平期间的液丝计数。两种失稳解释可给出相同指数，还须比较 $a(t)$、$b(t)$ 和实际波长，追踪端部夹断事件。}
+
+\secpage{界面几何与体积输运}\label{sec:vof}
+\sub{单元重构}
+在单元 $i$ 内用物理坐标 $\xvec$ 定义 PLIC（分片线性界面计算）液体区域
+\begin{equation}
+ L_i=\Omega_i\cap\{\nvec_i\cdot(\xvec-\xvec_i)\le \alpha_i\},
+ \qquad |L_i|=C_i V_i .
+\end{equation}
+初始化球与方盒的相交体积用自适应积分并核对 $4\pi R_0^3/3$，避免中心点阈值形成台阶。先用邻域加权体积分数梯度的负方向和中心差分候选构造法向，比较各候选在 $3^d$ 邻域的体积分数残差，取最小者。必要时用一致高度列改进法向。网格非等距时先在物理空间归一化。法向不可靠时扩大同层邻域，标记失败。
+
+截距的搜索区间为 $\pm\frac12\sum_d |n_d|\Delta_d$。用半空间与长方体裁剪的单调体积求逆，初版二分，体积分数残差目标 $10^{-13}$。纯相直接返回空或满。后续才用解析反函数加速。将切面面积、质心和重构残差留给诊断及重网格~\cite{V01,V06,V07}。
+
+\sub{面上只计算一份带符号体积}
+约定面 $f$ 的正向为坐标增加方向，单元外向符号 $s_{if}=\pm1$。$w_f$ 是本整步冻结的已投影面法向速度，$A_f$ 为面面积。对方向 $d$ 扫掠，取上游单元 $D$ 紧邻该面的厚度 $|w_f|\Delta t$ 的棱柱 $B_f$。记
+\begin{equation}
+ Q_f=A_f w_f\Delta t,\qquad
+ F_f=\operatorname{sgn}(Q_f)|B_f\cap L_D|,\qquad
+ 0\le F_f/Q_f\le1 \quad(Q_f\ne0).
+\end{equation}
+零速面置 $F_f=0$。每个方向扫掠后填充新 $C$ 的幽灵格并重构，下一步轮换 $xyz,yzx,zxy$ 和反序以检查方向性。若旋转网格后主模态锁在四重对称方向，先量化分裂误差，再评估非分裂几何法~\cite{V06}。
+
+\sub{Weymouth--Yue 分裂}
+令 $c_i^\star=\mathbf1_{C_i^n\ge 1/2}$ 全步冻结，$\delta_{id}=\sum_{f\perp d}s_{if}Q_f$，其中 $f\perp d$ 指法线沿 $d$ 的面。每个方向从子步 $k$ 更新到 $k+1$~\cite{V02,V03}
+\begin{equation}
+ V_i(C_i^{k+1}-C_i^k)=-\sum_{f\perp d}s_{if} F_f+c_i^\star\delta_{id}.
+ \label{eq:WY}
+\end{equation}
+$\sum_d\delta_{id}=\Delta t\,V_i(\Div w)_i$。故只有使用同一套无散度子面速度，分裂修正才会在整步抵消。检查相体积变化、跨秩面误差及越界量。超出舍入范围就拒步，定位 CFL、几何或投影残差，禁止靠逐格裁剪维持体积。
+
+\secpage{质量、动量和黏性的一致推进}
+\sub{首版布置}
+在单元中心存 $C,\qvec=\rho\uvec,p$，面上存独立的投影法向速度 $w_f$。面速度是体积守恒的权威值，单元动量用于对流与应力。此布置便于复用块场，避免首版在每个速度分量的交错控制体上重复 PLIC。投影后不能将中心速度简单插回面上覆盖 $w_f$。另设压力棋盘格和中心速度散度诊断~\cite{M15}。
+
+\sub{为什么不能再用一份独立密度通量}
+几何扫掠给出液体体积 $F_f$ 和气体体积 $Q_f-F_f$。由此构造面输运的质量 $M_f$ 与动量 $\bm H_f$，以及方向修正使用的冻结密度 $\rho_i^\star$，
+\begin{align}
+ M_f&=\rho_g Q_f+(\rho_\ell-\rho_g)F_f,\qquad
+ \bm H_f=M_f\widehat{\uvec}_f,\qquad
+ \rho_i^\star=\rho_g+(\rho_\ell-\rho_g)c_i^\star,\\
+ V_i(\rho_i^{k+1}-\rho_i^k)&=-\sum_{f\perp d}s_{if}M_f+\rho_i^\star\delta_{id},\\
+ V_i(\qvec_i^{k+1}-\qvec_i^k)&=-\sum_{f\perp d}s_{if}\bm H_f+
+ \rho_i^\star\uvec_i^n\delta_{id}.
+ \label{eq:mom}
+\end{align}
+第二式由式~\eqref{eq:WY} 推出，实际只重算 $\rho(C^{k+1})$。$\uvec_i^n$ 在修正项里保持不变。若初始速度恒为 $\bm U_0$，并且面速度重构能再现常数，则 $\bm H_f=M_f\bm U_0$。逐子步都有 $\qvec^{k+1}=\rho^{k+1}\bm U_0$，与密度比无关。这是高密度比平移测试的直接验收依据~\cite{V03,V04}。
+
+$\widehat{\uvec}_f$ 先取供体速度，再用有界 MUSCL 斜率作半步追踪，按 $(1-|w_f|\Delta t/\Delta_d)\Delta_d/2$ 取偏移量。若两侧速度梯度差很大，可按两相扫掠质心分别插值，再按两相质量相加。禁用第二套独立的 $\rho\uvec$ 迎风通量。监测低密度单元的速度超调。
+
+\sub{黏性预测}
+各方向完成后以上标 $a$ 表示对流结果。基线显式计算
+\begin{equation}
+ \qvec_i^*=\qvec_i^a+\frac{\Delta t}{V_i}\sum_{f\in\partial i} A_f
+ (2\mu\bm S)_f\nvec_{if}+\Delta t\rho_i^a\bm g,\qquad
+ \uvec_i^*=\qvec_i^*/\rho_i^a .
+\end{equation}
+面对称应力含交叉导数，法向差用相邻中心，切向差插值到面。沿法向分层的剪切算例用距离加权调和黏度，并用两层 Couette 流的恒剪应力检查。斜界面另做敏感性验证。避免用 $\mu\nabla^2\uvec$ 代替变黏度应力散度。黏性限制主导时改为隐式对称应力求解。
+
+\secpage{曲率、表面张力与变系数投影}
+\sub{高度函数仅在有效列上使用}
+按 $|\nvec|$ 的最大分量选列向，统一列底，用 $h=\sum_j C_j\Delta_z$ 加上起点偏移求高度。将列向定为从液到气，若液体在下方、界面 $z=h(x,y)$，则
+\begin{equation}
+ \kappa=-\frac{(1+h_y^2)h_{xx}-2h_xh_yh_{xy}+(1+h_x^2)h_{yy}}
+ {(1+h_x^2+h_y^2)^{3/2}} .
+\end{equation}
+在 $3\times3$ 个相邻高度上差分。每列须连接纯液、单次过渡与纯气，顶底方向一致。在有限列高内不成立就换方向，再用可用高度点或同一界面的 PLIC 切面质心作局部加权抛物面拟合~\cite{V01}。排除另一侧膜面、病态拟合和分支交叉。若仍无效，先加密重试。可作带标记的同侧曲率延拓并输出占比，不能把无效值当作零曲率。
+
+\sub{在同一面离散压力和毛细力}
+$\Div$ 表示对定向面值的有限体积散度，$\Grad$ 是从单元中心到面法向的梯度。设 $d_L,d_R$ 为两侧中心到面距离。以 $C^a$ 算物性，$\beta_f$ 是 $1/\rho$ 的距离加权调和平均，
+\begin{align}
+ (\Div w)_i&=\frac{1}{V_i}\sum_{f\in\partial i}s_{if}A_fw_f,\qquad
+ \beta_f=\frac{d_L+d_R}{\rho_Ld_L+\rho_Rd_R},\\
+ B_f^\sigma&=(\sigma\kappa_f+p_{r,f})(\Grad C^a)_f,\quad
+ w_f^\dagger=\mathcal I_f(\uvec^*)+\Delta t\,\beta_f B_f^\sigma,\\
+ -\Div\beta\Grad p^{n+1}&=-\Div w^\dagger/\Delta t,\qquad
+ w_f^{n+1}=w_f^\dagger-\Delta t\,\beta_f(\Grad p^{n+1})_f .
+ \label{eq:poisson}
+\end{align}
+$\mathcal I_f$ 为法向分量线性插值，$\kappa_f$ 由有效的相邻界面值一致插到面。静滴用已知曲率时 $p=p_g+\sigma\kappa C$，压力和张力逐面抵消。实算曲率时量化偏差。相同的离散面、梯度、系数、同步次序缺一不可。直接用相邻压力差进入投影可避免中心差分再平均带来的奇偶解耦。
+
+\sub{中心动量回写与误差}
+记 $g_f=B_f^\sigma-(\Grad p)_f$。以 $\qvec_i^{n+1}=\qvec_i^*+\Delta t\,\mathcal R_i(g)$ 更新，再除以 $\rho_i^a$。$\mathcal R_i$ 将同方向正负两侧各自的面积平均值再取均值，均按正坐标方向计号。该近似中心投影与面投影不同。在粗细交界另审计中心压力合力残差，若超过容差，改用共享面压力牵引和匹配的毛细回写。不能由 $\Div w=0$ 推断中心动量或动能严格守恒。
+
+\sub{额外的平衡检查}
+比较一步内表面张力做功 $W_\sigma$ 与 $-\sigma(A^{n+1}-A^n)$。前者用面速度和面张力乘以对应的对偶体积和步长求和。二者之差在夹断和重网格处尤其敏感，应同时报告张力功误差和物理黏性耗散~\cite{V09}。
+
+\secpage{把压力方程建在全部叶单元上}\label{sec:amr}
+\sub{粗细交界上的一个离散问题}
+\begin{center}
+\begin{tikzpicture}[x=1cm,y=1cm,>=Stealth]
+\fill[light] (0,0) rectangle (3,3);
+\draw[ink,thick] (0,0) rectangle (6,3);
+\draw[sea,very thick] (3,0)--(3,3);
+\draw[muted] (3,1.5)--(6,1.5) (4.5,0)--(4.5,3);
+\fill[ink] (1.5,1.5) circle(.06) node[left] {$p_C$};
+\foreach \y/\lab in {.75/1,2.25/2}{
+ \fill[sea] (3.75,\y) circle(.05) node[right] {$p_{\lab}$};
+ \draw[ink,densely dashed] (1.5,1.5)--(1.5,\y);
+ \draw[sea,fill=white] (1.5,\y) circle(.055) node[left] {$p_{C,\lab}$};
+ \draw[->,warm,thick] (1.65,\y)--(3.6,\y) node[pos=.39,above] {$w_{\lab}$};
+}
+\node[anchor=west,text width=7.9cm,align=left,font=\small,ink] at (6.7,1.5)
+{二维示意。先把粗侧压力沿切向插到子面中心投影点，再求法向差。橙色箭头对应唯一的子面速度。粗单元使用子面总流量，细单元反号使用同一份量。三维各向细化时每个粗面有四个子面。};
+\end{tikzpicture}
+\end{center}
+同层 $\Grad p=(p_R-p_L)/(d_L+d_R)$。粗细两侧中心不共法线，直接相减会把切向梯度混入法向。首版在粗侧用同层邻居或其细格体积平均值求线性切向梯度，插到子面对应位置 $p_{C,j}$。对粗到细的正向面用
+\begin{equation}
+ (\Grad p)_j=\frac{p_j-p_{C,j}}{d_C+d_j},\quad
+ A_C w_C=\sum_{j\subset C} A_j w_j,\quad
+ A_C(\beta\Grad p)_C=\sum_{j\subset C} A_j(\beta\Grad p)_j .
+\end{equation}
+矩阵作用时插值系数固定，不使用非线性限流。线性压力须精确再现，二次压力用制造解测局部降阶。后续可引入二次插值~\cite{M15}。材料界面置于最细同层带，先把变密度跳跃与粗细模板分离。不单独逐层解压后再平均。
+
+\sub{线性代数与边界}
+\begin{enumerate}
+\item 用单元体积乘式~\eqref{eq:poisson} 的每一行。给定边界法向速度 $w_b$ 时，沿外法向设 $\beta\partial_n p=(w^\dagger_n-w_b)/\Delta t$。周期或纯 Neumann 情况先检查总边界通量相容，再去除舍入级右端均值并固定体积加权零均压。大失配应回查边界和共享面。
+\item 首版用矩阵无关的重启 GMRES 和对角预条件校验小问题。切向插值可使算子非对称，除非证明对称正定并处理常数零空间，否则不使用 CG。生产版建几何多重网格预条件，虚拟父层做体积限制，积分残差求和，常数保持延拓，粗层重建通量系数或用 Galerkin 算子~\cite{M12,M15}。
+\item 每次矩阵作用都交换压力幽灵格并汇总跨进程子面。另算 $\Delta t\|\Div w^{n+1}\|_\infty$。未达到目标则不接受本步。对密度比、AMR 层数和进程数记录迭代次数、通信时间和内存。
+\end{enumerate}
+
+\sub{残差与体积误差之间的联系}
+若体积加权线性系统 $Ap=b$ 的真残差为 $r=b-Ap$，用同一离散边界和算子可得
+\[
+ (\Div w^{n+1})_i=-\Delta t\,r_i/V_i .
+\]
+小单元会放大给定绝对残差对应的散度。因此记录最大局部散度及所在网格层级，用真实面流量重复计算。相对预条件残差本身不能保证体积分数更新守恒。
+
+\secpage{重网格时保护液膜和面速度}
+\sub{首版主动保持同层界面带}
+标记所有混合格、相邻纯相突变面、局部不足分辨的双界面和细颈。将这些格到下一次重网格前会扫过的区域也加密至最高层。建议最小保护距离为
+\begin{equation}
+ b_{\rm pad}\ge (r_{\rm stencil}+1)\Delta_{\min}+
+ \sum_{k=1}^{N_{\rm rg}}\Delta t_k\,\max_{\Gamma}|w^k| .
+\end{equation}
+未来位移用保守上界预测，每步复查。$r_{\rm stencil}$ 为重构、高度列及回退的最大实际半宽。可从 4 层幽灵格、$16^3$ 块、每 2 步检查重网格开始，足迹超出时先改标记或缩短间隔。速度梯度和涡量可附加标记。连续两次远离保护带才准许合并。
+
+\code{expandSafetyZone} 按块扩展标志，已达最高层时会跳过部分扩展。故每次重网格后还要按物理距离检查保护范围。若混合格扫掠棱柱碰到粗细边界，首版重新加密并重做该步。未来允许跨层界面时，须直接按各子面速度裁剪同一供体 PLIC，构造同分辨率虚拟高度列，并重新验证分裂有界性和张力平衡。
+
+\sub{重分区及变层的顺序}
+\begin{enumerate}
+\item 仅在完整时间步的边界重网格。保存旧网格、$C,\qvec$ 和旧面流量，调用 \code{Mesh::adapt}，按空间块身份迁移。只发生所有权变化时精确复制，不重复重构。
+\item 细到粗按体积平均 $C,\qvec$。禁止合并会吞掉薄片、液丝或独立小滴的子块。粗到细时用父格同一平面切各子格，满足 $\sum_j C_j V_j=C_P V_P$。纯相直接注入。
+\item 先插值子速度 $\tilde{\uvec}_j$，再作同一速度修正，令
+\begin{equation}
+ \uvec_j=\tilde{\uvec}_j+
+ \frac{\qvec_P V_P-\sum_k\rho(C_k)\tilde{\uvec}_k V_k}{\sum_k\rho(C_k)V_k}.
+\end{equation}
+若产生新极值，回退为父格常速度。核对 $\sum_j\qvec_j V_j=\qvec_P V_P$。不能分别对 $C,\rho,\uvec$ 插值后假设三者相容。
+\item 子外面流量之和等于父面流量。新内部面用局部小型 Neumann 投影消除子格散度，再重建全局面邻接、通信表、曲率和压力层次。全域做无外力同步投影，记录附加动量与能量变化。不要把物理张力或原压力冲量再加一次。
+\end{enumerate}
+\markbox{每次加密前后分别输出液体体积、总动量、界面面积、最大面散度、最小膜厚与连通分量个数。时间推进引起的变化和纯重映射引起的变化须分列。}
+
+\secpage{一步算法与 HeliosK 接口}
+\sub{全层共用一个时间步}
+先避免分层子循环所需的时间插值和同步投影~\cite{M03}。对所有叶单元、各方向面和 MPI 进程取最小值。令 $\Delta$ 为本格最小边长，$\nu_{\max}=\max_k(\mu_k/\rho_k)$，物性跳变处另用实际应力算子的行和限制步长。
+\begin{equation}
+ \Delta t\le\min\left\{
+ \frac{C_a}{\sum_d\max_{f\perp d}|w_f|/\Delta_d},
+ \frac{C_\nu}{2\nu_{\max}\sum_d\Delta_d^{-2}},
+ C_\sigma\sqrt{\frac{(\rho_\ell+\rho_g)\Delta^3}{2\pi\sigma}}
+ \right\}.
+\end{equation}
+以 $C_a=0.4$、$C_\nu=0.4$、$C_\sigma=0.5$ 起步，零分母项视为无限大。在界面上另验逐面 Courant 数 $\le0.5$。有时变载荷还需解析压力上升时间、约束加速度位移。系数是保守试算值，需做时间步减半对照。
+
+\begin{enumerate}
+\item 必要时先重网格，完成面流量投影。交换 $C,\qvec$ 幽灵格、处理物理边界。选步长，保存可回滚状态，冻结 $w_f^n,c_i^\star,\uvec_i^n$。
+\item 按轮换方向重构、裁剪、交换和同步 $Q,F,M,\bm H$，逐向更新式~\eqref{eq:WY}、\eqref{eq:mom}。每向使用更新后的 $C,\qvec$，冻结量不变。每个方向都先同步后作散度。
+\item 重算密度与黏度、黏性应力和界面几何。由式~\eqref{eq:poisson} 得到新面速度，回写中心动量。若散度、有界性或保护带失效，全秩共同回退并修正原因。
+\item 接受后更新时钟，记录误差和事件，最后写快照。这是一阶时间基线。下一步采用半步预测、半步面投影，从原始状态用中点速度和中点力重做全步。用制造解确认实际阶数。
+\end{enumerate}
+\sub{可复用和需要新增的接口}
+{\small\begin{tabularx}{\linewidth}{@{}P{53mm}Y@{}}
+\toprule
+代码入口 & 接入方式（建议）\\
+\midrule
+\code{src/mesh/mesh.hpp} & 复用 \code{Mesh}、每块几何、Morton 分区和 2:1 平衡。零细化也走分块路径。\\
+\code{src/field/field.hpp} & 单元和面场分开。面法向多一个索引，需显式管理同层共享面的所有者和副本。\\
+\code{src/equation/face_flux.hpp} & 用 \code{FaceFlux} 分组存通量密度。独立持久面速度与求解器压力场，不能把一次性 RHS 通量当成下一步速度。\\
+\code{src/amr/}、\code{src/io/} & 保留 AMR 配置。新增界面标记和 PLIC 迁移，扩展 Silo 输出策略及输入检查，避免依赖理想气体 EOS。\\
+\bottomrule
+\end{tabularx}}
+
+\secpage{代码改动与并行边界}
+\sub{保留可压缩基线，单独组织投影步}
+可压缩基线使用 \code{euler} 或 \code{navier_stokes}，组合 Riemann 通量、显式积分器和可选能量沉积。不可压缩投影需要全域椭圆约束。新增 \code{HELIOSK_MODEL=ins_vof}，按目标选择源文件与测试，在 \code{src/main.cpp} 复用 MPI、Kokkos 生命周期。下表列出主要模块，实测范围见第~\ref{sec:implemented} 节。
+
+{\small\begin{tabularx}{\linewidth}{@{}P{57mm}Y@{}}
+\toprule
+代码位置 & 责任和测试目标\\
+\midrule
+\code{src/run/ins_vof.cpp} & 维护投影步、时间步、重网格和诊断。使用独立两相参数，不实例化声速、能量或 IBM 静壁。\\
+\code{src/vof/interface.hpp} & 盒裁剪、截距逆解、法向、高度函数、曲率和细化几何。测试随机平面、球体及平移不变性。\\
+\code{src/vof/advection.hpp} & 相体积、质量与动量联合扫掠。以高密度比平移及回旋输运验证。\\
+\code{src/equation/projection.hpp} & 叶网格梯度、散度、线性求解、边界与面速度约束。制造解同时测压力、速度和散度。\\
+\code{src/vof/input.hpp} 等 & 新输入显式给出物性、几何、驱动类型、扰动、域和容差。禁止冲量与能量沉积同时开启。添两相输出策略，脱离当前 \code{ModelType} 特定的原始量转换。\\
+\bottomrule
+\end{tabularx}}
+\sub{Cabana 的三处细节会影响守恒}
+以下符号位于 \code{extern_libs/src/Cabana/grid/src/} 目录。具体参见文件\par\code{Cabana_Grid_AdaptiveHalo.hpp} 和 \code{Cabana_Grid_AdaptiveMesh.hpp}。
+
+\begin{enumerate}
+\item \code{DeviceFluxPackFunctor} 对子面求平均。存 $Q/(A\Delta t),F/(A\Delta t),M/(A\Delta t),\bm H/(A\Delta t)$ 后同步，再乘粗面面积和时间。若直接存积分量，必须另写求和逻辑。当前用独立面速度和四分量通量场，质量通量在局部计算，未超过 \code{device_halo_max_comp=8}。
+\item \code{AdaptiveFluxSync} 负责粗细面，不能替代同层面去重。当前用同一压力模板与交换后的幽灵格在相邻块复算共享面。若改用非对称模板，应指定唯一所有者并交换面值。
+\item \code{AdaptiveHalo} 的单元延拓和 \code{transferAdaptiveArrayOnRegrid} 的通用限制器不能推断两侧界面。增加几何传输策略，复用 MPI 邻接与迁移计划。压力迭代保持线性，面速度用独立约束。逐次适配只跨一级。
+\end{enumerate}
+
+\secpage{本机可以分辨多薄的液膜}\label{sec:budget}
+\sub{先做几何预算}
+设最大展开半径为 $R_s$，液膜本体占初始球体积的比例为 $\eta_s$。均匀平盘只给出平均厚度估计
+\begin{equation}
+ \bar h=\frac{\eta_sD_0^3}{6R_s^2},\qquad
+ N_D=D_0/\Delta_{\min}\ \gtrsim\ 6 n_h(R_s/D_0)^2/\eta_s .
+\end{equation}
+若 $D_0=30\um$、$R_s=5D_0$、$\eta_s=0.5$，则 $\bar h=100$ nm。取膜厚目标 $n_h=6$ 格，需 $N_D\gtrsim1800$，局部薄颈还会更苛刻。M11 在部分工况测得数十纳米厚度。该量级说明单平面 VOF 无法靠粗网格追踪完整的晚期破裂。
+
+\sub{成本随细化增长}
+假设圆盘上仅覆盖一层厚 16 格的细块，格数约为 $\pi(5N_D)^2\,16$。按每个有效格 256 字节估量场存储。下表不计幽灵格、额外加密层、MPI、压力多重网格和 Krylov 向量。速度假定单方向 $100\ms$，物性取 $\rho_\ell=7000$、$\sigma=0.544$，忽略轻相密度，仅比较对流和毛细限制。
+\begin{center}\small
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+$N_D$ & $\Delta_{\min}$ (nm) & 细格数（百万） & 估计内存 (GiB)& 到 $5\us$ 约需步数\\
+\midrule
+64&469&5.15&1.23&2\,667\\
+128&234&20.59&4.91&5\,334\\
+256&117&82.35&19.63&10\,667\\
+512&58.6&329.42&78.54&21\,334\\
+1024&29.3&1317.68&314.16&44\,067\\
+\bottomrule
+\end{tabular}
+\end{center}
+仅 $16^3$ 块加四层幽灵格，全分配场的存储倍率即为 $(24/16)^3=3.375$。这台 16 GiB 机器上先做小盒子、局部液丝和中等展平率的全三维测试，量完每格峰值内存后再定最大块数。多开 MPI 进程不会增加物理内存。全盘高展平比不能以本表粗网格作为定量碎滴谱依据。
+
+\sub{欠分辨时保留什么结论}
+优先报告首次失去可信分辨率之前的展平、液缘模态与粗液丝动力学。若膜内出现一格两界面，考虑 R2P 双平面和几何矩输运~\cite{T16}。PCIC 圆柱重构可作为细丝后续研究，但其几何验证尚不能替代张力和夹断验证~\cite{M04}。如需研究膜孔，预设独立于网格的物理孔核尺度和触发统计，做质量再分配并报告其对动能、表面能的影响~\cite{M07,M14}。无独立标定时只做敏感性研究。
+
+\secpage{从局部算法到完整三维的验证}\label{sec:validate}
+\sub{同代码对照给出的量级}
+Rossi 等~\cite{V10} 在同一求解器内比较 TVD 代数 VOF 和 PLIC 几何 VOF。下表为其 Rider--Kothe 反转涡数据（式 41、图 3，周期 8、初始直径 0.3），误差定义为 $E=\sum_i|C_i(T)-C_i(0)|\Delta x\Delta y$。保留其原始文件 \code{V10_eshape.dat}。
+\begin{center}\small
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+网格 & $64^2$ & $128^2$ & $256^2$ & $512^2$\\
+\midrule
+TVD 代数 $E$ & $2.526\times 10^{-2}$ & $5.621\times 10^{-3}$ & $2.100\times 10^{-3}$ & $1.124\times 10^{-3}$\\
+PLIC 几何 $E$ & $1.890\times 10^{-2}$ & $2.585\times 10^{-3}$ & $9.366\times 10^{-4}$ & $2.116\times 10^{-4}$\\
+\bottomrule
+\end{tabular}
+\end{center}
+在 $512^2$ 上 PLIC 误差为 TVD 的约 19\%。这个比较只隔离了无张力的输运，不能据此预测锡液丝夹断误差。THINC 的界面构造也不同于这里的 TVD 格式~\cite{V12}。
+
+\sub{按物理过程逐项验收}
+{\small\begin{tabularx}{\linewidth}{@{}P{32mm}Y@{}}
+\toprule
+顺序与算例 & 定量检验。下列容差是双精度开发目标，须记录网格和步数。\\
+\midrule
+1 \quad 两相投影 & 周期正弦制造解、粗细面斜线性压力、分层变系数通量连续。相对残差 $<10^{-10}$，$\Delta t\|\Div w\|_\infty<10^{-10}$。查压力零空间与棋盘格。\\
+2 \quad 几何与对流 & 斜平面、旋转开槽圆、反转涡、三维拉伸回流。纯对流一周期相对体积误差 $<10^{-10}$，越界量 $<10^{-12}$，形状误差随加密下降。\\
+3 \quad 大密度差 & 无张力匀速液滴，密度比逐步升至 $10^4$，含对角跨秩。相对速度极差目标 $<10^{-8}$。重复细化、粗化，比较固定网格。\\
+4 \quad 张力与黏性 & 静圆柱/球，压差 $\sigma/R,2\sigma/R$。先固定解析曲率再切换高度函数。$R/\Delta\ge32$ 时压差误差目标 $<1\%$，寄生流随加密减小。另跑两层剪切流。\\
+5 \quad 动态毛细 & 小振幅球 $l=2$ 轻外相极限 $\omega^2=8\sigma/(\rho_\ell R^3)$，周期误差目标 $<2\%$。预置膜孔测 $U_{\rm TC}=\sqrt{2\sigma/(\rho_\ell h)}$，比较充分发展期。\\
+6 \quad 液丝与 AMR & 周期圆柱以 $kr_j=0.4,0.697,1.2$ 比增长率与稳定性。有限丝比较端缩和多点夹断。用相同最细网格对比均匀、静态加密和动态加密。\\
+\bottomrule
+\end{tabularx}}
+
+每层测试分别在 1、2、4 个 MPI 进程下运行，改变块大小和重分区时刻。压力误差去掉常数，静滴寄生流同时报告 $\mu_\ell\max|\uvec|/\sigma$ 与 $\max|\uvec|/\sqrt{\sigma/(\rho_\ell R)}$。只有通过局部测试才解释整滴结果。
+
+\secpage{如何判定液丝真的脱离}
+\sub{破坏轴对称的方式要可追溯}
+二维平面圆滴是无限长圆柱。轴对称代码还需径向体积权重和方位曲率~\cite{V08}，仍不产生三维周向液丝。首个端到端算例直接用完整三维球，先保留无扰动对照，再加入可重复的带限扰动。例如给冲量乘上
+\begin{equation}
+ 1+\epsilon\sum_{m=m_1}^{m_2} b_m\sin^m\theta\cos(m\phi+\psi_m),
+ \qquad m_1\ge2,\qquad \sum_m b_m^2=1 .
+\end{equation}
+用非轴对称实球谐延拓到内部，$l\ge m$。仅用勒让德展开会丢掉方位扰动。保持冲量非负，再核对总冲量和形变能。无实测谱时，先取 $\epsilon=0,10^{-4},10^{-3},10^{-2}$ 做敏感性，固定物理波段和相位跨网格对照。波段需要在最粗对照网格上也能分辨。至少做一组转动光轴和多随机相位对照，区分物理放大与网格四重对称~\cite{M05,T14}。
+
+\sub{从守恒场提取可观测量}
+\begin{enumerate}
+\item 在随质心参考系沿光轴积分 $h_{\rm proj}=\int C\dd z$。膜面倾斜时改沿局部法向求厚度。若射线发生多次穿越，分层报告。沿半径从膜内向外找到连续厚度峰给液缘中心 $R(\phi,t)$，另报外缘和液丝尖端，避免少数长丝控制半径。
+\item 去除平移影响，对 $R-\bar R$ 做角向傅里叶分解。报告主模态、谱宽、峰值、首个可见时刻、峰间合并与最大液丝数。阈值与实验成像分辨率匹配。伸出长度、最细颈径、端部体积和供液通量随时间输出。
+\item 以相邻 PLIC 液体在公共子面上的非零连通面积建立连通图。在 MPI 边界合并等价标签。追踪母体与分支的重叠体积，连续多帧分离才记为脱落，时间回溯到首次分开。对连通容差、输出间隔和最小体积做敏感性。
+\item 每个碎滴用 $V_f=\sum C_iV_i$，$d_f=(6V_f/\pi)^{1/3}$，速度按液相质量加权。导出径向、轴向分量和实验投影。另记逃逸体积、再并合、液膜孔洞、尚未分辨的小滴。不能把小滴删除后再重归一。
+\end{enumerate}
+
+\sub{将每次脱离变成可回查的数据}
+在事件附近加密时间采样，使液缘在两次记录间移动小于一格。事件表保留母体编号、子滴编号、时刻区间、最小颈径、局部网格间距、体积、质心、速度与判据状态。输出 $C,p,\uvec,\kappa,\Div w$、曲率回退标记、网格层和连通标签，Silo 快照与事件表共用步号。
+\markbox{初始筛查建议为膜厚至少 6 格、丝径至少 10 格、计入统计的碎滴直径至少 8 格。跨网格比较统一用最粗网格对应的物理下限，另扫阈值。夹断最后几格始终受离散影响，靠颈径轨迹、断裂时刻及有限尺寸碎滴统计的收敛给出可信范围。}
+
+\secpage{用独立实验量做交叉验证}
+\sub{半径、膜厚与质量分配}
+M11 的锡膜厚度由透射与孔缘回缩两种方法测量。其式 (5)--(7) 可用于相同工况下的外区自相似检验，$U$ 在这里是质心平动速度。
+\begin{equation}
+ x=\frac{r}{Ut},\qquad y=\frac{h}{D_0}\left(\frac{Ut}{D_0}\right)^2,\qquad
+ y\simeq\frac{1}{1.65+6.9x-2.4x^2}.
+\end{equation}
+仅比较已展平的膜区，排除中心厚核、液缘、孔洞和早期厚球。超出文献所测径向区间不外推。以 $2\pi\int h(r)r\dd r$ 或直接三维分区积分给出留膜体积。Liu 的博士论文汇集了这组实验~\cite{M13}。Bierens 的模拟可辅助检查展平曲线与厚度是否同时吻合~\cite{T15}。
+
+把烧蚀和脱落分开。若 $M_0$ 为打击前质量，$M_a$ 为上游烧蚀质量，需检查
+\begin{equation}
+ M_0-M_a=M_{\rm centre}+M_{\rm sheet}+M_{\rm rim}+M_{\rm lig}
+ +M_{\rm frag}+M_{\rm out}+M_{\rm unresolved}+\varepsilon_M.
+\end{equation}
+各区互斥，$M_{\rm unresolved}$ 只包括仍在域内、已计量但低于分类阈值的液体。若 $M_a$ 未知，基线只对实际交接液体总质量归一化。M10 图 8--9 单列中心残余和烧蚀损失，不能把实验中所有少掉的膜质量解释成碎滴。
+
+\sub{脱落速度与数量}
+\begin{itemize}
+\item 对照 M09 图 5(f)，画 $u_{f,r}/V$ 对 $t_d/\tau_L$，并叠加 $\dot R/V$。同时给出连通图的真实分离时刻与由碎滴轨迹反推的表观时刻。实验显示碎滴可快于当时的液缘，长丝在较晚时刻出现多点断裂。
+\item 对照 M10 图 2，分别检验起始时刻 $t_{\rm onset}/\tau_L\simeq263/\We_{e,D}$ 和近线性脱滴阶段 $\dot N_f\tau_L\simeq 1.0\,\We_{e,D}^{3/4}$，不要用整个扩张与回缩期的平均斜率。分别输出数量加权和体积加权粒径分布及累计质量。
+\item 由同一三维结果合成沿实验视线的投影，匹配曝光、空间分辨率和最小可见直径。比较原生三维统计和模拟成像统计，辨认前后遮挡及细滴漏检。
+\end{itemize}
+\sub{接受或停止的判据}
+固定载荷、物性、域和扰动谱，做三级空间分辨率、步长减半、外域扩大和轻相比值扫描。建议相邻最细两组的最大半径差 $<3\%$、主模态和首次脱落时间差 $<10\%$、共同截止以上累计脱落质量差 $<10\%$。接近零改报绝对误差。多发次用置信区间。仅当数值变化小于实验不确定度和待测效应时才做物理归因。若膜先出现随网格漂移的孔，局限在破孔前或重新建模。
+
+\secpage{可压缩基线与原定实施次序}\label{sec:local}
+\sub{引入 VOF 之前的本机验证}
+基线提交 \code{ace8e01}。本次用 macOS arm64、Apple Clang 17、CMake 4.2.3、Open MPI 5.0.9，选择三维 Release、\code{HELIOSK_MODEL=euler}。Kokkos 仅开 Serial，关闭 CUDA 与 OpenMP。MPI 进程各自推进本地块。完整依赖、脚本选项和可复现命令见同目录 \code{cpu-mpi.md}。
+\begin{quote}\small
+\begin{verbatim}
+cd build/cpu-mpi
+mpiexec -np 2 ./heliosk ../../examples/sod_amr.yaml
+mpiexec -np 2 ./heliosk_tests '[amr]~[ibm]' --order decl
+\end{verbatim}
+\end{quote}
+\begin{tabularx}{\linewidth}{@{}P{43mm}Y@{}}
+\toprule
+实测内容 & 结果及局限\\
+\midrule
+双进程 Sod AMR & 563 步到 $t=0.2$，末态 30 个叶块，7 帧 Silo。验证了分块并行和重网格。\\
+独立 AMR 和冒烟测试 & 排除 IBM 的 7 个 AMR 用例均通过。\code{mpi_smoke} 和 \code{laser_mpi} 通过。\\
+综合 \code{mpi_solver} & 每个进程 35/37 通过。两个 IBM 算例指定块长 6，当前 WENO7 的 4 层幽灵格要求可细化块长至少 8。单进程也失败，保留原测试。\\
+\bottomrule
+\end{tabularx}
+\sub{按依赖顺序开发}
+\begin{enumerate}
+\item \textbf{先做投影。} 在统一多块网格上完成面所有权、散度、梯度、边界与常密度压力解。用单相涡和变系数制造解扩展到静态粗细界面。提前评估 MPI 规约时间。
+\item \textbf{再加界面。} 独立完成 PLIC 裁剪及 WY 扫掠，再接通动量和黏性。先测大密度比平移，再开表面张力做静滴、毛细波和有限丝。
+\item \textbf{接入动态 AMR。} 完成几何传输、保护带和重投影。固定网格、静态 AMR 与动态 AMR 必须在同一物理尺度上对照。到此才开启三维扰动。
+\item \textbf{最后做锡滴。} 先用 T12 的中等展平工况检查形态，再对照 M09、M10。若达到内存上限，提取已收敛的局部液缘及供液历史，做三维局部拉丝试验。局部结果只解释机制，不能反推未经验证的整滴总碎片数。
+\end{enumerate}
+\markbox{\textbf{第一项有物理解释力的交付} 是在相同压力冲量下同时复现展平速度、展平曲线和已分辨的膜厚，并检查粗细网格交界是否人为激发周向失稳。后续才对液丝和碎滴作定量预测。}
+
+\input{validation.tex}
+\input{grid_validation.tex}
+\input{references.tex}
+\end{document}
