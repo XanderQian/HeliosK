@@ -256,14 +256,32 @@ class Mesh
         if ( !next_ggrid->adapt( local_flags, safety_zone ) )
             return false;
 
+        replaceGrid( std::move( next_ggrid ) );
+        return true;
+    }
+
+    /*!
+      \brief Repartition a checkpoint forest before allocating its fields.
+
+      \param leaves Identical global Morton sequence on all ranks. Restore
+      data for local blocks using the new grid's localBeginGid().
+    */
+    void restoreLeaves( std::vector<block_id_type> leaves )
+    {
+        replaceGrid( std::make_shared<global_grid_type>(
+            _global_grid->comm(), _global_mesh, _global_grid->periodic(),
+            std::move( leaves ) ) );
+    }
+
+  private:
+    void replaceGrid( std::shared_ptr<global_grid_type> next_ggrid )
+    {
         _global_grid = std::move( next_ggrid );
         _local_grid = Cabana::Grid::createLocalGrid(
             _global_grid, _local_grid->haloCellWidth() );
         cacheDeviceGeometry();
-        return true;
     }
 
-  private:
     void cacheDeviceGeometry()
     {
         _block_inv_dx =

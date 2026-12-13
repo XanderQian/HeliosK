@@ -286,6 +286,18 @@ devicePackCell( const Impl::DevicePatchTask& t, const int i, const int j,
         }
     }
 
+    // Use the same optional geometric child rule as regrid transfer. The
+    // source level (including corners and physical ghosts) has already been
+    // filled before this coarse-to-fine pass. Output is relative to the
+    // destination cell, not the start of the exchange.
+    if constexpr ( requires {
+                       is_admissible.prolong( u, sb, c, sign, out + base );
+                   } )
+    {
+        if ( is_admissible.prolong( u, sb, c, sign, out + base ) )
+            return;
+    }
+
     Scalar uc[device_halo_max_comp];
     Scalar gx[device_halo_max_comp];
     Scalar gy[device_halo_max_comp];
@@ -706,6 +718,16 @@ KOKKOS_INLINE_FUNCTION void deviceEvalTransferCell(
         }
     }
 
+    // A geometric interface can split a mixed parent directly. Return
+    // false for smooth cells to retain the standard limited interpolation.
+    if constexpr ( requires {
+                       is_admissible.prolong( u_old, sb, c, sign, out );
+                   } )
+    {
+        if ( is_admissible.prolong( u_old, sb, c, sign, out ) )
+            return;
+    }
+
     Scalar uc[device_halo_max_comp];
     Scalar gx[device_halo_max_comp];
     Scalar gy[device_halo_max_comp];
@@ -1100,7 +1122,10 @@ class AdaptiveHalo
       \param array          Target cell array.
       \param is_admissible  Predicate (const value_type* u) -> bool validating
                             prolonged child states; returns false to trigger
-                            piecewise-constant parent fallback.
+                            piecewise-constant parent fallback. If supplied,
+                            prolong(view, block, index, sign, out) can write
+                            all components and return true to replace the
+                            default coarse-to-fine interpolation.
       \param fill_level_bc  Callback (int level) invoked right after interior
                             ghosts at that level are ready.
     */

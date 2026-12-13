@@ -29,6 +29,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -494,6 +495,29 @@ class GlobalGrid<AdaptiveMesh<Scalar, NumSpaceDim>>
         MPI_Comm_rank( _comm, &_comm_rank );
         MPI_Comm_size( _comm, &_comm_size );
         buildRootLeaves();
+    }
+
+    /*!
+      \brief Recover a complete forest in checkpoint order.
+
+      All ranks supply the same global leaves in strictly increasing Morton
+      order. Their indices are preserved as global ids for the field records.
+      Ownership is recomputed for the current communicator.
+    */
+    GlobalGrid( MPI_Comm comm,
+                const std::shared_ptr<GlobalMesh<mesh_type>>& global_mesh,
+                const std::array<bool, NumSpaceDim>& periodic,
+                std::vector<block_id_type> leaves )
+        : _comm( comm )
+        , _global_mesh( global_mesh )
+        , _periodic( periodic )
+    {
+        if ( leaves.empty() || leaves.size() > std::numeric_limits<int>::max() )
+            throw std::runtime_error( "AdaptiveMesh: invalid leaf count" );
+        MPI_Comm_rank( _comm, &_comm_rank );
+        MPI_Comm_size( _comm, &_comm_size );
+        installLeaves( std::move( leaves ) );
+        validateForest();
     }
 
     MPI_Comm comm() const { return _comm; }
@@ -1129,6 +1153,50 @@ class GlobalGrid<AdaptiveMesh<Scalar, NumSpaceDim>>
                                                               rr );
             } );
         installLeaves( std::move( roots ) );
+    }
+
+    //! Reject holes, overlaps and inadmissible neighbors before exposing gids.
+    void validateForest() const
+    {
+        std::vector<std::size_t> counts( maxLevel() + 1 );
+        for ( int g = 0; g < numGlobalLeaves(); ++g )
+        {
+            const auto& blk = _leaves[g];
+            if ( blk.level < 0 || blk.level > maxLevel() )
+                throw std::runtime_error( "AdaptiveMesh: invalid leaf level" );
+            for ( std::size_t d = 0; d < NumSpaceDim; ++d )
+                if ( blk.coord[d] >=
+                     static_cast<std::uint32_t>( numBlocks( blk.level, d ) ) )
+                    throw std::runtime_error(
+                        "AdaptiveMesh: leaf outside domain" );
+            if ( g > 0 &&
+                 !Impl::adaptiveMortonLess<NumSpaceDim>(
+                     _leaves[g - 1], blk, maxLevel(), shape().refine_ratio ) )
+                throw std::runtime_error(
+                    "AdaptiveMesh: leaves must be unique and Morton ordered" );
+            if ( blk.level > 0 &&
+                 coveringLeafLevel( _leaf_map, blk.level - 1,
+                                    parentId( blk ).coord ) >= 0 )
+                throw std::runtime_error( "AdaptiveMesh: overlapping leaves" );
+            ++counts[blk.level];
+        }
+
+        // Disjoint dyadic leaves cover the box iff their total volume equals
+        // that of the roots. Sum in whole blocks to avoid roundoff at depth.
+        const auto children = shape().numChildren();
+        for ( int l = maxLevel(); l > 0; --l )
+        {
+            if ( counts[l] % children != 0 )
+                throw std::runtime_error( "AdaptiveMesh: incomplete subtree" );
+            counts[l - 1] += counts[l] / children;
+        }
+        std::size_t roots = 1;
+        for ( const int n : shape().root_blocks )
+            roots *= n;
+        if ( counts[0] != roots )
+            throw std::runtime_error( "AdaptiveMesh: incomplete forest" );
+        if ( !checkBalanceInvariant() )
+            throw std::runtime_error( "AdaptiveMesh: unbalanced forest" );
     }
 
     void installLeaves( std::vector<block_id_type>&& sorted_leaves )
