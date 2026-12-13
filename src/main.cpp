@@ -1,7 +1,13 @@
 #include <Kokkos_Core.hpp>
 #include <mpi.h>
 
+#ifdef HELIOSK_MODEL_INS_VOF
+#include "run/ins_vof.hpp"
+using Solver = heliosk::run::InsVofSolver;
+#else
 #include "run/solver.hpp"
+using Solver = heliosk::run::Solver;
+#endif
 
 int main( int argc, char** argv )
 {
@@ -10,7 +16,7 @@ int main( int argc, char** argv )
     {
         if ( argc > 1 )
         {
-            heliosk::run::Solver solver( MPI_COMM_WORLD, argv[1] );
+            Solver solver( MPI_COMM_WORLD, argv[1] );
             solver.run();
         }
     }

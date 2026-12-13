@@ -1,0 +1,71 @@
+# SI, post-pulse motion in the centre-of-mass frame. 67 um, 7 mJ.
+# Laser parameters from Liu et al., PR Fluids 7, 083601, Fig. 2.
+# The effective optical and recoil coefficients below are illustrative.
+mesh:
+  low_corner: [-1.28e-4, -1.28e-4, -9.6e-5]
+  high_corner: [1.28e-4, 1.28e-4, 9.6e-5]
+  num_cells: [32, 32, 24]
+  periodic: [false, false, false]
+amr:
+  enable: true
+  max_level: 2
+  block_cells: [8, 8, 8]
+  regrid_interval: 2
+  # Protect all interfaces at 4 um, select thinner structures for 2 um.
+  geometry:
+    axis: z
+    interface_level: 1
+    film_cells: 6
+    rim_cells: 10
+    ligament_cells: 12
+    hysteresis: 1.2
+phases:
+  rho_liquid: 7000.0
+  rho_gas: 0.7
+  mu_liquid: 1.8e-3
+  mu_gas: 1.8e-5
+  sigma: 0.54
+droplet:
+  center: [0, 0, 0]
+  radius: 3.35e-5
+  degree: 12
+laser:
+  enabled: true
+  coupling: pressure_impulse
+  surface: sphere
+  latitudes: 64
+  azimuths: 96
+  pulses:
+    - {id: 1, type: gaussian, energy: 7.0e-3, fwhm: 1.0e-8}
+  beams:
+    - id: 1
+      pulse_id: 1
+      wavelength: 1.064e-6
+      grid_type: radial
+      num_rays: 4194304
+      profile: gaussian
+      lens_position: [0, 0, -3.0e-4]
+      target_position: [0, 0, 0]
+      lens_semi_axes: [2.5e-4, 2.5e-4]
+      target_semi_axes: [2.5e-4, 2.5e-4]
+      # 135 um FWHM diameter = 2 sqrt(ln 2) times a decay radius.
+      decay_radii: [8.107576e-5, 8.107576e-5]
+ablation:
+  model: empirical
+  absorptance: 0.30
+  reference_intensity: 1.0e13
+  reference_pressure: 1.0e9
+  exponent: 1.0
+time:
+  end: 2.0e-6
+  max_dt: 1.0e-8
+  max_steps: 1500
+  cfl: 0.4
+projection:
+  tolerance: 1.0e-11
+  max_iterations: 1000
+output:
+  directory: tin_laser_amr
+  plot_interval: 20
+  fragments: true
+  fragment_interval: 1

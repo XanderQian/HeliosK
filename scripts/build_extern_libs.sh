@@ -35,8 +35,10 @@ SILO_SHA256="9fdf81303b8dc7fab941e365f4156fe48d0bb036cdfdcb59a7c2d218771576b6"
 SILO_SOURCE="${SOURCE_DIR}/Silo-${SILO_VERSION}"
 
 BUILD_TYPE="${BUILD_TYPE:-Release}"
-JOBS="${JOBS:-$(nproc)}"
+JOBS="${JOBS:-$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)}"
 KOKKOS_ARCH="${KOKKOS_ARCH:-NATIVE}"
+KOKKOS_OPENMP="${KOKKOS_OPENMP:-ON}"
+GENERATOR="${CMAKE_GENERATOR:-Ninja}"
 
 mkdir -p "${DOWNLOAD_DIR}" "${SOURCE_DIR}" "${BUILD_DIR}" "${INSTALL_DIR}"
 
@@ -103,7 +105,9 @@ extract_if_missing() {
 }
 
 need_command cmake
-need_command ninja
+if [[ "${GENERATOR}" == "Ninja" ]]; then
+  need_command ninja
+fi
 need_command curl
 need_command git
 need_command sha256sum
@@ -128,31 +132,32 @@ download_if_missing "${SILO_URL}" "${DOWNLOAD_DIR}/${SILO_ARCHIVE}"
 verify_sha256 "${DOWNLOAD_DIR}/${SILO_ARCHIVE}" "${SILO_SHA256}"
 extract_if_missing "${DOWNLOAD_DIR}/${SILO_ARCHIVE}" "${SILO_SOURCE}"
 
-kokkos_arch_args=()
+kokkos_arch_arg=""
 if [[ "${KOKKOS_ARCH}" != "NONE" ]]; then
-  kokkos_arch_args+=("-DKokkos_ARCH_${KOKKOS_ARCH}=ON")
+  kokkos_arch_arg="-DKokkos_ARCH_${KOKKOS_ARCH}=ON"
 fi
 
-echo "==> configuring Kokkos ${KOKKOS_BRANCH} (OpenMP CPU backend, arch=${KOKKOS_ARCH})"
-cmake -S "${KOKKOS_SOURCE}" -B "${BUILD_DIR}/kokkos" -G Ninja \
+echo "==> configuring Kokkos ${KOKKOS_BRANCH} (Serial, OpenMP=${KOKKOS_OPENMP}, arch=${KOKKOS_ARCH})"
+cmake -S "${KOKKOS_SOURCE}" -B "${BUILD_DIR}/kokkos" -G "${GENERATOR}" \
   -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
   -DCMAKE_INSTALL_PREFIX="${INSTALL_DIR}/kokkos" \
   -DCMAKE_INSTALL_LIBDIR=lib \
   -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
   -DBUILD_SHARED_LIBS=OFF \
   -DKokkos_ENABLE_SERIAL=ON \
-  -DKokkos_ENABLE_OPENMP=ON \
+  -DKokkos_ENABLE_OPENMP="${KOKKOS_OPENMP}" \
+  -DKokkos_ENABLE_CUDA=OFF \
   -DKokkos_ENABLE_TESTS=OFF \
   -DKokkos_ENABLE_BENCHMARKS=OFF \
   -DKokkos_ENABLE_EXAMPLES=OFF \
-  "${kokkos_arch_args[@]}"
+  ${kokkos_arch_arg:+"${kokkos_arch_arg}"}
 
 echo "==> building and installing Kokkos"
 cmake --build "${BUILD_DIR}/kokkos" --parallel "${JOBS}"
 cmake --install "${BUILD_DIR}/kokkos"
 
 echo "==> configuring yaml-cpp ${YAML_VERSION}"
-cmake -S "${YAML_SOURCE}" -B "${BUILD_DIR}/yaml-cpp" -G Ninja \
+cmake -S "${YAML_SOURCE}" -B "${BUILD_DIR}/yaml-cpp" -G "${GENERATOR}" \
   -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
   -DCMAKE_INSTALL_PREFIX="${INSTALL_DIR}/yaml-cpp" \
   -DCMAKE_INSTALL_LIBDIR=lib \
@@ -170,7 +175,7 @@ cmake --build "${BUILD_DIR}/yaml-cpp" --parallel "${JOBS}"
 cmake --install "${BUILD_DIR}/yaml-cpp"
 
 echo "==> configuring Silo ${SILO_VERSION} (static PDB driver)"
-cmake -S "${SILO_SOURCE}" -B "${BUILD_DIR}/silo" -G Ninja \
+cmake -S "${SILO_SOURCE}" -B "${BUILD_DIR}/silo" -G "${GENERATOR}" \
   -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
   -DCMAKE_INSTALL_PREFIX="${INSTALL_DIR}/silo" \
   -DCMAKE_INSTALL_LIBDIR=lib \
@@ -189,12 +194,12 @@ cmake --build "${BUILD_DIR}/silo" --parallel "${JOBS}"
 cmake --install "${BUILD_DIR}/silo"
 
 echo "==> configuring vendored Cabana"
-cmake -S "${CABANA_SOURCE}" -B "${BUILD_DIR}/cabana" -G Ninja \
+cmake -S "${CABANA_SOURCE}" -B "${BUILD_DIR}/cabana" -G "${GENERATOR}" \
   -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
   -DCMAKE_INSTALL_PREFIX="${INSTALL_DIR}/cabana" \
   -DCMAKE_PREFIX_PATH="${INSTALL_DIR}/kokkos;${CONDA_PREFIX:-}" \
   -DCabana_REQUIRE_SERIAL=ON \
-  -DCabana_REQUIRE_OPENMP=ON \
+  -DCabana_REQUIRE_OPENMP="${KOKKOS_OPENMP}" \
   -DCabana_REQUIRE_MPI=ON \
   -DCabana_REQUIRE_ARBORX=OFF \
   -DCabana_REQUIRE_ALL=OFF \
@@ -212,7 +217,7 @@ cmake --build "${BUILD_DIR}/cabana" --parallel "${JOBS}"
 cmake --install "${BUILD_DIR}/cabana"
 
 echo "==> configuring indicators ${INDICATORS_BRANCH}"
-cmake -S "${INDICATORS_SOURCE}" -B "${BUILD_DIR}/indicators" -G Ninja \
+cmake -S "${INDICATORS_SOURCE}" -B "${BUILD_DIR}/indicators" -G "${GENERATOR}" \
   -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
   -DCMAKE_INSTALL_PREFIX="${INSTALL_DIR}/indicators" \
   -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
@@ -225,7 +230,7 @@ cmake --build "${BUILD_DIR}/indicators" --parallel "${JOBS}"
 cmake --install "${BUILD_DIR}/indicators"
 
 echo "==> configuring ArborX ${ARBORX_BRANCH}"
-cmake -S "${ARBORX_SOURCE}" -B "${BUILD_DIR}/arborx" -G Ninja \
+cmake -S "${ARBORX_SOURCE}" -B "${BUILD_DIR}/arborx" -G "${GENERATOR}" \
   -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
   -DCMAKE_INSTALL_PREFIX="${INSTALL_DIR}/arborx" \
   -DCMAKE_PREFIX_PATH="${INSTALL_DIR}/kokkos;${CONDA_PREFIX:-}" \

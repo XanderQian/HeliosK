@@ -195,7 +195,6 @@ LaserConfig parseLaserInput( const YAML::Node& root, Scalar eos_gamma )
     require( c.hydro_scheme == "configured" || c.hydro_scheme == "pcm_hlle",
              "hydro_scheme must be configured or pcm_hlle" );
     read( node, "device_aware_mpi", c.device_aware_mpi );
-    read( node, "random_seed", c.random_seed );
     require( c.coupling == "lie" || c.coupling == "strang_midpoint",
              "coupling must be lie or strang_midpoint" );
     positive( c.coulomb_log_min, "coulomb_log_min" );
@@ -236,6 +235,21 @@ LaserConfig parseLaserInput( const YAML::Node& root, Scalar eos_gamma )
         require( c.write_ray_paths_every >= 0 && c.max_path_points >= 2,
                  "invalid ray path sampling limits" );
     }
+    parseBeams( node, c );
+    for ( const auto& beam : node["beams"] )
+        require( !beam["azimuthal_modes"],
+                 "azimuthal_modes requires the ins_vof laser coupling" );
+    return c;
+}
+
+//---------------------------------------------------------------------------//
+void parseBeams( const YAML::Node& node, LaserConfig& c )
+{
+    using namespace input_detail;
+    require( node && node.IsMap(), "laser must be a mapping" );
+    read( node, "random_seed", c.random_seed );
+    c.pulses.clear();
+    c.beams.clear();
     require( node["pulses"] && node["pulses"].IsSequence() &&
                  node["pulses"].size() > 0,
              "pulses must be nonempty" );
@@ -246,6 +260,12 @@ LaserConfig parseLaserInput( const YAML::Node& root, Scalar eos_gamma )
         read( p, "id", pulse.id );
         require( pulse_ids.insert( pulse.id ).second, "duplicate pulse id" );
         read( p, "type", pulse.type );
+        const bool normalize = p["energy"] || p["fwhm"];
+        if ( normalize )
+            require( pulse.type == "gaussian" && p["energy"] && p["fwhm"] &&
+                         !p["peak_power"] && !p["sigma"],
+                     "Gaussian energy and fwhm must be supplied together "
+                     "without peak_power or sigma" );
         if ( pulse.type == "piecewise_linear" )
         {
             const auto points = p["points"];
@@ -272,18 +292,39 @@ LaserConfig parseLaserInput( const YAML::Node& root, Scalar eos_gamma )
                      "unknown pulse type" );
             read( p, "peak_power", pulse.peak_power );
             read( p, "start", pulse.start );
-            read( p, "end", pulse.end );
+            if ( normalize )
+            {
+                const Scalar fwhm = p["fwhm"].as<Scalar>();
+                positive( fwhm, "pulse fwhm" );
+                pulse.sigma = fwhm / std::sqrt( 8.0 * std::log( 2.0 ) );
+                pulse.center = pulse.start + 3.0 * pulse.sigma;
+            }
             read( p, "center", pulse.center );
+            if ( normalize )
+                pulse.end = pulse.center + 3.0 * pulse.sigma;
+            read( p, "end", pulse.end );
             read( p, "sigma", pulse.sigma );
             require( std::isfinite( pulse.start ) &&
                          std::isfinite( pulse.end ) && pulse.end > pulse.start,
                      "pulse end must exceed start" );
-            require( std::isfinite( pulse.peak_power ) &&
-                         pulse.peak_power >= 0.0,
-                     "peak_power must be nonnegative" );
             positive( pulse.sigma, "pulse sigma" );
             require( std::isfinite( pulse.center ),
                      "pulse center must be finite" );
+            if ( normalize )
+            {
+                // Normalize over the actual support, including clipped tails.
+                const Scalar energy = p["energy"].as<Scalar>();
+                positive( energy, "pulse energy" );
+                pulse.peak_power = 1.0;
+                const Scalar duration =
+                    pulse.integral( pulse.start, pulse.end );
+                positive( duration, "integrated Gaussian duration" );
+                pulse.peak_power = energy / duration;
+                positive( pulse.peak_power, "normalized peak_power" );
+            }
+            require( std::isfinite( pulse.peak_power ) &&
+                         pulse.peak_power >= 0.0,
+                     "peak_power must be nonnegative" );
         }
         c.pulses.push_back( pulse );
     }
@@ -352,7 +393,6 @@ LaserConfig parseLaserInput( const YAML::Node& root, Scalar eos_gamma )
     for ( const auto& beam : c.beams )
         total_rays += beam.num_rays;
     require( total_rays <= 10000000, "total beam ray count exceeds 10000000" );
-    return c;
 }
 } // namespace laser
 } // namespace heliosk
