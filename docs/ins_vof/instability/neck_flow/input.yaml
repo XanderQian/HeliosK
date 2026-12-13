@@ -1,0 +1,43 @@
+# SI. Periodic Rayleigh-Plateau test. A finite initial modulation
+# accelerates nonlinear necking. Numerical exterior, density ratio 1000.
+mesh:
+  low_corner: [-3.2e-5, -1.6e-5, -1.6e-5]
+  high_corner: [3.2e-5, 1.6e-5, 1.6e-5]
+  num_cells: [16, 8, 8]
+  periodic: [true, false, false]
+amr:
+  enable: true
+  max_level: 5
+  regrid_interval: 4
+  geometry:
+    axis: z
+    interface_level: 2
+    structure_level: 3
+    neck_cells: 20
+    ligament_cells: 5
+    hysteresis: 1.15
+  block_cells: [8, 8, 8]
+phases:
+  rho_liquid: 7000.0
+  rho_gas: 7.0
+  mu_liquid: 1.8e-3
+  mu_gas: 1.8e-5
+  sigma: 0.54
+droplet:
+  center: [0, 0, 0]
+  radius: 4.0e-6
+  waves: 1
+  modulation: 0.4
+time:
+  end: 2.0e-8
+  max_dt: 1.0e-9
+  max_steps: 1500
+  cfl: 0.4
+projection:
+  tolerance: 1.e-10
+  max_iterations: 1800
+output:
+  directory: tin_filament_amr
+  plot_interval: 0
+  geometry_interval: 4
+  fragments: true
