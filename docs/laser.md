@@ -6,6 +6,19 @@ the 2D two-phase model can additionally use reference Fresnel surface heating.
 There is no photoionization, non-equilibrium ionization kinetics, cold-solid
 EOS or validated solid-ablation model.
 
+## Shared incident light
+
+[`LaserSource`](../src/laser/laser_source.hpp) defines pulses, beams and ray
+sampling for both flow solvers. The shared input parser and beam generator
+use the same pulse integral and launch geometry. In planar 2D the power and
+energy are per metre of omitted depth.
+
+For compressible flow, [`LaserConfig`](../src/laser/laser_config.hpp) adds
+material and transport settings. `EnergyDeposition` adds absorbed power to
+the energy equation. The 3D geometric VOF solver uses the same incident rays
+to compute an [initial pressure impulse](ins_vof/laser.md) on a sphere.
+The 2D sharp-interface solver rejects laser coupling.
+
 ## Implemented physics and interfaces
 
 - Explicit SI units and a single-temperature material bridge (fixed-ionization
