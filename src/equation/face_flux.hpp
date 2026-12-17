@@ -61,7 +61,7 @@ class FaceFlux
     }
 
     //! Device counts of limited Euler reconstructions, limited face fluxes
-    //! and inconclusive LF splits. Includes repeated block faces and retries.
+    //! and inconclusive LF splits. Includes repeated block faces.
     auto limitCounts() const { return _limit_counts; }
 
     //! Synchronize fine face fluxes onto coarse-fine interfaces (no-op when

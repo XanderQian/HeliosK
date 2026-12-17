@@ -84,8 +84,6 @@ class Solver
 
     Scalar time() const { return _time; }
     int stepCount() const { return _step; }
-    //! Failed attempts since construction. Only accepted steps advance time.
-    int rejectedSteps() const { return _rejected_steps; }
 
     struct PositivityCounts
     {
@@ -93,7 +91,7 @@ class Solver
         unsigned long long fluxes;
         unsigned long long inconclusive_splits;
     };
-    //! Collective sum of face evaluations, including rejected attempts.
+    //! Collective sum of face evaluations, including repeated block faces.
     PositivityCounts positivityCounts() const;
 
     //! Synchronize sibling/cross-rank ghosts and physical boundaries on u.
@@ -118,6 +116,8 @@ class Solver
     //! Evolve until t_end while writing plotfiles every io_cfg.plot_interval
     //! steps (plus step 0 and the final step when plot_interval > 0).
     //! plot_time_interval additionally clips steps to physical output times.
+    //! An invalid stage throws on all ranks. The state advances in place
+    //! and must not be reused after such a failure.
     void evolve( Scalar t_end, Scalar cfl, const io::SiloConfig& io_cfg = {},
                  int max_steps = 1000000 );
 
@@ -146,7 +146,6 @@ class Solver
     mesh_type _mesh;
     std::unique_ptr<ibm::CutCellMesh<Scalar, Dim, MemorySpace>> _cut_mesh;
     field_type _state;
-    field_type _trial;
     field_type _stage;
     field_type _rhs;
     field_type _tentative_state;
@@ -158,7 +157,6 @@ class Solver
     std::unique_ptr<laser::EnergyDeposition> _laser;
     Scalar _time = 0.0;
     int _step = 0;
-    int _rejected_steps = 0;
 };
 
 } // namespace run

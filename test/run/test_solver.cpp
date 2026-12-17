@@ -1,5 +1,8 @@
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
+#include <sstream>
+#include <string>
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -7,6 +10,7 @@
 #include "../test_index.hpp"
 #include "boundary/boundary_set.hpp"
 #include "config.hpp"
+#include "hydro/positivity.hpp"
 #include "run/solver.hpp"
 
 using heliosk::Dim;
@@ -196,7 +200,7 @@ TEST_CASE(
     REQUIRE( global_max_right_rho > 0.20 );
 }
 
-TEST_CASE( "Rejected SSPRK stages leave the accepted Sod solution unchanged",
+TEST_CASE( "Invalid Sod states stop evolution on every rank",
            "[run][positivity][mpi]" )
 {
     heliosk::io::SimulationInput input;
@@ -209,35 +213,36 @@ TEST_CASE( "Rejected SSPRK stages leave the accepted Sod solution unchanged",
     input.periodic[0] = false;
     input.boundaries.setFace( 0, 0, Type::Symmetry );
     input.boundaries.setFace( 0, 1, Type::Symmetry );
-    Solver retried( MPI_COMM_WORLD, input );
-    Solver direct( MPI_COMM_WORLD, input );
-    retried.evolve( 1.0, 16.0, {}, 1 );
-    REQUIRE( retried.rejectedSteps() > 0 );
-    REQUIRE( retried.stepCount() == 1 );
-    REQUIRE( retried.time() > 0 );
-    direct.evolve( retried.time(), 16.0, {}, 1 );
-    CHECK( direct.rejectedSteps() == 0 );
-    const auto a = Kokkos::create_mirror_view_and_copy(
-        Kokkos::HostSpace(), retried.state().view() );
-    const auto b = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                        direct.state().view() );
-    const auto own =
-        direct.state().indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
-    Scalar deviation = 0;
-    for ( int block = 0; block < own.max( 0 ); ++block )
-        for ( int i = own.min( 1 ); i < own.max( 1 ); ++i )
-            for ( int j = own.min( 2 ); j < own.max( 2 ); ++j )
-                for ( int k = kminBlock3( own ); k < kmaxBlock3( own ); ++k )
-                    for ( int c = 0; c < ModelType::ncons(); ++c )
-                        deviation = std::max(
-                            deviation,
-                            std::abs( blockAt3( a, block, i, j, k, c ) -
-                                      blockAt3( b, block, i, j, k, c ) ) );
-    CHECK( deviation == 0 );
-    // One rank corrupts its state. All ranks must fail before CFL or halo
-    // exchange.
-    if ( direct.mesh().globalGrid()->commRank() == 0 )
-        Kokkos::deep_copy( direct.state().view(), Scalar( 0 ) );
-    CHECK_THROWS_AS( direct.evolve( 2.0, 0.3, {}, 1 ), std::runtime_error );
-    CHECK( direct.stepCount() == 1 );
+    Solver solver( MPI_COMM_WORLD, input );
+
+    SECTION( "An oversized step fails at the original CFL time step" )
+    {
+        const Scalar cfl = 16.0;
+        const Scalar dt = solver.computeDt( cfl );
+        std::ostringstream expected;
+        expected << "inadmissible forward Euler step=0 stage=1 time=0 dt="
+                 << std::setprecision( 17 ) << dt << " rank=";
+        std::string diagnostic;
+        try
+        {
+            solver.evolve( 1.0, cfl, {}, 1 );
+        }
+        catch ( const heliosk::hydro::InadmissibleStep& error )
+        {
+            diagnostic = error.what();
+        }
+        INFO( diagnostic );
+        CHECK( diagnostic.starts_with( expected.str() ) );
+        CHECK( diagnostic.find( " cell=(" ) != std::string::npos );
+    }
+    SECTION( "An invalid initial state on one rank fails before the CFL "
+             "calculation" )
+    {
+        if ( solver.mesh().globalGrid()->commRank() == 0 )
+            Kokkos::deep_copy( solver.state().view(), Scalar( 0 ) );
+        CHECK_THROWS_AS( solver.evolve( 1.0, 0.3, {}, 1 ),
+                         heliosk::hydro::InadmissibleStep );
+    }
+    CHECK( solver.stepCount() == 0 );
+    CHECK( solver.time() == 0 );
 }

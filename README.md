@@ -220,18 +220,17 @@ of the receiving cells' states.
 
 The solver checks the full forward Euler update at every SSPRK3 stage,
 including the effects of flux synchronization, cut-cell mixing and sources.
-If a trial fails, all MPI ranks restart from the last accepted state with
-half the time step, up to 12 retries. Laser deposition and its diagnostic
-output commit only when the entire step succeeds. Invalid initial conditions
-fail immediately.
+An invalid initial state or stage stops the run on all MPI ranks. Use the
+reported rank, local block, cell, RK stage and time step to locate the first
+invalid state. The solver advances in place without rollback or automatic
+time-step retries. Laser diagnostics are written only after the coupled
+step passes validation.
 
-When a limiter or retry triggers, the run summary reports limited face
-evaluations, inconclusive low-order splits and rejected steps. Counts include
-repeated evaluations at block boundaries and on discarded attempts. An
-inconclusive split means the one-face test could not establish positivity
-even for the low-order flux. The full stage check decides whether to retry.
-For a failed update, use the reported rank, local block, cell and RK stage
-to locate the first invalid state.
+When a limiter triggers, the run summary reports limited face evaluations
+and inconclusive low-order splits. Counts include repeated evaluations at
+block boundaries. An inconclusive split means the one-face test could not
+establish positivity even for the low-order flux. The solver then checks
+the full stage update with that flux.
 
 ## 3D geometric VOF with adaptive refinement
 
