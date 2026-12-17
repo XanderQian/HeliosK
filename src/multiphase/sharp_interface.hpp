@@ -10,6 +10,7 @@
 #ifndef HELIOSK_MULTIPHASE_SHARP_INTERFACE_HPP
 #define HELIOSK_MULTIPHASE_SHARP_INTERFACE_HPP
 
+#include "hydro/positivity.hpp"
 #include "hydro/riemann/hllc.hpp"
 #include "hydro/riemann/wavespeed/roe_average.hpp"
 #include "hydro/soundspeed/adiabatic.hpp"
@@ -337,9 +338,7 @@ reconstructPhase( const View& u, int b, int i, int j, int dir, int phase,
             minmod( minmod( 2.0 * dl, 2.0 * dr ), 0.5 * ( dl + dr ) );
         face[c] = center[c] + 0.5 * sign * slope;
     }
-    if ( face[0] <= 0.0 || face[3] <= 0.0 )
-        for ( int c = 0; c < 4; ++c )
-            face[c] = center[c];
+    hydro::limitFaceState<Phase>( center, face );
 }
 
 template <int Dir, class Field, class Face, class Mesh>

@@ -8,6 +8,7 @@
 
 #include "equation/face_flux.hpp"
 #include "field/field.hpp"
+#include "hydro/positivity.hpp"
 #include "hydro/riemann/riemann.hpp"
 #include "model/euler_model.hpp"
 #include "types.hpp"
@@ -55,6 +56,16 @@ void computeEulerFluxDir( FaceFieldType& flux_field, const CellFieldType& state,
     if ( owned_faces.size() == 0 )
         return;
 
+    constexpr auto center = []( auto offsets, int offset )
+    {
+        for ( int s = 0; s < ReconstructorType::stencilSize(); ++s )
+            if ( offsets[s] == offset )
+                return s;
+        return -1;
+    };
+    constexpr int left = center( ReconstructorType::offsetsL(), -1 );
+    constexpr int right = center( ReconstructorType::offsetsR(), 0 );
+    static_assert( left >= 0 && right >= 0 );
     const auto offL_host = ReconstructorType::offsetsL();
     const auto offR_host = ReconstructorType::offsetsR();
     Kokkos::Array<int, S> offL, offR;
@@ -126,6 +137,8 @@ void computeEulerFluxDir( FaceFieldType& flux_field, const CellFieldType& state,
                     ReconstructorType::reconstructFace( sL, sR, PL[m], PR[m] );
                 }
 
+                hydro::limitFaceState<ModelType>( pL_sten[left], PL );
+                hydro::limitFaceState<ModelType>( pR_sten[right], PR );
                 RiemannType::solve( params, PL, PR, Dir, flux );
                 for ( int m = 0; m < ncons; ++m )
                     f_view( b, i, j, k, m ) = flux[m];
@@ -176,6 +189,8 @@ void computeEulerFluxDir( FaceFieldType& flux_field, const CellFieldType& state,
                     ReconstructorType::reconstructFace( sL, sR, PL[m], PR[m] );
                 }
 
+                hydro::limitFaceState<ModelType>( pL_sten[left], PL );
+                hydro::limitFaceState<ModelType>( pR_sten[right], PR );
                 RiemannType::solve( params, PL, PR, Dir, flux );
                 for ( int m = 0; m < ncons; ++m )
                     f_view( b, i, j, m ) = flux[m];
