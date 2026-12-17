@@ -36,6 +36,7 @@ struct TraceRay
     Scalar te_floor;
     Scalar log_floor;
     CoulombLog log_model;
+    MetalOptics metal_optics;
 
     KOKKOS_INLINE_FUNCTION void sample( int leaf, const Scalar* x, int* cell,
                                         int& n, Scalar& ne, Scalar& te,
@@ -117,6 +118,46 @@ struct TraceRay
             int cell[Dim], n;
             Scalar ne, te, z, gn[Dim], gt[Dim];
             sample( leaf, x, cell, n, ne, te, z, gn, gt );
+            if ( metal_optics.enabled &&
+                 plasma.liquid( geometry.address( leaf, Dim + 2 ), n, 0 ) >=
+                     0.5 )
+            {
+                const int b = geometry.address( leaf, Dim + 2 );
+                Scalar normal2 = 0.0, velocity2 = 0.0, dot = 0.0;
+                int owned = cell[0], stride = geometry.block_cells[0];
+                Scalar volume = geometry.dx( leaf, 0 );
+                for ( std::size_t d = 0; d < Dim; ++d )
+                {
+                    const Scalar normal = -plasma.liquid( b, n, 1 + d );
+                    normal2 += normal * normal;
+                    velocity2 += v[d] * v[d];
+                    dot += normal * v[d];
+                    if ( d > 0 )
+                    {
+                        owned += stride * cell[d];
+                        stride *= geometry.block_cells[d];
+                        volume *= geometry.dx( leaf, d );
+                    }
+                }
+                const Scalar cosine =
+                    normal2 > 0.0 && velocity2 > 0.0
+                        ? Kokkos::abs( dot ) /
+                              Kokkos::sqrt( normal2 * velocity2 )
+                        : 1.0;
+                const Scalar reflectance =
+                    metalReflectance( cosine, metal_optics.refractive_index,
+                                      metal_optics.extinction_coefficient );
+                Kokkos::atomic_add( &deposition( b, owned, 0 ),
+                                    power * ( 1.0 - reflectance ) / volume );
+                power *= reflectance;
+                // Opaque, isolated convex target: reflected light leaves the
+                // incident-ray calculation. It is counted as escaped power.
+                // The unresolved skin deposits its heat in this surface cell;
+                // no radiation residence energy is assigned to a zero-length
+                // interface crossing. Secondary reflections are not modeled.
+                status = Exited;
+                break;
+            }
             if ( pending >= 0 )
             {
                 const int axis = pending / 2;
@@ -392,6 +433,24 @@ Scalar heatingRatio( const EnergyDeposition::field_type& state,
 EnergyDeposition::EnergyDeposition( const LaserConfig& config )
     : _config( config )
 {
+    if ( _config.metal_optics.enabled )
+    {
+#if !defined( HELIOSK_MODEL_TWO_PHASE ) || HELIOSK_DIM != 2
+        throw std::invalid_argument(
+            "metal surface optics requires the 2D two_phase model" );
+#endif
+        const auto& m = _config.metal_optics;
+        if ( !( std::isfinite( m.refractive_index ) &&
+                m.refractive_index > 0.0 &&
+                std::isfinite( m.extinction_coefficient ) &&
+                m.extinction_coefficient > 0.0 &&
+                std::isfinite( m.wavelength ) && m.wavelength > 0.0 ) )
+            throw std::invalid_argument( "invalid metal optical constants" );
+        for ( const auto& beam : _config.beams )
+            if ( std::abs( beam.wavelength / m.wavelength - 1.0 ) > 1.0e-6 )
+                throw std::invalid_argument( "metal optical constants must "
+                                             "match every beam wavelength" );
+    }
 }
 
 void EnergyDeposition::refresh( const field_type& state, const mesh_type& mesh,
@@ -463,8 +522,8 @@ void EnergyDeposition::refresh( const field_type& state, const mesh_type& mesh,
                 } );
         }
     }
-    _plasma =
-        buildPlasmaField<ModelType>( state, mesh, params, _config.plasma );
+    _plasma = buildPlasmaField<ModelType>( state, mesh, params, _config.plasma,
+                                           _config.metal_optics );
     const auto plasma = _plasma;
     const auto diagnostics = _diagnostics;
     const auto shape = trace_detail::blockShape( mesh );
@@ -480,9 +539,10 @@ void EnergyDeposition::refresh( const field_type& state, const mesh_type& mesh,
                       j = ( n / shape[0] ) % shape[1] + ng;
             const int k = Dim == 3 ? n / ( shape[0] * shape[1] ) + ng : 0;
             const int source = plasma.index( i, j, k );
-            diagnostics( b, n, 2 ) = plasma.values( b, source, 0 );
-            diagnostics( b, n, 3 ) = plasma.values( b, source, 1 );
-            diagnostics( b, n, 4 ) = plasma.values( b, source, 0 ) / nc;
+            diagnostics( b, n, 2 ) = plasma.material( b, source, 0 );
+            diagnostics( b, n, 3 ) = plasma.material( b, source, 1 );
+            diagnostics( b, n, 4 ) = plasma.material( b, source, 0 ) / nc;
+            diagnostics( b, n, 5 ) = plasma.material( b, source, 2 );
         } );
 }
 
@@ -543,7 +603,8 @@ PowerAudit EnergyDeposition::trace( const field_type& state,
                                        _config.power_cutoff_fraction,
                                        _config.plasma.temperature_floor,
                                        _config.coulomb_log_min,
-                                       _config.coulomb_log_model };
+                                       _config.coulomb_log_model,
+                                       _config.metal_optics };
         Kokkos::parallel_for(
             "laser_trace_cell_avg",
             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>( 0,

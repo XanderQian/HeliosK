@@ -198,6 +198,26 @@ LaserConfig parseLaserInput( const YAML::Node& root, Scalar eos_gamma )
     read( node, "random_seed", c.random_seed );
     require( c.coupling == "lie" || c.coupling == "strang_midpoint",
              "coupling must be lie or strang_midpoint" );
+    if ( const auto metal = node["metal_optics"] )
+    {
+#if !defined( HELIOSK_MODEL_TWO_PHASE ) || HELIOSK_DIM != 2
+        throw std::runtime_error(
+            "laser.metal_optics requires the 2D two_phase model" );
+#endif
+        require( metal.IsMap() && metal["model"] &&
+                     metal["model"].as<std::string>() == "fresnel",
+                 "metal_optics.model must be fresnel" );
+        c.metal_optics.enabled = true;
+        read( metal, "refractive_index", c.metal_optics.refractive_index );
+        read( metal, "extinction_coefficient",
+              c.metal_optics.extinction_coefficient );
+        read( metal, "wavelength", c.metal_optics.wavelength );
+        positive( c.metal_optics.refractive_index,
+                  "metal_optics.refractive_index" );
+        positive( c.metal_optics.extinction_coefficient,
+                  "metal_optics.extinction_coefficient" );
+        positive( c.metal_optics.wavelength, "metal_optics.wavelength" );
+    }
     positive( c.coulomb_log_min, "coulomb_log_min" );
     require( c.cell_wall_thickness_frac > 0.0 &&
                  c.cell_wall_thickness_frac < 1.0e-3,
@@ -350,7 +370,14 @@ LaserConfig parseLaserInput( const YAML::Node& root, Scalar eos_gamma )
     }
     std::size_t total_rays = 0;
     for ( const auto& beam : c.beams )
+    {
         total_rays += beam.num_rays;
+        if ( c.metal_optics.enabled )
+            require(
+                std::abs( beam.wavelength / c.metal_optics.wavelength - 1.0 ) <=
+                    1.0e-6,
+                "metal optical constants must match every beam wavelength" );
+    }
     require( total_rays <= 10000000, "total beam ray count exceeds 10000000" );
     return c;
 }

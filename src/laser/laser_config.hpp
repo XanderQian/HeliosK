@@ -1,6 +1,7 @@
 #ifndef HELIOSK_LASER_LASER_CONFIG_HPP
 #define HELIOSK_LASER_LASER_CONFIG_HPP
 
+#include "laser/metal_optics.hpp"
 #include "types.hpp"
 #include <array>
 #include <cstdint>
@@ -75,6 +76,7 @@ struct LaserConfig
     bool enabled = false;
     PlasmaConfig plasma;
     DropletConfig droplet;
+    MetalOptics metal_optics;
     CoulombLog coulomb_log_model = CoulombLog::QuantumLaser;
     Scalar coulomb_log_min = 2.0;
     Scalar cell_wall_thickness_frac = 1.0e-8;
@@ -100,7 +102,7 @@ struct LaserConfig
     std::vector<Beam> beams;
 };
 
-//! Parse only explicit SI, fixed-ionization 1T input; reject unsupported modes.
+//! Parse explicit SI pulse/beam and single-temperature optical settings.
 LaserConfig parseLaserInput( const YAML::Node& root, Scalar eos_gamma );
 } // namespace laser
 } // namespace heliosk

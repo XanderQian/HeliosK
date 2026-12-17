@@ -77,6 +77,22 @@ bow shock (stagnation pressure *p*<sub>max</sub> = 12.063 vs. theoretical Raylei
 0.02% error; stagnation density *ρ*<sub>max</sub> = 6.026 vs. 6.012, 0.23% error), Prandtl–Meyer
 expansion fans, tail recompression shocks, and unsteady wake vortex shedding.
 
+## Level Set
+
+<p align="center">
+  <img src="assets/oscillating_drop_0_1s_25fps_density.gif" alt="Density evolution of a two-dimensional liquid drop oscillating under surface tension" width="49%">
+  <img src="assets/oscillating_drop_0_1s_25fps_pressure.gif" alt="Pressure evolution of a two-dimensional liquid drop oscillating under surface tension" width="49%">
+</p>
+
+Two-dimensional liquid-drop oscillation from *t* = 0 to *t* = 1, with an initial
+radius of 0.4, liquid/gas densities of 100/5, and surface tension of 200. An initial
+straining velocity deforms the drop, while surface tension drives its shape
+oscillations. A signed-distance Level Set tracks the sharp liquid/gas interface,
+and a Ghost Fluid Riemann treatment imposes the capillary pressure jump. Left:
+density field, showing drop deformation and the liquid/gas interface. Right:
+pressure field, showing the accompanying pressure redistribution during the
+oscillation.
+
 ## Dependencies
 
 A C++20 compiler, CMake ≥ 3.28, Ninja, and an MPI implementation (tested with OpenMPI) are
@@ -171,7 +187,7 @@ Example configurations include:
 
 ## Laser energy deposition
 
-An SI, fixed-ionization single-temperature laser module provides Cell-AVG
+An SI single-temperature laser module provides Cell-AVG
 parabolic ray tracing, inverse-bremsstrahlung heating, AMR/MPI ray migration,
 source subcycling, and Silo/CSV diagnostics. See [the implementation guide](docs/laser.md)
 for supported physics, units, build instructions, tests, and current limitations.
@@ -180,6 +196,304 @@ The small 2D optical and fluid-target configurations are
 For a laser incident on a circular tin-density fluid target, run
 `examples/laser_droplet_2d.yaml`; [the droplet guide](docs/laser_droplet.md)
 describes its geometry, configurable SI parameters and ideal-plasma limitations.
+
+## Two-material flow with conservative Level Set
+
+Configure an isolated build with `HELIOSK_MODEL=two_phase` and the desired
+`HELIOSK_DIM`. Continue editing locally and run all commands below on the cluster
+in the `hpc` environment, as required by `AGENTS.md`:
+
+```bash
+cmake -S . -B build/two_phase2d -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DHELIOSK_DIM=2 -DHELIOSK_MODEL=two_phase
+cmake --build build/two_phase2d --target heliosk heliosk_multiphase_tests --parallel 4
+OMP_NUM_THREADS=1 OMP_PROC_BIND=false mpiexec -np 2 \
+  ./build/two_phase2d/heliosk_multiphase_tests '[multiphase]' --order decl
+OMP_NUM_THREADS=1 OMP_PROC_BIND=spread OMP_PLACES=threads mpiexec -np 2 \
+  ./build/two_phase2d/heliosk examples/two_phase_droplet_2d.yaml
+```
+
+This is a **conservative Level Set**, with regularized liquid indicator
+`alpha=1` in liquid, `alpha=0` in gas and interface `alpha=0.5`. It is not a
+signed-distance/Ghost Fluid discretization. Initialization uses
+`alpha = (1-tanh(distance/(2*interface_width)))/2`. The evolved state contains
+total density, momentum, fluid total energy, liquid partial density and `alpha`;
+gas partial density is total minus liquid density. Both material masses are
+conservative. Fluid total energy has conservative transport plus laser heating
+and, when enabled, capillary mechanical work. The compressible indicator satisfies
+
+```
+d(alpha)/dt + div(alpha*u) = (alpha+K)*div(u) + div(j)
+j = compression_speed * (interface_width*grad(alpha) - alpha*(1-alpha)*n)
+n = grad(alpha)/|grad(alpha)|
+```
+
+`multiphase.compressible_volume_fraction: true` enables the Kapila phase-volume
+response used by the tin laser example. With phase bulk moduli
+`B_liquid=gamma_liquid*(p+pinf_liquid)` and `B_gas=gamma_gas*(p+pinf_gas)`,
+`K=alpha*(1-alpha)*(B_gas-B_liquid)/((1-alpha)*B_liquid+alpha*B_gas)`.
+The matching equilibrium sound speed is Wood's relation,
+`rho*c^2=1/(alpha/B_liquid+(1-alpha)/B_gas)`. This lets gas and liquid volumes
+respond differently during expansion instead of forcing the stiff liquid's
+pressure response onto a mixed cell. Mass and total-energy transport remain
+conservative. The HLLC indicator star state includes the same nonconservative
+volume response as the cell source. The greater of the frozen-indicator and
+equilibrium acoustic speeds bounds the numerical HLLC fan and timestep.
+The default `false` retains `K=0` for
+existing passive-indicator cases. See the
+[MFC equations reference](https://mflowcode.github.io/documentation/equations.html)
+for the Allaire/Kapila distinction. This remains a diffuse-interface model.
+
+The nonlinear compression flux has a local Lax-Friedrichs stabilization.
+Regularization also transports phase mass, momentum and energy consistently:
+liquid mass uses `rho_liquid*j`, gas mass `-rho_gas*j`, momentum
+`(rho_liquid-rho_gas)*u*j`, and energy the phase enthalpy-density difference
+plus transported kinetic energy. It is not an independent reset or clipping
+of the indicator. A spatially uniform pressure/velocity contact is preserved
+by these algebraic relations. Interface width is a fixed **physical length**,
+not a per-level cell count; resolve it when choosing mesh/AMR levels.
+
+Materials share pressure and velocity. Each has the stiffened-gas EOS
+`p=(gamma-1)*rho*e-gamma*pressure_offset`; `pressure_offset=0` gives an ideal
+gas. Mechanical pressure equilibrium closes mixture internal energy as
+
+```
+rho*e = alpha*(p+gamma_liquid*pinf_liquid)/(gamma_liquid-1)
+      + (1-alpha)*(p+gamma_gas*pinf_gas)/(gamma_gas-1)
+```
+
+`multiphase.liquid` and `multiphase.gas` configure separate `gamma`,
+`pressure_offset`, `heat_capacity` (isochoric, J/kg/K for SI), `atomic_mass_A`
+and an ionization prescription. `ionization_model: thomas_fermi` requires
+`atomic_number` and evaluates LTE mean charge from intrinsic phase density
+and temperature. `neutral` describes a non-ionizing ambient gas; `fixed` with
+`ionization_Z` remains available for legacy validation cases. Do not specify
+`ionization_Z` with either of the other models.
+`multiphase.droplet` sets center, radius, phase
+densities, ambient gas pressure and common velocity. These inputs replace the single
+`eos`/`droplet` material closure in this build. The numerical baseline uses
+piecewise-constant HLLC/Roe wave estimates without low-Mach correction and
+SSPRK3. Its spatial accuracy is first order. `compression_speed` is in
+velocity units, zero disables regularization, and its advective/diffusive
+stability limits are included in the global timestep.
+
+MPI halo exchange, physical boundary fills, conservative AMR state transfer,
+coarse/fine flux synchronization and Silo output use the same existing solver
+pipeline. AMR indicators include `alpha` as well as density and pressure.
+Silo's `level_set` variable is **alpha**, not signed distance; contour 0.5 to
+display the interface. `liquid_mass_fraction` is a distinct mass fraction.
+Initial/final output and intermediate snapshots retain both quantities.
+
+Examples `two_phase_droplet_2d.yaml` and `two_phase_droplet_3d.yaml` are
+dimensionless transport tests at density ratio 1000:1. Their material constants
+are numerical validation choices, not calibrated liquid-tin properties.
+`two_phase_laser_2d.yaml` now uses a liquid-tin reference state and neutral argon.
+For laser runs, both materials must explicitly specify heat capacity, atomic
+mass and ionization. Material electron density is the sum of phase contributions;
+diagnostics use electron-weighted temperature and collision-weighted charge
+`Z_eff = sum(n_e_phase*Z_phase)/sum(n_e_phase)`. A neutral gas contributes no
+inverse-bremsstrahlung absorption. Tin uses `atomic_number: 50` and dynamic
+Thomas-Fermi charge, rather than a prescribed `ionization_Z: 1`.
+The legacy global plasma A/Z do not override phase composition in this build.
+
+For a **Cartesian 2D mesh**, `multiphase.surface_tension` enables a
+constant coefficient (N/m in SI); zero retains the transport-only model.
+The laser example uses `0.55 N/m` as a demonstration value. Its circle represents an
+extruded cylinder, with initial Laplace jump `p_liquid-p_gas = sigma/R`
+(about 1.83e5 Pa for R=3 micrometres). Initialization distributes this jump as
+`p = p_gas + sigma*alpha/R` through the smooth interface.
+
+Only the laser settings are adapted from Qian et al.,
+[A radiation two-phase flow model for simulating plasma-liquid interactions,
+section 5.4](https://arxiv.org/html/2601.07486v1#S5.SS4): wavelength 1064 nm,
+temporal FWHM 10 ns, focal-spot FWHM diameter 115 micrometres, and circular-beam
+energy 7 mJ in 3D. The 3 um radius and planar mesh retain the demonstration
+geometry. No prescribed plasma layer is added. This is not a reproduction of
+the paper's complete benchmark.
+
+The liquid reference uses density 6980 kg/m^3, temperature 593 K, heat capacity
+210 J/kg/K and sound speed 2471 m/s, from the reference state discussed in
+section 2.3 of that paper. To satisfy both temperature and sound speed in
+HeliosK's specific stiffened-gas closure, the EOS parameters are jointly fitted:
+`gamma = (1+sqrt(1+4*c_ref^2/(cv*T_ref)))/2 = 7.5200487803964435` and
+`pinf = rho_ref*c_ref^2/gamma-p_ambient = 5.667251563866927e9 Pa`.
+These are effective coefficients for this reference state, not the paper's
+tabulated gamma/pinf or a tabular EOS valid across vaporization. The ambient
+is neutral argon at 101325 Pa and 300 K (density 1.622767 kg/m^3). Tin receives
+the additional Laplace pressure described above. Surface tension stays at
+0.55 N/m; temperature-dependent tension and gas breakdown are omitted.
+
+Thomas-Fermi follows More (1985), Table IV,
+[Pressure ionization, resonances, and the continuity of bound and free states](https://doi.org/10.1016/S0065-2199(08)60145-1).
+The fit uses density in g/cm^3 and temperature in eV, including the seventh-power
+reduced-temperature term. Logarithmic evaluation bounds mean charge between
+zero and nuclear charge. Each phase uses intrinsic density
+`partial_density/alpha_phase`, then its electrons are weighted by volume fraction.
+This is a semiclassical LTE average-atom approximation; it does not resolve
+shell structure, non-equilibrium rates or ionization potential energy in the EOS.
+Its nonzero cold-density charge must not be interpreted as a thermal population
+of isolated multiply ionized tin atoms. Cold-metal optics uses the separate
+measured refractive index below.
+
+Cold liquid tin is handled by `laser.metal_optics`, an opaque Fresnel interface
+at `alpha=0.5`. The reference index `n+i*k = 3.92+8.65i` is a liquid-tin
+measurement near 1.2 eV (about 1033 nm), adopted as an approximation near
+1064 nm. See [Petrakian et al. (1980)](https://doi.org/10.1103/PhysRevB.21.3043)
+and [Kurilovich et al. (2016), note 24](https://doi.org/10.1103/PhysRevApplied.6.014018).
+Normal incidence gives `R=((n-1)^2+k^2)/((n+1)^2+k^2)=0.8416624` and local
+absorptance `1-R=0.1583376`, consistent with the approximate 0.16 cold-surface
+absorptance in [Meijer et al. (2022), section 3.3](https://link.springer.com/article/10.1007/s00339-022-05685-9).
+It is not a prescribed whole-beam absorbed fraction: incidence angle and
+ray/target overlap determine the total deposited power.
+
+Each incident ray stops at its first liquid-dominated cell. Unpolarized s/p
+Fresnel reflection uses the indicator normal; absorbed power enters that surface
+cell, while reflected power is included in `escaped_power`. This first-order,
+isolated-convex-target approximation does not trace secondary reflections. The
+approximately 9.8 nm optical skin is unresolved on the 0.5 um mesh, so its heat
+source is cell-averaged. Only gas electrons refract/absorb rays outside this
+surface: diffuse liquid tails are not treated as a physical plasma corona.
+The example's neutral argon has no plasma absorption. Optical constants remain
+at reference values during heating, without a hot-plasma opacity transition.
+
+Silo adds `Z_eff` alongside `ne`, `Te` and `ne_over_nc`, reporting the full
+material average-atom state. In metal mode this density ratio is a diagnostic,
+not the dielectric function at the metal surface; liquid TF electrons do not
+define a resolved critical surface. Results now use the fixed directory
+`output/tin_laser_2d/phase.visit`, separate from the older dilute-material files
+in `output/two_phase_laser_2d`.
+
+A Gaussian temporal envelope is selected for this example, truncated at
+plus/minus four standard deviations and normalized over that support. Its
+standard deviation is 4.246609 ns, peak time 16.986436 ns, and end time
+33.972872 ns. The time origin and truncation are local numerical choices.
+The example stops at 40 ns, allowing approximately 6 ns of evolution after
+the pulse. Its safety limit is 200000 steps, with Silo output every 100 steps
+plus the initial/final states. Check the final logged time in case the step
+or PBS walltime limit is reached first. `scripts/run.sh` requests one hour.
+The spatial profile is `exp(-(y/decay)^2)`, with
+`decay = 115 um/(2*sqrt(ln(2))) = 69.064539 um`; 115 um is a **diameter**.
+
+The existing 16 um transverse domain samples only the central part of this
+larger beam. To match its center-plane intensity, let the circular 3D fluence
+be `F(y,z) = E3/(pi*decay^2)*exp(-(y^2+z^2)/decay^2)`. The complete 2D line
+energy is `E2 = E3/(sqrt(pi)*decay) = 57.183139 J/m`. The simulated window
+`y-center_y in [-8,8] um` receives `E2*erf(8 um/decay) = 7.440790 J/m`.
+Accordingly, YAML `peak_power` is `6.990597861911998e8 W/m`, normalized over
+that window and the finite pulse support. This does not inject the full beam
+energy into the small domain or interpret 7 mJ as J/m. The local peak intensity
+is approximately `4.3887e13 W/m^2`. Equal lens/target apertures approximate a
+locally collimated beam; diffraction is not modeled.
+
+Geometry recovers `phi = interface_width*log((1-alpha)/alpha)` without changing
+the transported indicator. Centered derivatives give local curvature; the
+parallel-level correction `kappa_interface = kappa_local/(1-phi*kappa_local)`
+maps it to the interface and a grid-scale bound limits unresolved curvature.
+The outward normal uses phi negative in liquid, so a circle has positive
+`kappa_interface = 1/R`. Momentum receives the inward CSF force
+`sigma*kappa_interface*grad(alpha)` and fluid energy receives `u dot force`.
+The HLLC face states subtract the capillary pressure difference before the
+Riemann solve, using the same face curvature and alpha jump as the force.
+For constant curvature and a resolved Laplace pressure profile, this balances
+the discrete pressure gradient and capillary source. If either reconstructed
+pressure is nonpositive, the original positive-pressure states are retained.
+Capillary face pressure and `sigma*kappa` are area-restricted together with
+the hydrodynamic face flux at coarse/fine boundaries. The CSF source uses
+these synchronized faces as
+`div(sigma*kappa*alpha_face)-alpha*div(sigma*kappa)`, so the coarse-cell force
+uses the same face data as its pressure gradient. Curvature errors can still
+produce parasitic currents; this is not an exact
+static-circle equilibrium on an arbitrary grid.
+
+The explicit timestep is the minimum of the acoustic/regularization limit and
+`min_cells(capillary_cfl*sqrt(rho*h^3/(8*pi*sigma)))`, reduced across all cells and
+MPI ranks. `multiphase.capillary_cfl` defaults to 0.25 and must be in (0,1].
+The local `h` is the smallest cell dimension at that cell's refinement level.
+Nonzero surface tension is currently rejected with 3D or cut-cell IBM.
+Surface energy is not a separate evolved
+variable, so exact discrete conservation of fluid-plus-interface energy is
+not claimed.
+
+The 2D tin laser example enables AMR with a 64x64 root grid, 8x8-cell blocks,
+`max_level: 1` and `regrid_interval: 20`. The root spacing is 0.25 um and the
+finest spacing 0.125 um. Both `enable: true` and a positive `max_level` are
+required for refinement. When surface tension or metal optics is active,
+blocks intersecting the alpha=0.05--0.95 band (including two ghost layers)
+are refined to the maximum level and protected from automatic coarsening.
+Density/pressure/indicator Lohner flags and the configured safety zone still
+apply elsewhere. Initial refinement samples the initial condition on the
+new hierarchy; later regrids transfer the conservative state. Contour Silo's
+`amr_level` field to distinguish refinement from the uniform block tiling.
+Metal rays use each leaf's spacing/volume and the distance-field normal;
+the example's 128 rays resolve the finest transverse cell spacing. Deposited
+power is conservatively carried across mesh changes.
+With this small domain and broad interface/refinement region, many snapshots
+are entirely level 1; the verified run has 238--256 blocks. These settings
+exercise AMR but provide limited cell savings. In the validated run, step
+5200 contains both levels. Use `phase.visit` to select the current run's frames;
+the directory can also retain unreferenced files from older runs.
+
+The method reference is Hoppe et al.,
+[ALPACA — a level-set based sharp-interface multiresolution solver for conservation laws](https://doi.org/10.1016/j.cpc.2021.108246),
+especially the capillary stress balance (Eq. 25) and explicit time limits
+(Eqs. 43–44). The authors' [open-source implementation](https://github.com/tumaer/ALPACA/tree/57702b500b711d716d6f7eae8a1127eb4dd06274/src)
+also informed the parallel-level curvature correction and grid-scale bound
+(`levelset/geometry/geometry_calculator.cpp`), pressure-jump treatment
+(`interface_interaction/interface_states/capillary_pressure_calculator.cpp`,
+`interface_interaction/interface_riemann_solver/linearized_interface_riemann_solver.cpp`)
+and capillary time scale (`modular_algorithm_assembler.cpp`). HeliosK retains
+its smooth conservative indicator and single mixture state: it does **not**
+implement ALPACA's signed-distance advection/reinitialization, separate phase
+states, cut-cell exchange, ghost-fluid extrapolation or multiresolution scheme.
+
+This baseline has no evaporation/condensation, latent heat, viscosity,
+heat conduction, cavitation or temperature-dependent condensed-matter optics.
+Phase change, thermal no-slip walls and cut-cell IBM are explicitly rejected.
+It therefore supports two-material hydrodynamics and
+the mean-charge and reference-surface laser source, but does not establish quantitative
+laser ablation of liquid tin. In particular, the laser source still adds only
+total energy; there is no separate phase-energy or ionization evolution.
+
+The earlier **zero-surface-tension** CPU validation on 2026-12-09 used the
+cluster's `hpc` environment (GCC 15.3,
+OpenMPI 5.0.11, Kokkos Serial/OpenMP). The ten multiphase cases passed in 2D
+at one/two/four MPI ranks and in 3D at one/two ranks. The default two-phase
+build and all 13 CTest entries passed in both dimensions. Checks include
+1000:1 density-ratio translation and mesh refinement error, stationary pressure
+equilibrium, interface sharpening, conservative AMR transfer/evolution,
+laser energy accounting, empty MPI ranks and Silo interface fields.
+The 2D/3D transport examples reached their configured stop times (0.3/0.1),
+and the SI laser example reached 1 ps with a power-audit residual of 1.5e-16.
+The later surface-tension case was compiled and run by the user to 5 ps on
+the cluster; a later dilute-material run reached 40 ns. On 2026-12-10, an isolated
+cluster build of the updated tin-material code passed all 22 multiphase cases
+with one and two MPI processes. New checks include TF charge limits and phase
+density, Fresnel reflectance, surface-localized power, energy conservation,
+reference pulse conversion, a 5 ps leading-tail check and 100 ps of peak-intensity
+surface heating. The updated full 40 ns material case has not been run; these
+checks do not establish quantitative ablation or grid convergence. Detailed
+verification is recorded in [laser_validation.md](docs/laser_validation.md).
+The existing NS/laser suite also passed. The broader Euler regression has one
+IBM fixture failure (`block_cells=6` with a stencil requiring at least 8);
+the same failure was reproduced in an isolated, unmodified GitHub baseline.
+
+## Oscillating drop (2D)
+
+The sharp-interface version is selected with `bash scripts/run.sh --sharp-drop`.
+It submits four MPI ranks on a uniform 128 by 128 grid by default. Enable
+`amr.enable` in its YAML for one refinement level (256 by 256 finest resolution).
+Logs are in `Log/`; default results are in
+`output/oscillating_drop_sharp_2d_noamr_4core/` (the AMR mode uses `amr_4core`). It uses a signed-distance zero
+contour, separate material states and an
+interfacial Riemann Ghost Fluid treatment of surface tension. See
+[sharp-interface scope and limitations](docs/sharp_interface.md).
+
+The diffuse-interface ALPACA quarter-drop comparison uses the conservative Level Set and
+surface-tension model without a laser. From the local checkout, submit it with
+`bash scripts/run.sh --oscillating-drop`. It runs to t=1 on a 128 by 128 mesh,
+outputs every 0.01 time units, and writes liquid-mass and period diagnostics.
+See [the setup and comparison limits](docs/oscillating_drop.md) for the matched
+liquid EOS, expected periods and result paths.
 
 ## Test
 
