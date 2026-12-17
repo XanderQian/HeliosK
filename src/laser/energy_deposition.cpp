@@ -1,4 +1,5 @@
 #include "laser/energy_deposition.hpp"
+#include "hydro/positivity.hpp"
 
 #include "laser/optics.hpp"
 #include <algorithm>
@@ -910,7 +911,8 @@ void EnergyDeposition::deposit(
     while ( elapsed < dt )
     {
         if ( ++substeps > _config.max_source_substeps )
-            throw std::runtime_error( "laser: source substep limit exceeded" );
+            throw hydro::InadmissibleStep(
+                "laser: source substep limit exceeded" );
         Scalar subdt = dt - elapsed;
         for ( const auto& pulse : _config.pulses )
             subdt = std::min( subdt, pulse.nextEvent( time + elapsed ) -
@@ -964,7 +966,7 @@ void EnergyDeposition::deposit(
             break;
         }
         if ( !ok || !( subdt > 0.0 ) || elapsed + subdt == elapsed )
-            throw std::runtime_error(
+            throw hydro::InadmissibleStep(
                 "laser: heating timestep could not be resolved" );
         const auto q = _diagnostics;
         const auto u = state.view();
@@ -989,7 +991,13 @@ void EnergyDeposition::deposit(
         total.missed += accepted.missed * subdt / dt;
         if ( _config.write_ray_paths_every > 0 &&
              step % _config.write_ray_paths_every == 0 )
-            writePaths( mesh, step, time + elapsed );
+        {
+            if ( _defer_output )
+                _ray_samples.push_back(
+                    { time + elapsed, std::move( _paths ) } );
+            else
+                writePaths( mesh, step, time + elapsed );
+        }
         elapsed = std::min( dt, elapsed + subdt );
     }
     const auto q = _diagnostics;
@@ -1009,6 +1017,35 @@ void EnergyDeposition::deposit(
                       total.cutoff - total.missed ) /
             total.input;
     _source_dt = dt;
+    if ( !_defer_output )
+        writeSummary( mesh, step, time + dt, dt );
+}
+
+std::unique_ptr<EnergyDeposition> EnergyDeposition::trialSource() const
+{
+    auto trial = std::make_unique<EnergyDeposition>( _config );
+    trial->_summary_started = _summary_started;
+    trial->_defer_output = true;
+    // Geometry is read-only. trace() reconstructs the plasma and clears
+    // deposited power, so an attempt never writes through the old views.
+    trial->_grid = _grid;
+    trial->_geometry = _geometry;
+    trial->_diagnostics =
+        DiagnosticView( "trial_laser_diagnostics", _diagnostics.extent( 0 ),
+                        _diagnostics.extent( 1 ), num_diagnostics );
+    return trial;
+}
+
+void EnergyDeposition::acceptStep( const mesh_type& mesh, int step, Scalar time,
+                                   Scalar dt )
+{
+    for ( auto& sample : _ray_samples )
+    {
+        _paths = std::move( sample.paths );
+        writePaths( mesh, step, sample.time );
+    }
+    _ray_samples.clear();
+    _defer_output = false;
     writeSummary( mesh, step, time + dt, dt );
 }
 

@@ -195,3 +195,49 @@ TEST_CASE(
     REQUIRE( global_non_positive == 0 );
     REQUIRE( global_max_right_rho > 0.20 );
 }
+
+TEST_CASE( "Rejected SSPRK stages leave the accepted Sod solution unchanged",
+           "[run][positivity][mpi]" )
+{
+    heliosk::io::SimulationInput input;
+    input.case_name = "sod";
+    input.num_cells.fill( 4 );
+    input.num_cells[0] = 32;
+    input.amr.block_cells.fill( 4 );
+    input.amr.block_cells[0] = 8;
+    input.periodic.fill( true );
+    input.periodic[0] = false;
+    input.boundaries.setFace( 0, 0, Type::Symmetry );
+    input.boundaries.setFace( 0, 1, Type::Symmetry );
+    Solver retried( MPI_COMM_WORLD, input );
+    Solver direct( MPI_COMM_WORLD, input );
+    retried.evolve( 1.0, 16.0, {}, 1 );
+    REQUIRE( retried.rejectedSteps() > 0 );
+    REQUIRE( retried.stepCount() == 1 );
+    REQUIRE( retried.time() > 0 );
+    direct.evolve( retried.time(), 16.0, {}, 1 );
+    CHECK( direct.rejectedSteps() == 0 );
+    const auto a = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), retried.state().view() );
+    const auto b = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                        direct.state().view() );
+    const auto own =
+        direct.state().indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
+    Scalar deviation = 0;
+    for ( int block = 0; block < own.max( 0 ); ++block )
+        for ( int i = own.min( 1 ); i < own.max( 1 ); ++i )
+            for ( int j = own.min( 2 ); j < own.max( 2 ); ++j )
+                for ( int k = kminBlock3( own ); k < kmaxBlock3( own ); ++k )
+                    for ( int c = 0; c < ModelType::ncons(); ++c )
+                        deviation = std::max(
+                            deviation,
+                            std::abs( blockAt3( a, block, i, j, k, c ) -
+                                      blockAt3( b, block, i, j, k, c ) ) );
+    CHECK( deviation == 0 );
+    // One rank corrupts its state. All ranks must fail before CFL or halo
+    // exchange.
+    if ( direct.mesh().globalGrid()->commRank() == 0 )
+        Kokkos::deep_copy( direct.state().view(), Scalar( 0 ) );
+    CHECK_THROWS_AS( direct.evolve( 2.0, 0.3, {}, 1 ), std::runtime_error );
+    CHECK( direct.stepCount() == 1 );
+}

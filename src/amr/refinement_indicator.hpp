@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "amr/amr_config.hpp"
+#include "hydro/positivity.hpp"
 #include "ibm/cut_cell_mesh.hpp"
 #include "model/euler_model.hpp"
 #include "types.hpp"
@@ -248,30 +249,7 @@ struct LohnerBlockEvaluator
 } // namespace impl
 
 //---------------------------------------------------------------------------//
-//! Physics positivity admissibility check for conservative state prolongation.
-template <class ModelType>
-    requires model::UsesEulerFlux<ModelType>::value
-KOKKOS_INLINE_FUNCTION bool
-isAdmissibleState( const Scalar* U,
-                   const typename ModelType::Params& params ) noexcept
-{
-    Scalar P[ModelType::PIdx::nprim]{};
-    ModelType::consToPrim( U, P, params );
-    const Scalar rho = P[ModelType::PIdx::rho];
-    const Scalar p = P[ModelType::PIdx::p];
-    // Portable finite check without std::isfinite: NaN fails x == x,
-    // infinities fail x - x == 0 (inf - inf is NaN).
-    const bool rho_finite = ( rho == rho ) && ( rho - rho == Scalar( 0 ) );
-    const bool p_finite = ( p == p ) && ( p - p == Scalar( 0 ) );
-    if constexpr ( requires { ModelType::validComposition( U ); } )
-        if ( !ModelType::validComposition( U ) )
-            return false;
-    if constexpr ( requires { ModelType::validPhaseStates( P ); } )
-        if ( !ModelType::validPhaseStates( P ) )
-            return false;
-    return rho_finite && p_finite && ( rho > Scalar( 1.0e-13 ) ) &&
-           ( p > Scalar( 1.0e-13 ) );
-}
+using hydro::isAdmissibleState;
 
 //---------------------------------------------------------------------------//
 /*!
@@ -403,7 +381,9 @@ void markMaterialInterface( const MeshType& mesh, const FieldType& state,
                         Scalar alpha;
                         constexpr int component = []
                         {
-                            if constexpr ( sharp )
+                            if constexpr ( requires {
+                                               ModelType::has_sharp_interface;
+                                           } )
                                 return ModelType::CIdx::phi;
                             else
                                 return ModelType::CIdx::alpha;

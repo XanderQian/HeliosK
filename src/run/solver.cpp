@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -40,6 +41,7 @@ Solver::Solver(
     , _ibm_scene( std::move( ibm_scene ) )
     , _mesh( mesh )
     , _state( "conserved_state", _mesh.localGrid() )
+    , _trial( "trial_state", _mesh.localGrid() )
     , _stage( "rk_stage", _mesh.localGrid() )
     , _rhs( "rhs", _mesh.localGrid() )
     , _face_flux( _mesh.localGrid() )
@@ -93,6 +95,7 @@ Solver::Solver( MPI_Comm comm, const io::SimulationInput& input )
              input.amr.effectiveMaxLevel(), input.amr.block_cells,
              input.amr.refine_dim )
     , _state( "conserved_state", _mesh.localGrid() )
+    , _trial( "trial_state", _mesh.localGrid() )
     , _stage( "rk_stage", _mesh.localGrid() )
     , _rhs( "rhs", _mesh.localGrid() )
     , _face_flux( _mesh.localGrid() )
@@ -193,11 +196,14 @@ void Solver::allocateFieldsForMesh( const bool allocate_state )
     auto lg = _mesh.localGrid();
     if ( allocate_state )
         _state = field_type( "conserved_state", lg );
+    _trial = field_type( "trial_state", lg );
     _stage = field_type( "rk_stage", lg );
     _rhs = field_type( "rhs", lg );
     if ( useIbm() )
         _tentative_state = field_type( "tentative_conserved_state", lg );
+    const auto counts = _face_flux.limitCounts();
     _face_flux = face_flux_type( lg );
+    Kokkos::deep_copy( _face_flux.limitCounts(), counts );
 }
 
 //---------------------------------------------------------------------------//
@@ -210,7 +216,7 @@ void Solver::rebuildCutCells()
     }
 }
 
-namespace
+namespace solid_cells
 {
 
 template <std::size_t NSD, int NCons, class ViewType, class CutMeshType>
@@ -301,7 +307,7 @@ void sanitizeSolidCellsImpl( ViewType u_view, const CutMeshType& cut_mesh,
     }
 }
 
-} // namespace
+} // namespace solid_cells
 
 //---------------------------------------------------------------------------//
 void Solver::sanitizeSolidCells( field_type& u ) const
@@ -320,11 +326,127 @@ void Solver::sanitizeSolidCells( field_type& u ) const
     for ( int m = 0; m < ncons; ++m )
         C_ref[m] = C_ref_raw[m];
 
-    sanitizeSolidCellsImpl<Dim, ncons>( u.view(), *_cut_mesh, _mesh.haloWidth(),
-                                        _mesh.blockCells(), C_ref );
+    solid_cells::sanitizeSolidCellsImpl<Dim, ncons>(
+        u.view(), *_cut_mesh, _mesh.haloWidth(), _mesh.blockCells(), C_ref );
 }
 
 //---------------------------------------------------------------------------//
+//! A collective acceptance decision is essential before the next halo
+//! exchange. Only a failing rank copies one cell out of device memory.
+void Solver::validateState( const field_type& state, const char* operation,
+                            int stage, const field_type* rhs, Scalar dt ) const
+{
+    using C = ModelType::CIdx;
+    constexpr int n = ModelType::ncons();
+    const auto u = state.view();
+    const auto r = rhs ? rhs->view() : u;
+    const auto params = _params;
+    const auto shape = _mesh.blockCells();
+    const int nx = shape[0], ny = shape[1], ng = _mesh.haloWidth();
+    int cells = nx * ny;
+    if constexpr ( Dim == 3 )
+        cells *= shape[Dim - 1];
+    const bool cut = hasIbm();
+    Kokkos::View<int*, MemorySpace> classes, to_cut;
+    ibm::CutCellMesh<Scalar, Dim, MemorySpace>::scalar_cell_view alpha;
+    if ( cut )
+    {
+        classes = _cut_mesh->blockClasses();
+        to_cut = _cut_mesh->blockToCutIndex();
+        alpha = _cut_mesh->volumeFraction();
+    }
+    const auto trial = KOKKOS_LAMBDA( int index, Scalar* q )
+    {
+        const int b = index / cells, offset = index % cells;
+        const int i = ng + offset % nx, j = ng + offset / nx % ny,
+                  k = Dim == 3 ? ng + offset / ( nx * ny ) : 0;
+        if ( cut )
+        {
+            if ( classes( b ) ==
+                 static_cast<int>( ibm::BlockClass::PureSolid ) )
+                return false;
+            const int cb = to_cut( b );
+            if ( cb >= 0 && ibm::impl::fluidVolume( alpha, cb, i, j, k ) <= 0 )
+                return false;
+        }
+        for ( int c = 0; c < n; ++c )
+        {
+            q[c] = field::component( u, b, i, j, k, c );
+            if ( dt != 0 )
+                q[c] += dt * field::component( r, b, i, j, k, c );
+        }
+        return true;
+    };
+    const int none = std::numeric_limits<int>::max();
+    int first = none;
+    if ( _mesh.numLocalBlocks() > 0 )
+        Kokkos::parallel_reduce(
+            "check_compressible_state",
+            Kokkos::RangePolicy<field_type::execution_space>(
+                0, _mesh.numLocalBlocks() * cells ),
+            KOKKOS_LAMBDA( int index, int& bad ) {
+                Scalar q[n];
+                if ( trial( index, q ) &&
+                     !hydro::isAdmissibleState<ModelType>( q, params ) )
+                    bad = Kokkos::min( bad, index );
+            },
+            Kokkos::Min<int>( first ) );
+    const auto comm = _mesh.globalGrid()->comm();
+    const int rank = _mesh.globalGrid()->commRank();
+    const int local = first == none ? none : rank;
+    int owner = none;
+    MPI_Allreduce( &local, &owner, 1, MPI_INT, MPI_MIN, comm );
+    if ( owner == none )
+        return;
+    std::string message;
+    if ( owner == rank )
+    {
+        Kokkos::View<Scalar*, MemorySpace> bad( "rejected_cell", n );
+        Kokkos::parallel_for(
+            "rejected_state",
+            Kokkos::RangePolicy<field_type::execution_space>( 0, 1 ),
+            KOKKOS_LAMBDA( int ) { trial( first, bad.data() ); } );
+        const auto host =
+            Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), bad );
+        const auto error = hydro::stateError<ModelType>( host.data(), params );
+        const int idx = first % cells;
+        std::ostringstream out;
+        out << std::setprecision( 17 ) << "inadmissible " << operation
+            << " step=" << _step << " stage=" << stage << " time=" << _time
+            << " dt=" << dt << " rank=" << rank << " block=" << first / cells
+            << " cell=(" << idx % nx << ',' << idx / nx % ny << ','
+            << idx / ( nx * ny ) << ") rho=" << host( C::rho )
+            << " E=" << host( C::E );
+        if ( error == hydro::StateError::Nonfinite )
+            out << " nonfinite component";
+        else if ( error == hydro::StateError::Composition )
+            out << " invalid composition";
+        else if ( error == hydro::StateError::Phase )
+            out << " invalid phase";
+        else if ( error == hydro::StateError::Pressure )
+        {
+            Scalar p[ModelType::nprim()];
+            ModelType::consToPrim( host.data(), p, params );
+            out << " pressure=" << p[ModelType::PIdx::p];
+        }
+#if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
+    defined( HELIOSK_MODEL_SHARP_INTERFACE )
+        out << " alpha=" << host( C::alpha );
+#ifdef HELIOSK_MODEL_TWO_PHASE
+        out << " liquid_mass=" << host( C::liquid_mass );
+#else
+        out << " gas_rho=" << host( C::gas ) << " phi=" << host( C::phi );
+#endif
+#endif
+        message = out.str();
+    }
+    int size = static_cast<int>( message.size() );
+    MPI_Bcast( &size, 1, MPI_INT, owner, comm );
+    message.resize( size );
+    MPI_Bcast( message.data(), size, MPI_CHAR, owner, comm );
+    throw hydro::InadmissibleStep( message );
+}
+
 void Solver::prepareGhosts( field_type& u ) const
 {
     // Device-copyable predicate: params held by value so halo pack kernels
@@ -335,94 +457,16 @@ void Solver::prepareGhosts( field_type& u ) const
     u.fillGhosts( is_admissible, fill_level_bc );
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
     int bad = multiphase::sharp::extendPhaseStates( u, _mesh, _params );
-    const auto values = u.view();
-    const auto owned = _mesh.localGrid()->indexSpace(
-        Cabana::Grid::Own(), Cabana::Grid::Cell(), Cabana::Grid::Local() );
-    const auto params = _params;
-    int invalid = 0;
-    Kokkos::parallel_reduce(
-        "sharp_state_admissibility",
-        Cabana::Grid::createExecutionPolicy( owned,
-                                             field_type::execution_space() ),
-        KOKKOS_LAMBDA( int b, int i, int j, int& count ) {
-            Scalar q[ModelType::ncons()];
-            for ( int c = 0; c < ModelType::ncons(); ++c )
-                q[c] = values( b, i, j, c );
-            if ( !amr::isAdmissibleState<ModelType>( q, params ) )
-                ++count;
-        },
-        invalid );
-    bad += invalid;
     int global_bad = 0;
     MPI_Allreduce( &bad, &global_bad, 1, MPI_INT, MPI_SUM,
                    _mesh.globalGrid()->comm() );
     if ( global_bad )
-        throw std::runtime_error(
-            "sharp_interface: inadmissible material state or unsupported "
-            "vacuum Riemann problem" );
+        throw hydro::InadmissibleStep( "sharp_interface: invalid material "
+                                       "extension or vacuum Riemann problem" );
 #endif
-#ifdef HELIOSK_MODEL_TWO_PHASE
-    const auto view = u.view();
-    Kokkos::Array<int, 3> shape{ 1, 1, 1 };
-    int cells = 1;
-    for ( std::size_t d = 0; d < Dim; ++d )
-    {
-        shape[d] = _mesh.blockCells()[d];
-        cells *= shape[d];
-    }
-    const int ng = _mesh.haloWidth();
-    const auto params = _params;
-    int bad = 0, global_bad = 0;
-    Kokkos::parallel_reduce(
-        "two_phase_admissibility",
-        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(
-            0, _mesh.numLocalBlocks() * cells ),
-        KOKKOS_LAMBDA( int q, int& count ) {
-            const int b = q / cells, n = q % cells;
-            const int i = n % shape[0] + ng,
-                      j = ( n / shape[0] ) % shape[1] + ng;
-            const int k = Dim == 3 ? n / ( shape[0] * shape[1] ) + ng : 0;
-            Scalar conserved[ModelType::ncons()];
-            for ( int c = 0; c < ModelType::ncons(); ++c )
-                conserved[c] = multiphase::cellAt( view, b, i, j, k, c );
-            if ( !amr::isAdmissibleState<ModelType>( conserved, params ) )
-                ++count;
-        },
-        bad );
-    MPI_Allreduce( &bad, &global_bad, 1, MPI_INT, MPI_SUM,
-                   _mesh.globalGrid()->comm() );
-    if ( global_bad )
-    {
-        const auto host =
-            Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), view );
-        for ( int q = 0; q < _mesh.numLocalBlocks() * cells; ++q )
-        {
-            const int b = q / cells, n = q % cells;
-            const int i = n % shape[0] + ng;
-            const int j = ( n / shape[0] ) % shape[1] + ng;
-            const int k = Dim == 3 ? n / ( shape[0] * shape[1] ) + ng : 0;
-            Scalar conserved[ModelType::ncons()], primitive[ModelType::nprim()];
-            for ( int c = 0; c < ModelType::ncons(); ++c )
-                conserved[c] = multiphase::cellAt( host, b, i, j, k, c );
-            if ( amr::isAdmissibleState<ModelType>( conserved, params ) )
-                continue;
-            ModelType::consToPrim( conserved, primitive, params );
-            std::cerr << std::setprecision( 17 )
-                      << "two_phase invalid state: rank="
-                      << _mesh.globalGrid()->commRank() << " block=" << b
-                      << " cell=(" << i << ',' << j << ',' << k
-                      << ") step=" << _step << " time=" << _time
-                      << " rho=" << conserved[ModelType::CIdx::rho]
-                      << " liquid_mass="
-                      << conserved[ModelType::CIdx::liquid_mass]
-                      << " alpha=" << conserved[ModelType::CIdx::alpha]
-                      << " pressure=" << primitive[ModelType::PIdx::p] << '\n';
-            break;
-        }
-        throw std::runtime_error(
-            "two_phase: nonphysical phase mass, level set, density or "
-            "pressure; reduce CFL/compression speed or refine the interface" );
-    }
+#if defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
+    defined( HELIOSK_MODEL_TWO_PHASE )
+    validateState( u, "material state" );
 #endif
 }
 
@@ -480,6 +524,7 @@ bool Solver::applyAdaptation(
         rebuildCutCells();
         sanitizeSolidCells( _state );
     }
+    validateState( _state, "regrid" );
     prepareStateForRhs( _state );
     return true;
 }
@@ -552,6 +597,7 @@ std::string Solver::writePlotFile( const io::SiloConfig& io_cfg ) const
 void Solver::evolve( const Scalar t_end, const Scalar cfl,
                      const io::SiloConfig& io_cfg, const int max_steps )
 {
+    validateState( _state, "initial state" );
     const bool timed_output = io_cfg.plot_time_interval > 0.0;
     const bool output_enabled = io_cfg.plot_interval > 0 || timed_output;
     long long output_index =
@@ -570,9 +616,10 @@ void Solver::evolve( const Scalar t_end, const Scalar cfl,
     Scalar last_dt = Scalar( 0.0 );
     Scalar step_dt = Scalar( 0.0 );
 
-    auto rhs_fn = [this, &step_dt]( field_type& stage_state,
-                                    field_type& rhs_out,
-                                    const Scalar /*stage_time*/ )
+    int stage_number = 0;
+    auto rhs_fn = [this, &step_dt, &stage_number]( field_type& stage_state,
+                                                   field_type& rhs_out,
+                                                   const Scalar /*stage_time*/ )
     {
 #if !defined( HELIOSK_MODEL_TWO_PHASE ) &&                                     \
     !defined( HELIOSK_MODEL_SHARP_INTERFACE )
@@ -594,12 +641,14 @@ void Solver::evolve( const Scalar t_end, const Scalar cfl,
                     riemann::RoeAverage<ModelType, SoundSpeedType>;
                 using robust_flux = riemann::HLLE<ModelType, robust_wave>;
                 equation::computeRHS<ModelType, hydro::Weno1, robust_flux>(
-                    rhs_out, stage_state, _face_flux, _mesh, _params );
+                    rhs_out, stage_state, _face_flux, _mesh, _params, step_dt );
             }
             else
                 equation::computeRHS<ModelType, ReconstructorType, RiemannType>(
-                    rhs_out, stage_state, _face_flux, _mesh, _params );
+                    rhs_out, stage_state, _face_flux, _mesh, _params, step_dt );
         }
+        validateState( stage_state, "forward Euler", ++stage_number, &rhs_out,
+                       step_dt );
     };
 
     while ( _time < t_end && _step < max_steps )
@@ -609,37 +658,68 @@ void Solver::evolve( const Scalar t_end, const Scalar cfl,
             dt = t_end - _time;
         if ( timed_output && _time + dt > next_output )
             dt = next_output - _time;
+        // Keep all stages, source subcycles and interface reinitialization on
+        // a trial state. Publication and output happen only on acceptance.
+        constexpr int max_retries = 12;
+        for ( int attempt = 0;; ++attempt )
+        {
+            if ( !( dt > 0 ) || !std::isfinite( dt ) || _time + dt == _time )
+                throw std::runtime_error(
+                    "invalid or unresolvable hydrodynamic time step" );
+            stage_number = 0;
+            Kokkos::deep_copy( _trial.view(), _state.view() );
+            std::unique_ptr<laser::EnergyDeposition> source;
+            try
+            {
+                const bool split =
+                    _laser && _laser->config().coupling == "strang_midpoint";
+                step_dt = split ? 0.5 * dt : dt;
+                IntegratorType::advance( rhs_fn, _trial, _stage, _rhs, _time,
+                                         step_dt );
+                if ( _laser )
+                {
+                    validateState( _trial, "pre-deposition", stage_number );
+                    source = _laser->trialSource();
+                    source->deposit( _trial, _mesh, _params, _time, dt,
+                                     _step + 1, [this]( field_type& u )
+                                     { prepareGhosts( u ); } );
+                    validateState( _trial, "laser source", stage_number );
+                    if ( split )
+                        IntegratorType::advance( rhs_fn, _trial, _stage, _rhs,
+                                                 _time + step_dt, step_dt );
+                }
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+                if ( _params.reinitialization_interval > 0 &&
+                     ( _step + 1 ) % _params.reinitialization_interval == 0 )
+                    multiphase::sharp::reinitialize(
+                        _trial, _stage, _mesh, _params,
+                        [this]( field_type& u ) { prepareGhosts( u ); } );
+#endif
+                validateState( _trial, "completed step", stage_number );
+            }
+            catch ( const hydro::InadmissibleStep& e )
+            {
+                if ( attempt == max_retries || _time + dt * 0.5 == _time )
+                    throw std::runtime_error(
+                        std::string( "positivity retries exhausted: " ) +
+                        e.what() );
+                dt *= 0.5;
+                ++_rejected_steps;
+                if ( _mesh.globalGrid()->commRank() == 0 && attempt == 0 )
+                    std::cerr << e.what() << ", retry dt=" << dt << '\n';
+                continue;
+            }
+            if ( source )
+            {
+                source->acceptStep( _mesh, _step + 1, _time, dt );
+                _laser = std::move( source );
+            }
+            Kokkos::deep_copy( _state.view(), _trial.view() );
+            break;
+        }
         last_dt = dt;
-        step_dt = dt;
-
-        if ( _laser && _laser->config().coupling == "strang_midpoint" )
-        {
-            step_dt = 0.5 * dt;
-            IntegratorType::advance( rhs_fn, _state, _stage, _rhs, _time,
-                                     0.5 * dt );
-            _laser->deposit( _state, _mesh, _params, _time, dt, _step + 1,
-                             [this]( field_type& u ) { prepareGhosts( u ); } );
-            IntegratorType::advance( rhs_fn, _state, _stage, _rhs,
-                                     _time + 0.5 * dt, 0.5 * dt );
-        }
-        else
-        {
-            IntegratorType::advance( rhs_fn, _state, _stage, _rhs, _time, dt );
-            if ( _laser )
-                _laser->deposit( _state, _mesh, _params, _time, dt, _step + 1,
-                                 [this]( field_type& u )
-                                 { prepareGhosts( u ); } );
-        }
         _time += dt;
         ++_step;
-
-#ifdef HELIOSK_MODEL_SHARP_INTERFACE
-        if ( _params.reinitialization_interval > 0 &&
-             _step % _params.reinitialization_interval == 0 )
-            multiphase::sharp::reinitialize( _state, _stage, _mesh, _params,
-                                             [this]( field_type& state )
-                                             { prepareGhosts( state ); } );
-#endif
 
         if ( _mesh.maxLevel() > 0 && _amr_cfg.regrid_interval > 0 &&
              ( _step % _amr_cfg.regrid_interval == 0 ) )
@@ -675,7 +755,29 @@ void Solver::evolve( const Scalar t_end, const Scalar cfl,
 }
 
 //---------------------------------------------------------------------------//
-void Solver::run() { evolve( _max_time, _cfl, _output_cfg, _max_steps ); }
+Solver::PositivityCounts Solver::positivityCounts() const
+{
+    const auto local = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), _face_flux.limitCounts() );
+    unsigned long long global[3]{};
+    MPI_Allreduce( local.data(), global, 3, MPI_UNSIGNED_LONG_LONG, MPI_SUM,
+                   _mesh.globalGrid()->comm() );
+    return { global[0], global[1], global[2] };
+}
+
+//---------------------------------------------------------------------------//
+void Solver::run()
+{
+    evolve( _max_time, _cfl, _output_cfg, _max_steps );
+    const auto counts = positivityCounts();
+    if ( _mesh.globalGrid()->commRank() == 0 &&
+         ( counts.reconstructions || counts.fluxes || _rejected_steps ) )
+        std::cout << "positivity: limited reconstructions="
+                  << counts.reconstructions
+                  << " limited fluxes=" << counts.fluxes
+                  << " inconclusive LF splits=" << counts.inconclusive_splits
+                  << " rejected steps=" << _rejected_steps << '\n';
+}
 
 } // namespace run
 } // namespace heliosk

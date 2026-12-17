@@ -84,6 +84,17 @@ class Solver
 
     Scalar time() const { return _time; }
     int stepCount() const { return _step; }
+    //! Failed attempts since construction. Only accepted steps advance time.
+    int rejectedSteps() const { return _rejected_steps; }
+
+    struct PositivityCounts
+    {
+        unsigned long long reconstructions;
+        unsigned long long fluxes;
+        unsigned long long inconclusive_splits;
+    };
+    //! Collective sum of face evaluations, including rejected attempts.
+    PositivityCounts positivityCounts() const;
 
     //! Synchronize sibling/cross-rank ghosts and physical boundaries on u.
     void prepareGhosts( field_type& u ) const;
@@ -120,6 +131,9 @@ class Solver
     }
     void allocateFieldsForMesh( bool allocate_state );
     void rebuildCutCells();
+    void validateState( const field_type& state, const char* operation,
+                        int stage = 0, const field_type* rhs = nullptr,
+                        Scalar dt = 0 ) const;
     void sanitizeSolidCells( field_type& u ) const;
     bool
     applyAdaptation( const std::vector<Cabana::Grid::RefineFlag>& local_flags );
@@ -132,6 +146,7 @@ class Solver
     mesh_type _mesh;
     std::unique_ptr<ibm::CutCellMesh<Scalar, Dim, MemorySpace>> _cut_mesh;
     field_type _state;
+    field_type _trial;
     field_type _stage;
     field_type _rhs;
     field_type _tentative_state;
@@ -143,6 +158,7 @@ class Solver
     std::unique_ptr<laser::EnergyDeposition> _laser;
     Scalar _time = 0.0;
     int _step = 0;
+    int _rejected_steps = 0;
 };
 
 } // namespace run

@@ -51,6 +51,7 @@ void computeCutCellEulerRHS( CellFieldType& rhs, const CellFieldType& state,
     // blocks.
     equation::computeEulerFlux<ModelType, ReconstructorType, RiemannType>(
         face_flux, state, params );
+    equation::limitFaceFluxes<ModelType>( state, face_flux, mesh, params, dt );
     face_flux.synchronize();
 
     const int ng = cut_mesh.haloWidth();

@@ -201,6 +201,38 @@ Example configurations include:
 - `examples/cylinder_mach3.yaml` — Mach 3.0 supersonic flow past a 2D cylinder with cut-cell IBM
 - `examples/cavity_re1000.yaml` — low-Mach lid-driven cavity at Re = 1000 (requires `HELIOSK_MODEL=navier_stokes`, `HELIOSK_DIM=2`)
 
+## Positivity in compressible runs
+
+The solver checks that fluid states are finite and that density and pressure
+both exceed `1e-13` in the simulation's units. Two-material runs also check
+composition and, for the sharp interface, both phase extensions. These bounds
+are acceptance criteria. The solver never adds mass or energy to meet them.
+
+The configured reconstruction runs from the first step. A troubled WENO face
+state moves toward its own cell average until it is admissible. The
+[Hu–Adams–Shu](https://arxiv.org/abs/1203.1540) type flux limiter then tests
+the contribution to both adjacent cells. It blends the high-order flux,
+including any viscous and heat fluxes, with a local Lax–Friedrichs flux using
+one coefficient for the shared face. In the diffuse two-material model, the
+contact velocity uses that same coefficient. Small cut cells distribute their
+fluid volume and conserved quantities together, then take a weighted average
+of the receiving cells' states.
+
+The solver checks the full forward Euler update at every SSPRK3 stage,
+including the effects of flux synchronization, cut-cell mixing and sources.
+If a trial fails, all MPI ranks restart from the last accepted state with
+half the time step, up to 12 retries. Laser deposition and its diagnostic
+output commit only when the entire step succeeds. Invalid initial conditions
+fail immediately.
+
+When a limiter or retry triggers, the run summary reports limited face
+evaluations, inconclusive low-order splits and rejected steps. Counts include
+repeated evaluations at block boundaries and on discarded attempts. An
+inconclusive split means the one-face test could not establish positivity
+even for the low-order flux. The full stage check decides whether to retry.
+For a failed update, use the reported rank, local block, cell and RK stage
+to locate the first invalid state.
+
 ## 3D geometric VOF with adaptive refinement
 
 The [incompressible two-phase solver](docs/ins_vof/README.md) requires a

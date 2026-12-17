@@ -1,0 +1,211 @@
+//---------------------------------------------------------------------------//
+/*! \file positivity.hpp
+    \brief Admissible compressible states and local positivity limiters.
+*/
+#ifndef HELIOSK_HYDRO_POSITIVITY_HPP
+#define HELIOSK_HYDRO_POSITIVITY_HPP
+
+#include "hydro/soundspeed/adiabatic.hpp"
+#include "types.hpp"
+#include <Kokkos_Core.hpp>
+#include <stdexcept>
+
+namespace heliosk
+{
+namespace hydro
+{
+
+//! Strict lower bounds used by prolongation, reconstruction and RK stages.
+//! These are acceptance tests, never additions to mass or energy.
+inline constexpr Scalar density_min = 1.0e-13;
+inline constexpr Scalar pressure_min = 1.0e-13;
+
+//! Only recoverable, collectively diagnosed failures may restart the step.
+struct InadmissibleStep : std::runtime_error
+{
+    using std::runtime_error::runtime_error;
+};
+
+enum class StateError
+{
+    None,
+    Nonfinite,
+    Density,
+    Composition,
+    Pressure,
+    Phase
+};
+
+//! Check conserved quantities before division by density, including both
+//! materials used in ghost-fluid extensions.
+template <class M>
+KOKKOS_INLINE_FUNCTION StateError
+stateError( const Scalar* u, const typename M::Params& params ) noexcept
+{
+    for ( int c = 0; c < M::ncons(); ++c )
+        if ( !Kokkos::isfinite( u[c] ) )
+            return StateError::Nonfinite;
+    if ( u[M::CIdx::rho] <= density_min )
+        return StateError::Density;
+    if constexpr ( requires { M::has_sharp_interface; } )
+        if ( u[M::CIdx::gas] <= density_min )
+            return StateError::Phase;
+    if constexpr ( requires { M::validComposition( u ); } )
+        if ( !M::validComposition( u ) )
+            return StateError::Composition;
+    Scalar p[M::nprim()];
+    M::consToPrim( u, p, params );
+    for ( int c = 0; c < M::nprim(); ++c )
+        if ( !Kokkos::isfinite( p[c] ) )
+            return StateError::Nonfinite;
+    if ( p[M::PIdx::p] <= pressure_min )
+        return StateError::Pressure;
+    if constexpr ( requires { M::validPhaseStates( p ); } )
+        if ( !M::validPhaseStates( p ) )
+            return StateError::Phase;
+    return StateError::None;
+}
+
+template <class M>
+KOKKOS_INLINE_FUNCTION bool
+isAdmissibleState( const Scalar* u, const typename M::Params& params ) noexcept
+{
+    return stateError<M>( u, params ) == StateError::None;
+}
+
+//---------------------------------------------------------------------------//
+//! Contract one reconstructed primitive state towards its own cell average.
+//! Use the same coefficient for every component. Leave good faces untouched.
+template <class M>
+KOKKOS_INLINE_FUNCTION Scalar limitFaceState( const Scalar* center,
+                                              Scalar* face )
+{
+    Scalar theta = 1;
+    for ( int c = 0; c < M::nprim(); ++c )
+    {
+        if ( !Kokkos::isfinite( face[c] ) )
+        {
+            theta = 0;
+            break;
+        }
+        if ( c == M::PIdx::rho || c == M::PIdx::p )
+        {
+            const Scalar bound = c == M::PIdx::rho ? density_min : pressure_min;
+            if ( face[c] <= bound )
+                theta = Kokkos::min( theta, center[c] > bound
+                                                ? ( center[c] - bound ) /
+                                                      ( center[c] - face[c] )
+                                                : Scalar( 0 ) );
+        }
+    }
+    if ( theta == 1 && face[M::PIdx::rho] > density_min &&
+         face[M::PIdx::p] > pressure_min )
+        return theta;
+    // Keep the result inside the open admissible set in floating point.
+    theta *= 1.0 - 1.0e-6;
+    for ( int c = 0; c < M::nprim(); ++c )
+        face[c] = theta == 0 ? center[c]
+                             : ( 1 - theta ) * center[c] + theta * face[c];
+    return theta;
+}
+
+//---------------------------------------------------------------------------//
+//! Test one of the two signed contributions of a shared face. The volume
+//! fraction equation uses the same contact velocity as its divergence source.
+template <class M>
+KOKKOS_INLINE_FUNCTION bool
+admissibleContribution( const Scalar* u, const Scalar* f, Scalar weight,
+                        Scalar speed, const typename M::Params& params,
+                        const Scalar* reference, Scalar local_velocity )
+{
+    Scalar trial[M::ncons()];
+    for ( int c = 0; c < M::ncons(); ++c )
+        trial[c] = u[c] + weight * ( f[c] - reference[c] );
+    if constexpr ( requires { M::has_level_set; } )
+        trial[M::CIdx::alpha] =
+            u[M::CIdx::alpha] +
+            weight * ( ( f[M::CIdx::alpha] - reference[M::CIdx::alpha] ) -
+                       M::volumeDilatationCoefficient( u, params ) *
+                           ( speed - local_velocity ) );
+    return isAdmissibleState<M>( trial, params );
+}
+
+//! Hu, Adams & Shu (JCP 2013). With weights proportional to 1/dx,
+//! beta = 2 dt sum_d(1/dx_d) makes the unsplit Euler update a convex
+//! combination of the signed face contributions. Subtract the cell physical
+//! flux in each direction. It cancels between opposite faces and preserves
+//! uniform high-Mach flow even if beta times the flow speed exceeds one.
+//! Use one coefficient for
+//! both cells, all conserved quantities and the volume transport velocity.
+//! Return a negative value if even the local LF split is inadmissible.
+//! The full update is checked separately after synchronization and sources.
+template <class M>
+KOKKOS_INLINE_FUNCTION Scalar limitFlux( const Scalar* left,
+                                         const Scalar* right, Scalar* flux,
+                                         Scalar& velocity, int dir, Scalar beta,
+                                         const typename M::Params& params )
+{
+    constexpr int n = M::ncons();
+    Scalar pl[M::nprim()], pr[M::nprim()], fl[n], fr[n], low[n];
+    M::consToPrim( left, pl, params );
+    M::consToPrim( right, pr, params );
+    M::fluxFromPrim( pl, dir, fl, params );
+    M::fluxFromPrim( pr, dir, fr, params );
+    const Scalar vl = pl[M::PIdx::u + dir], vr = pr[M::PIdx::u + dir];
+    if ( admissibleContribution<M>( left, flux, -beta, velocity, params, fl,
+                                    vl ) &&
+         admissibleContribution<M>( right, flux, beta, velocity, params, fr,
+                                    vr ) )
+        return 1;
+    Scalar al = Adiabatic<M>::evaluate( pl, params );
+    Scalar ar = Adiabatic<M>::evaluate( pr, params );
+    if constexpr ( requires { M::frozenSoundSpeedSquared( pl, params ); } )
+    {
+        al = Kokkos::max(
+            al, Kokkos::sqrt( M::frozenSoundSpeedSquared( pl, params ) ) );
+        ar = Kokkos::max(
+            ar, Kokkos::sqrt( M::frozenSoundSpeedSquared( pr, params ) ) );
+    }
+    const Scalar speed =
+        Kokkos::max( Kokkos::abs( vl ) + al, Kokkos::abs( vr ) + ar );
+    const Scalar v0 = 0.5 * ( vl + vr );
+    bool finite = Kokkos::isfinite( velocity );
+    for ( int c = 0; c < n; ++c )
+    {
+        low[c] = 0.5 * ( fl[c] + fr[c] - speed * ( right[c] - left[c] ) );
+        finite = finite && Kokkos::isfinite( flux[c] );
+    }
+    const bool safe =
+        admissibleContribution<M>( left, low, -beta, v0, params, fl, vl ) &&
+        admissibleContribution<M>( right, low, beta, v0, params, fr, vr );
+    Scalar lower = 0, upper = 1;
+    if ( safe && finite )
+    {
+        // Density, composition and internal energy all constrain the same
+        // segment. Bisection is only needed on troubled faces.
+        for ( int it = 0; it < 32; ++it )
+        {
+            const Scalar t = 0.5 * ( lower + upper );
+            Scalar trial[n];
+            for ( int c = 0; c < n; ++c )
+                trial[c] = ( 1 - t ) * low[c] + t * flux[c];
+            const Scalar v = ( 1 - t ) * v0 + t * velocity;
+            if ( admissibleContribution<M>( left, trial, -beta, v, params, fl,
+                                            vl ) &&
+                 admissibleContribution<M>( right, trial, beta, v, params, fr,
+                                            vr ) )
+                lower = t;
+            else
+                upper = t;
+        }
+    }
+    for ( int c = 0; c < n; ++c )
+        flux[c] =
+            lower == 0 ? low[c] : ( 1 - lower ) * low[c] + lower * flux[c];
+    velocity = lower == 0 ? v0 : ( 1 - lower ) * v0 + lower * velocity;
+    return safe ? lower : Scalar( -1 );
+}
+
+} // namespace hydro
+} // namespace heliosk
+#endif // end HELIOSK_HYDRO_POSITIVITY_HPP

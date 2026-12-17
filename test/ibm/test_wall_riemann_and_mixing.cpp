@@ -1,3 +1,5 @@
+#include "case/mach3_flow.hpp"
+#include "run/solver.hpp"
 #include <array>
 #include <cmath>
 #include <mpi.h>
@@ -42,7 +44,7 @@ using heliosk::test::blockAt3;
 using heliosk::test::kmaxBlock3;
 using heliosk::test::kminBlock3;
 
-namespace
+namespace wall_test
 {
 
 inline constexpr auto cutAlphaAt = []( const auto& v, const int cb,
@@ -55,7 +57,7 @@ inline constexpr auto cutAlphaAt = []( const auto& v, const int cb,
         return v( cb, i, j );
 };
 
-} // namespace
+} // namespace wall_test
 
 using WallRiemann = ExactWallRiemann<ModelType, SoundSpeedType>;
 
@@ -176,6 +178,7 @@ TEST_CASE( "ConservativeMixing conserves mass/momentum/energy across small "
 
     auto h_u = Kokkos::create_mirror_view( state.view() );
     auto h_w = Kokkos::create_mirror_view( tentative.view() );
+    int negative_donors = 0;
     std::array<Scalar, ncons> local_w_sum{};
 
     for ( int b = 0; b < nlocal; ++b )
@@ -203,7 +206,7 @@ TEST_CASE( "ConservativeMixing conserves mass/momentum/energy across small "
                                                  ggrid.cellSize( blk.level, 1 );
                     Scalar alpha = pure_solid ? Scalar( 0.0 ) : Scalar( 1.0 );
                     if ( cb >= 0 )
-                        alpha = cutAlphaAt( h_alpha, cb, i, j, k );
+                        alpha = wall_test::cutAlphaAt( h_alpha, cb, i, j, k );
 
                     Scalar P[nprim]{};
                     P[ModelType::PIdx::rho] =
@@ -221,6 +224,13 @@ TEST_CASE( "ConservativeMixing conserves mass/momentum/energy across small "
                         Scalar( 0.01 ) * std::sin( x + y );
                     dC[ModelType::CIdx::E] = Scalar( 0.02 ) * std::cos( x - y );
 
+                    // A tiny donor can have negative tentative energy.
+                    // Redistribute its complete extensive deficit.
+                    if ( alpha > 0 && alpha < 0.2 )
+                    {
+                        dC[ModelType::CIdx::E] = -1.01 * C[ModelType::CIdx::E];
+                        ++negative_donors;
+                    }
                     for ( int c = 0; c < ncons; ++c )
                     {
                         blockAt3( h_u, b, i, j, k, c ) = C[c];
@@ -234,6 +244,10 @@ TEST_CASE( "ConservativeMixing conserves mass/momentum/energy across small "
                 }
     }
 
+    int total_negative = 0;
+    MPI_Allreduce( &negative_donors, &total_negative, 1, MPI_INT, MPI_SUM,
+                   MPI_COMM_WORLD );
+    REQUIRE( total_negative > 0 );
     Kokkos::deep_copy( state.view(), h_u );
     Kokkos::deep_copy( tentative.view(), h_w );
     tentative.fillGhosts();
@@ -258,18 +272,22 @@ TEST_CASE( "ConservativeMixing conserves mass/momentum/energy across small "
             for ( long j = own.min( 2 ); j < own.max( 2 ); ++j )
                 for ( long i = own.min( 1 ); i < own.max( 1 ); ++i )
                 {
-                    Scalar alpha = cutAlphaAt( h_alpha, cb, i, j, k );
+                    Scalar alpha =
+                        wall_test::cutAlphaAt( h_alpha, cb, i, j, k );
                     if ( alpha <= Scalar( 0.0 ) )
                         continue;
 
+                    Scalar mixed[ncons];
                     for ( int c = 0; c < ncons; ++c )
                     {
                         const Scalar u_mixed =
                             blockAt3( h_u, b, i, j, k, c ) +
                             dt * blockAt3( h_r, b, i, j, k, c );
-                        REQUIRE( std::isfinite( u_mixed ) );
+                        mixed[c] = u_mixed;
                         local_mixed_sum[c] += alpha * u_mixed * cell_vol;
                     }
+                    CHECK( heliosk::hydro::isAdmissibleState<ModelType>(
+                        mixed, params ) );
                 }
     }
 
@@ -285,3 +303,41 @@ TEST_CASE( "ConservativeMixing conserves mass/momentum/energy across small "
                  Catch::Approx( global_w[c] ).margin( 1.0e-13 ) );
     }
 }
+
+#if HELIOSK_DIM == 2
+TEST_CASE( "An impulsive Mach 5 cylinder expansion stays admissible",
+           "[ibm][positivity][mach5]" )
+{
+    using namespace heliosk;
+    const EOSParams params{ 1.4 };
+    std::array<int, 2> shape{ 128, 64 }, block{ 16, 16 };
+    mesh::Mesh<Scalar, Dim> grid(
+        MPI_COMM_WORLD, { -2, -2 }, { 6, 2 }, shape, { false, false },
+        ReconstructorType::requiredNumGhost(), 0, block );
+    auto scene = std::make_shared<ibm::GeometryScene<Dim, MemorySpace>>();
+    ibm::SphereConfig cylinder;
+    cylinder.radius = 0.5;
+    scene->addSphere( cylinder );
+    scene->build();
+    ibm::IbmConfig ibm_cfg;
+    ibm_cfg.enable = true;
+    ibm_cfg.extrapolation_order = ibm::ExtrapolationOrder::Linear;
+    boundary::BoundarySet<ModelType> boundaries;
+    boundaries.types.fill( boundary::Type::ZeroGradient );
+    const Scalar primitive[] = { 1.4, 5.0, 0.0, 1.0 };
+    std::array<Scalar, ModelType::ncons()> inflow{};
+    ModelType::primToCons( primitive, inflow.data(), params );
+    boundaries.setFixedFace( 0, 0, inflow );
+    run::Solver solver( grid, params, boundaries, {}, ibm_cfg, scene );
+    cases::Mach3Flow<ModelType> initial;
+    initial.mach_inf = 5;
+    cases::initializeCase( grid, solver.state(), params, initial );
+    solver.evolve( 0.2, 0.4, {}, 500 );
+    CHECK( solver.time() == Catch::Approx( 0.2 ) );
+    CHECK( solver.stepCount() < 500 );
+    CHECK( solver.computeDt( 0.4 ) > 0 );
+    const auto limits = solver.positivityCounts();
+    CHECK( limits.fluxes > 0 );
+    CHECK( limits.inconclusive_splits <= limits.fluxes );
+}
+#endif

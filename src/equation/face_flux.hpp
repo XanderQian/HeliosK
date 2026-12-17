@@ -60,6 +60,10 @@ class FaceFlux
         return std::get<Dir>( _fluxes );
     }
 
+    //! Device counts of limited Euler reconstructions, limited face fluxes
+    //! and inconclusive LF splits. Includes repeated block faces and retries.
+    auto limitCounts() const { return _limit_counts; }
+
     //! Synchronize fine face fluxes onto coarse-fine interfaces (no-op when
     //! max_level == 0).
     void synchronize() const
@@ -94,12 +98,14 @@ class FaceFlux
         : _fluxes( face_field_type<(int)Dirs>(
               "face_flux_" + std::to_string( Dirs ), local_grid )... )
         , _flux_sync( *local_grid, num_components )
+        , _limit_counts( "positivity_counts", 3 )
     {
     }
 
     tuple_type _fluxes;
     Cabana::Grid::AdaptiveFluxSync<scalar_type, mesh_type, memory_space>
         _flux_sync;
+    Kokkos::View<unsigned long long*, memory_space> _limit_counts;
 };
 
 } // namespace equation

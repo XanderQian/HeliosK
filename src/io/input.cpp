@@ -10,13 +10,14 @@
 #include <yaml-cpp/yaml.h>
 
 #include "case/case_registry.hpp"
+#include "hydro/positivity.hpp"
 
 namespace heliosk
 {
 namespace io
 {
 
-namespace
+namespace input_detail
 {
 
 template <class T, std::size_t N>
@@ -409,13 +410,11 @@ SimulationInput parseNode( const YAML::Node& root )
                     std::array<Scalar, ModelType::CIdx::ncons> cons{};
                     ModelType::primToCons( prim.data(), cons.data(),
                                            cfg.eos_params );
-#if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
-    defined( HELIOSK_MODEL_SHARP_INTERFACE )
-                    if ( !ModelType::validComposition( cons.data() ) )
+                    if ( !hydro::isAdmissibleState<ModelType>(
+                             cons.data(), cfg.eos_params ) )
                         throw std::runtime_error(
-                            "two_phase fixed boundary requires bounded liquid "
-                            "mass fraction and level set" );
-#endif
+                            "inadmissible fixed boundary state at " +
+                            prim_key );
                     cfg.boundaries.setFixedFace( d, side, cons );
                 }
 
@@ -957,18 +956,18 @@ SimulationInput parseNode( const YAML::Node& root )
     return cfg;
 }
 
-} // namespace
+} // namespace input_detail
 
 //---------------------------------------------------------------------------//
 SimulationInput loadInputFile( const std::string& yaml_path )
 {
-    return parseNode( YAML::LoadFile( yaml_path ) );
+    return input_detail::parseNode( YAML::LoadFile( yaml_path ) );
 }
 
 //---------------------------------------------------------------------------//
 SimulationInput parseInputString( const std::string& yaml_content )
 {
-    return parseNode( YAML::Load( yaml_content ) );
+    return input_detail::parseNode( YAML::Load( yaml_content ) );
 }
 
 } // namespace io

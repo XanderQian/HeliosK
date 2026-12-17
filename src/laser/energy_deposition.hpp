@@ -65,6 +65,10 @@ class EnergyDeposition
     void deposit( field_type& state, const mesh_type& mesh,
                   const EOSParams& params, Scalar time, Scalar dt, int step,
                   const std::function<void( field_type& )>& synchronize );
+    //! Private source state for a trial hydrodynamic step. Its diagnostics
+    //! and path records remain unpublished until the full step succeeds.
+    std::unique_ptr<EnergyDeposition> trialSource() const;
+    void acceptStep( const mesh_type& mesh, int step, Scalar time, Scalar dt );
     Scalar limitDt( const field_type& state, const mesh_type& mesh, Scalar time,
                     Scalar proposed ) const;
     void markRefinement( const mesh_type& mesh,
@@ -79,6 +83,13 @@ class EnergyDeposition
     PowerAudit _audit;
     std::vector<PathPoint> _paths;
     Scalar _source_dt = 0.0;
+    struct RaySample
+    {
+        Scalar time;
+        std::vector<PathPoint> paths;
+    };
+    std::vector<RaySample> _ray_samples;
+    bool _defer_output = false;
     bool _summary_started = false;
     int _sample_step = 0;
 

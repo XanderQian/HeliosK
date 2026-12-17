@@ -3,6 +3,8 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 
 namespace heliosk
 {
@@ -356,5 +358,43 @@ TEST_CASE( "Oblique rays turn at the analytical critical-density fraction",
             std::pow( std::cos( angle ), 5 ) );
         CHECK( audit.deposited / audit.input ==
                Catch::Approx( expected_absorption ).epsilon( 0.002 ) );
+    }
+}
+
+TEST_CASE( "Discarded laser trial leaves no records or published power",
+           "[laser][mpi][positivity]" )
+{
+    test::OpticalDomain d( 0.2 );
+    const int rank = d.mesh.globalGrid()->commRank();
+    const std::string path = "output/positivity_test/accepted.csv";
+    d.config.summary_csv = path;
+    if ( rank == 0 )
+        std::filesystem::remove( path );
+    MPI_Barrier( MPI_COMM_WORLD );
+    laser::EnergyDeposition laser( d.config );
+    laser.refresh( d.state, d.mesh, d.params );
+    auto trial = laser.trialSource();
+    auto state = test::OpticalDomain::Field( "trial", d.mesh.localGrid() );
+    Kokkos::deep_copy( state.view(), d.state.view() );
+    const Scalar dt = 1.0e-12;
+    trial->deposit( state, d.mesh, d.params, 0, dt, 1,
+                    []( test::OpticalDomain::Field& f ) { f.fillGhosts(); } );
+    CHECK( laser.lastAudit().deposited == 0 );
+    CHECK( trial->lastAudit().deposited > 0 );
+    if ( rank == 0 )
+        CHECK_FALSE( std::filesystem::exists( path ) );
+    trial.reset();
+    trial = laser.trialSource();
+    trial->deposit( d.state, d.mesh, d.params, 0, dt, 1,
+                    []( test::OpticalDomain::Field& f ) { f.fillGhosts(); } );
+    trial->acceptStep( d.mesh, 1, 0, dt );
+    if ( rank == 0 )
+    {
+        std::ifstream file( path );
+        std::string line;
+        int lines = 0;
+        while ( std::getline( file, line ) )
+            ++lines;
+        CHECK( lines == 2 );
     }
 }

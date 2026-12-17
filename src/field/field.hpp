@@ -152,6 +152,17 @@ class Field
         std::declval<cabana_array_type&>() ) ) _halo;
 };
 
+//! Access one component of a block-packed field in two or three dimensions.
+template <class View>
+KOKKOS_INLINE_FUNCTION typename View::reference_type
+component( const View& v, int b, int i, int j, int k, int c )
+{
+    if constexpr ( View::rank == 5 )
+        return v( b, i, j, k, c );
+    else
+        return v( b, i, j, c );
+}
+
 } // namespace field
 } // namespace heliosk
 
