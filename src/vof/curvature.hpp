@@ -238,9 +238,11 @@ using CurvatureCounts = std::array<long long, 6>;
 //! This ratio is a numerical choice and cancels on homogeneous patches.
 KOKKOS_INLINE_FUNCTION Scalar stencilWeight( Scalar method )
 {
-    if ( method == FullHeight )
+    if ( method == Scalar( FullHeight ) )
         return 4;
-    return method == PartialHeight || method == FacetFit ? 1 : 0;
+    return method == Scalar( PartialHeight ) || method == Scalar( FacetFit )
+               ? 1
+               : 0;
 }
 
 //! A face-coincident interface can have two pure neighbours and nonzero
