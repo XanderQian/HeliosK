@@ -8,9 +8,9 @@
 #include "run/solver.hpp"
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <filesystem>
-#include <fstream>
-#include <sstream>
+#include <yaml-cpp/yaml.h>
 
 namespace heliosk
 {
@@ -283,19 +283,33 @@ TEST_CASE(
                           .parent_path()
                           .parent_path() /
                       "examples/oscillating_drop_sharp_2d.yaml";
-    std::ifstream file( path );
-    std::string yaml( ( std::istreambuf_iterator<char>( file ) ), {} );
-    CHECK_NOTHROW( io::parseInputString( yaml ) );
-    std::string wrong = yaml;
-    const auto location = wrong.find( "  surface_tension:" );
-    wrong.insert( location, "  interface_width: 0.01\n" );
-    CHECK_THROWS( io::parseInputString( wrong ) );
-    const auto adaptive = io::parseInputString( yaml );
-    CHECK( adaptive.amr.effectiveMaxLevel() == 1 );
-    wrong = yaml;
-    wrong.replace( wrong.find( "enabled: false" ),
-                   std::string( "enabled: false" ).size(), "enabled: true" );
-    CHECK_THROWS( io::parseInputString( wrong ) );
+    auto node = YAML::LoadFile( path.string() );
+    const auto parse = [&]()
+    { return io::parseInputString( YAML::Dump( node ) ); };
+    node["amr"]["enable"] = false;
+    CHECK( parse().amr.effectiveMaxLevel() == 0 );
+    node["amr"]["enable"] = true;
+    CHECK( parse().amr.effectiveMaxLevel() == 1 );
+
+    node["multiphase"]["interface_width"] = 0.01;
+    CHECK_THROWS( parse() );
+    node["multiphase"].remove( "interface_width" );
+
+    // Supply a valid light source so rejection tests the sharp solver's
+    // coupling restriction rather than an incomplete laser definition.
+    node["units"]["system"] = "SI";
+    node["plasma"]["model"] = "ideal_1t";
+    node["laser"] = YAML::Load( R"(
+enabled: true
+pulses: [{type: flat_top, peak_power: 1, end: 1}]
+beams:
+  - lens_position: [-1, 0]
+    target_position: [0, 0]
+    lens_semi_axes: [0.1]
+    target_semi_axes: [0.1]
+)" );
+    CHECK_THROWS_WITH( parse(),
+                       Catch::Matchers::ContainsSubstring( "without laser" ) );
 }
 
 TEST_CASE(
