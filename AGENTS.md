@@ -8,7 +8,9 @@ Correctness baseline: macOS CPU builds are the trusted reference.
 
 ## Environment
 
-**Never run computation on this local machine** (user rule, 2026-12): the local machine is a weak 2-core/4-thread box for code editing and git operations only. All compilation, unit-test runs, and solver jobs must run on the remote cluster (`zqshi2023@10.0.45.7`, repo at `~/xinxiangsama/HeliosK`). Sync sources there with rsync and build/test over SSH instead of running local builds.
+Run lightweight work locally, including graphics and documentation previews, small builds, focused tests, and short smoke runs. Start with a low build parallelism such as `--parallel 2` on this 2-core/4-thread machine.
+
+Use the cluster for resource-intensive builds, large regression suites, and long or high-rank simulations. For cluster work, sync sources with rsync to `zqshi2023@10.0.45.7:~/xinxiangsama/HeliosK` and run over SSH.
 
 Use the conda `hpc` environment for all builds and tests:
 

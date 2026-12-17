@@ -245,14 +245,14 @@ describes its geometry, configurable SI parameters and ideal-plasma limitations.
 
 ## Two-material flow with conservative Level Set
 
-Configure an isolated build with `HELIOSK_MODEL=two_phase` and the desired
-`HELIOSK_DIM`. Continue editing locally and run all commands below on the cluster
-in the `hpc` environment, as required by `AGENTS.md`:
+In the `hpc` environment, configure an isolated build with
+`HELIOSK_MODEL=two_phase` and the desired `HELIOSK_DIM`. Use the local machine
+for small builds and focused tests, and the cluster for larger runs.
 
 ```bash
 cmake -S . -B build/two_phase2d -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DHELIOSK_DIM=2 -DHELIOSK_MODEL=two_phase
-cmake --build build/two_phase2d --target heliosk heliosk_multiphase_tests --parallel 4
+cmake --build build/two_phase2d --target heliosk heliosk_multiphase_tests --parallel 2
 OMP_NUM_THREADS=1 OMP_PROC_BIND=false mpiexec -np 2 \
   ./build/two_phase2d/heliosk_multiphase_tests '[multiphase]' --order decl
 OMP_NUM_THREADS=1 OMP_PROC_BIND=spread OMP_PLACES=threads mpiexec -np 2 \

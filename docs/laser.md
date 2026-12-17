@@ -155,9 +155,8 @@ OMP_NUM_THREADS=1 OMP_PROC_BIND=spread OMP_PLACES=threads \
   mpiexec --output :raw -np 1 ./build/laser2d/heliosk examples/laser_linear_ramp_2d.yaml
 ```
 
-Run large jobs and normal development builds on the cluster as specified in
-AGENTS.md; the commands above describe the build interface, not permission to
-run large calculations on a workstation. The planar fluid-target AMR demo is
+Small builds and focused tests can run locally. Use the cluster for large
+builds and simulations. The planar fluid-target AMR demo is
 `examples/laser_ablation_2d_amr.yaml`. It is a pre-ionized, ideal-gas demonstration
 with limited duration, not a quantitative prediction of cold-solid ablation.
 
