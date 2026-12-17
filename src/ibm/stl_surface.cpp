@@ -187,10 +187,16 @@ std::vector<std::array<Scalar, 9>> parseAsciiStl( std::ifstream& in )
     return tris;
 }
 
+} // namespace utility
+
 //---------------------------------------------------------------------------//
 WeldedTriangleMesh buildWeldedTriangleMesh(
     const std::vector<std::array<Scalar, 9>>& raw_triangles )
 {
+    using utility::GridKey;
+    using utility::GridKeyHash;
+    using utility::Vec3;
+
     if ( raw_triangles.empty() )
         throw std::runtime_error(
             "buildWeldedTriangleMesh: STL contains zero triangles" );
@@ -383,8 +389,6 @@ WeldedTriangleMesh buildWeldedTriangleMesh(
     return out;
 }
 
-} // namespace utility
-
 //---------------------------------------------------------------------------//
 WeldedTriangleMesh loadStlMesh( const StlSurfaceConfig& cfg )
 {
@@ -421,7 +425,7 @@ WeldedTriangleMesh loadStlMesh( const StlSurfaceConfig& cfg )
         }
     }
 
-    return utility::buildWeldedTriangleMesh( tris );
+    return buildWeldedTriangleMesh( tris );
 }
 
 } // namespace ibm

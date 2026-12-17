@@ -29,10 +29,10 @@ endif()
 list(PREPEND CMAKE_PREFIX_PATH
   "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/kokkos"
   "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/cabana"
-  "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/arborx"
   "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/silo"
   "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/yaml-cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/indicators"
+  "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/catch2"
 )
 if(DEFINED ENV{CONDA_PREFIX})
   list(PREPEND CMAKE_PREFIX_PATH "$ENV{CONDA_PREFIX}")
@@ -40,7 +40,6 @@ endif()
 
 find_package(Kokkos REQUIRED CONFIG)
 find_package(Cabana REQUIRED CONFIG)
-find_package(ArborX REQUIRED CONFIG)
 find_package(Silo REQUIRED CONFIG)
 find_package(yaml-cpp REQUIRED CONFIG)
 find_package(indicators REQUIRED CONFIG)
@@ -77,7 +76,7 @@ target_include_directories(heliosk_core SYSTEM BEFORE PUBLIC
 )
 target_link_libraries(
   heliosk_core
-  PUBLIC Cabana::Core ArborX::ArborX Kokkos::kokkos MPI::MPI_CXX silo yaml-cpp::yaml-cpp indicators::indicators
+  PUBLIC Cabana::Core Kokkos::kokkos MPI::MPI_CXX silo yaml-cpp::yaml-cpp indicators::indicators
 )
 target_compile_features(heliosk_core PUBLIC cxx_std_20)
 target_compile_definitions(heliosk_core PUBLIC HELIOSK_DIM=${HELIOSK_DIM})

@@ -18,7 +18,7 @@ using heliosk::Scalar;
 using heliosk::ibm::StlSurface;
 using heliosk::ibm::StlSurfaceConfig;
 
-namespace
+namespace heliosk::test
 {
 
 std::vector<std::array<Scalar, 9>>
@@ -91,8 +91,6 @@ void writeBinaryStl( const std::string& path,
         out.write( rec, 50 );
     }
 }
-
-} // namespace
 
 TEST_CASE( "StlSurface loads ASCII/Binary STL, welds vertices, and computes "
            "pseudonormal SDF",
@@ -260,3 +258,69 @@ TEST_CASE( "StlSurface loads ASCII/Binary STL, welds vertices, and computes "
     if ( rank == 0 )
         std::filesystem::remove_all( tmp_dir );
 }
+
+//---------------------------------------------------------------------------//
+TEST_CASE(
+    "STL slice resolves the triangle inside its bounds and honors inversion",
+    "[ibm][stl]" )
+{
+    const auto mesh = heliosk::ibm::buildWeldedTriangleMesh(
+        { { 0, 0, 0, 1, 0, 0, 0, 1, 0 } } );
+    const StlSurface<> surface( mesh, true, 0, false );
+    Kokkos::View<Scalar* [4]> boxes( "slice_boxes", 2 );
+    Kokkos::View<int*> hits( "slice_hits", 2 );
+    auto host = Kokkos::create_mirror_view( boxes );
+    for ( int d = 0; d < 2; ++d )
+    {
+        host( 0, d ) = 0.1;
+        host( 0, 2 + d ) = 0.2;
+        host( 1, d ) = 0.8;
+        host( 1, 2 + d ) = 0.9;
+    }
+    Kokkos::deep_copy( boxes, host );
+    surface.intersectsBoxes<2>( boxes, hits );
+    const auto h_hits =
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), hits );
+    REQUIRE( h_hits( 0 ) == 1 );
+    REQUIRE( h_hits( 1 ) == 0 );
+
+    Kokkos::View<Scalar* [3]> points( "points", 2 );
+    Kokkos::View<Scalar* [3]> normals( "normals", 2 );
+    Kokkos::View<Scalar*> phi( "phi", 2 );
+    auto h_points = Kokkos::create_mirror_view( points );
+    for ( int q = 0; q < 2; ++q )
+    {
+        h_points( q, 0 ) = 0.25;
+        h_points( q, 1 ) = 0.25;
+        h_points( q, 2 ) = q * 0.5;
+    }
+    Kokkos::deep_copy( points, h_points );
+    surface.evaluateSignedDistance3D( points, phi, normals );
+    const auto h_phi =
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), phi );
+    const auto h_normals =
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), normals );
+    REQUIRE( h_phi( 0 ) == 0 );
+    REQUIRE( h_phi( 1 ) == Catch::Approx( -0.5 ) );
+    REQUIRE( h_normals( 0, 2 ) == Catch::Approx( -1 ) );
+    REQUIRE( h_normals( 1, 2 ) == Catch::Approx( -1 ) );
+}
+
+//---------------------------------------------------------------------------//
+TEST_CASE( "Parity ray counts a shared edge once in either winding",
+           "[ibm][stl]" )
+{
+    using heliosk::ibm::impl::ParityRay;
+    using heliosk::ibm::impl::Triangle;
+    const Triangle a{ { 0, 0, 1 }, { 1, 0, 1 }, { 1, 1, 1 } };
+    const Triangle b{ { 0, 0, 1 }, { 1, 1, 1 }, { 0, 1, 1 } };
+    const ParityRay ray{ { 0.25, 0.375, 0 }, { 0.25, 0.125, 1 }, 2 };
+    REQUIRE( ray.crosses( a ) != ray.crosses( b ) );
+    REQUIRE( ray.crosses( a ) == ray.crosses( { a.a, a.c, a.b } ) );
+    REQUIRE( ray.crosses( b ) == ray.crosses( { b.b, b.a, b.c } ) );
+    const ParityRay behind{ { 0.75, 0.625, 2 }, ray.direction, 2 };
+    REQUIRE_FALSE( behind.crosses( a ) );
+    REQUIRE_FALSE( behind.crosses( b ) );
+}
+
+} // namespace heliosk::test

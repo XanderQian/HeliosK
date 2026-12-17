@@ -25,9 +25,18 @@ targets=(
     "${root_dir}/build"
     "${root_dir}/extern_libs/build"
     "${root_dir}/extern_libs/install"
-    "${root_dir}/extern_libs/src"
     "${root_dir}/extern_libs/downloads"
 )
+
+# Cabana is tracked in the repository. The dependency build needs this
+# source tree even on the first build after a clean.
+source_dir="${root_dir}/extern_libs/src"
+if [[ -d "${source_dir}" && ! -L "${source_dir}" ]]; then
+    for source in "${source_dir}"/*; do
+        [[ "${source}" == "${source_dir}/Cabana" ]] && continue
+        targets+=("${source}")
+    done
+fi
 
 echo "The following will be permanently removed:"
 for t in "${targets[@]}"; do

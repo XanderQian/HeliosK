@@ -6,12 +6,9 @@
 #include <cmath>
 #include <vector>
 
-#include <ArborX.hpp>
-#include <ArborX_Box.hpp>
-#include <ArborX_Point.hpp>
-#include <ArborX_Sphere.hpp>
 #include <Kokkos_Core.hpp>
 
+#include "ibm/bounding_volume_hierarchy.hpp"
 #include "ibm/ibm_config.hpp"
 #include "types.hpp"
 
@@ -23,18 +20,11 @@ namespace ibm
 //---------------------------------------------------------------------------//
 /*!
   \file analytic_geometry.hpp
-  \brief Device-accelerated analytical primitives and particle clouds via
-  ArborX.
-
-  Provides:
-    1. ParticleCloud: bounded N-spheres (circles in 2D, spheres in 3D) indexed
-       by an ArborX::BVH for O(log N) GPU-friendly SDF and box-surface queries.
-    2. AnalyticShapes: analytical boxes, circular cylinders, and inverted
-       cavity primitives evaluated on device with exact gradients.
+  \brief Device queries for particle clouds and analytic immersed boundaries.
 */
 
 //---------------------------------------------------------------------------//
-//! Kokkos-native bounded N-sphere particle cloud accelerated by ArborX::BVH.
+//! Bounded N-spheres indexed by their axis-aligned bounds.
 template <std::size_t NumDim,
           class MemorySpace = Kokkos::DefaultExecutionSpace::memory_space>
 class ParticleCloud
@@ -44,9 +34,44 @@ class ParticleCloud
     static constexpr int dim_int = static_cast<int>( NumDim );
     using memory_space = MemorySpace;
     using execution_space = typename MemorySpace::execution_space;
-    using sphere_type = ArborX::Sphere<dim_int, Scalar>;
-    using prim_type = ArborX::PairValueIndex<sphere_type, int>;
-    using bvh_type = ArborX::BoundingVolumeHierarchy<MemorySpace, prim_type>;
+    using bvh_type = impl::BoundingVolumeHierarchy<dim_int, MemorySpace>;
+    using box_type = typename bvh_type::box_type;
+    using point_type = typename bvh_type::point_type;
+
+    struct Sphere
+    {
+        point_type center;
+        Scalar radius;
+
+        KOKKOS_INLINE_FUNCTION Scalar
+        centerDistance( const point_type& p ) const
+        {
+            Scalar sum = 0;
+            for ( int d = 0; d < dim_int; ++d )
+            {
+                const Scalar dx = p[d] - center[d];
+                sum += dx * dx;
+            }
+            return Kokkos::sqrt( sum );
+        }
+
+        KOKKOS_INLINE_FUNCTION bool cuts( const box_type& box ) const
+        {
+            // A box entirely inside the solid does not touch its surface.
+            const Scalar r2 = radius * radius;
+            if ( box.distanceSquared( center ) > r2 )
+                return false;
+            Scalar far2 = 0;
+            for ( int d = 0; d < dim_int; ++d )
+            {
+                const Scalar dx =
+                    Kokkos::max( Kokkos::abs( center[d] - box.low[d] ),
+                                 Kokkos::abs( center[d] - box.high[d] ) );
+                far2 += dx * dx;
+            }
+            return far2 >= r2;
+        }
+    };
 
     ParticleCloud() = default;
 
@@ -55,40 +80,28 @@ class ParticleCloud
         buildFromConfigs( particles );
     }
 
-    int numParticles() const noexcept { return _num_particles; }
-    bool empty() const noexcept { return _num_particles == 0; }
+    int numParticles() const noexcept { return _spheres.extent_int( 0 ); }
+    bool empty() const noexcept { return numParticles() == 0; }
 
     void buildFromConfigs( const std::vector<SphereConfig>& particles )
     {
-        _num_particles = static_cast<int>( particles.size() );
-        if ( _num_particles == 0 )
+        _spheres = Kokkos::View<Sphere*, MemorySpace>( "ibm_particles",
+                                                       particles.size() );
+        auto host = Kokkos::create_mirror_view( _spheres );
+        std::vector<box_type> bounds( particles.size() );
+        for ( std::size_t i = 0; i < particles.size(); ++i )
         {
-            _bvh = bvh_type{};
-            _spheres = Kokkos::View<sphere_type*, MemorySpace>{};
-            return;
-        }
-
-        _spheres = Kokkos::View<sphere_type*, MemorySpace>( "ibm_particles",
-                                                            _num_particles );
-        Kokkos::View<prim_type*, MemorySpace> prims( "ibm_particle_prims",
-                                                     _num_particles );
-        auto h_spheres = Kokkos::create_mirror_view( _spheres );
-        auto h_prims = Kokkos::create_mirror_view( prims );
-
-        for ( int p = 0; p < _num_particles; ++p )
-        {
-            ArborX::Point<dim_int, Scalar> c{};
+            const auto& s = particles[i];
+            host( i ).radius = s.radius;
             for ( int d = 0; d < dim_int; ++d )
-                c[d] = particles[p].center[d];
-            const sphere_type s( c, particles[p].radius );
-            h_spheres( p ) = s;
-            h_prims( p ) = prim_type{ s, p };
+            {
+                host( i ).center[d] = s.center[d];
+                bounds[i].low[d] = s.center[d] - s.radius;
+                bounds[i].high[d] = s.center[d] + s.radius;
+            }
         }
-
-        Kokkos::deep_copy( _spheres, h_spheres );
-        Kokkos::deep_copy( prims, h_prims );
-        execution_space exec{};
-        _bvh = bvh_type( exec, prims );
+        Kokkos::deep_copy( _spheres, host );
+        _tree.build( bounds );
     }
 
     //-----------------------------------------------------------------------//
@@ -97,166 +110,68 @@ class ParticleCloud
     void evaluateSignedDistance( const PointsView& points, const PhiView& phi,
                                  const NormalsView& normals ) const
     {
-        const int npts = static_cast<int>( points.extent( 0 ) );
-        if ( npts == 0 || _num_particles == 0 )
+        if ( empty() || points.extent( 0 ) == 0 )
             return;
-
-        execution_space exec{};
-        Kokkos::View<ArborX::Point<dim_int, Scalar>*, MemorySpace> qpts(
-            Kokkos::view_alloc( Kokkos::WithoutInitializing,
-                                "cloud_query_points" ),
-            npts );
+        const auto tree = _tree;
+        const auto spheres = _spheres;
         Kokkos::parallel_for(
-            "cloud_pack_points",
-            Kokkos::RangePolicy<execution_space>( exec, 0, npts ),
+            "ibm_particle_distance",
+            Kokkos::RangePolicy<execution_space>( 0, points.extent( 0 ) ),
             KOKKOS_LAMBDA( const int q ) {
+                point_type p{};
                 for ( int d = 0; d < dim_int; ++d )
-                    qpts( q )[d] = points( q, d );
-            } );
-
-        // Pass 1: exact for all points strictly outside every particle.
-        Kokkos::View<int*, MemorySpace> interior_flag( "cloud_interior_flag",
-                                                       npts );
-        auto sph_view = _spheres;
-        _bvh.query(
-            exec,
-            ArborX::Experimental::attach_indices(
-                ArborX::Experimental::make_nearest( qpts, 1 ) ),
-            KOKKOS_LAMBDA( const auto& predicate, const prim_type& leaf ) {
-                const int q = ArborX::getData( predicate );
-                const auto& pt = ArborX::getGeometry( predicate );
-                const auto& sph = sph_view( leaf.index );
-                Scalar dx[dim_int]{};
-                Scalar d2 = Scalar( 0.0 );
-                for ( int d = 0; d < dim_int; ++d )
-                {
-                    dx[d] = pt[d] - sph.centroid()[d];
-                    d2 += dx[d] * dx[d];
-                }
-                const Scalar dist = Kokkos::sqrt( d2 );
-                const Scalar sd = dist - sph.radius();
-                phi( q ) = sd;
-                if ( sd <= Scalar( 0.0 ) )
-                    interior_flag( q ) = 1;
-
-                if ( dist > Scalar( 1.0e-14 ) )
-                {
-                    const Scalar inv_d = Scalar( 1.0 ) / dist;
-                    for ( int d = 0; d < dim_int; ++d )
-                        normals( q, d ) = dx[d] * inv_d;
-                }
-                else
-                {
-                    normals( q, 0 ) = Scalar( 1.0 );
-                    for ( int d = 1; d < dim_int; ++d )
-                        normals( q, d ) = Scalar( 0.0 );
-                }
-            } );
-
-        // Pass 2: refine points inside overlapping particles to take the true
-        // minimum signed distance across all containing spheres.
-        _bvh.query(
-            exec,
-            ArborX::Experimental::attach_indices(
-                ArborX::Experimental::make_intersects( qpts ) ),
-            KOKKOS_LAMBDA( const auto& predicate, const prim_type& leaf ) {
-                const int q = ArborX::getData( predicate );
-                const auto& pt = ArborX::getGeometry( predicate );
-                const auto& sph = sph_view( leaf.index );
-                Scalar dx[dim_int]{};
-                Scalar d2 = Scalar( 0.0 );
-                for ( int d = 0; d < dim_int; ++d )
-                {
-                    dx[d] = pt[d] - sph.centroid()[d];
-                    d2 += dx[d] * dx[d];
-                }
-                const Scalar dist = Kokkos::sqrt( d2 );
-                const Scalar sd = dist - sph.radius();
-                if ( sd < phi( q ) )
-                {
-                    phi( q ) = sd;
-                    if ( dist > Scalar( 1.0e-14 ) )
+                    p[d] = points( q, d );
+                Scalar best;
+                const int i = tree.nearest(
+                    p,
+                    [&]( int j )
                     {
-                        const Scalar inv_d = Scalar( 1.0 ) / dist;
-                        for ( int d = 0; d < dim_int; ++d )
-                            normals( q, d ) = dx[d] * inv_d;
-                    }
-                    else
-                    {
-                        normals( q, 0 ) = Scalar( 1.0 );
-                        for ( int d = 1; d < dim_int; ++d )
-                            normals( q, d ) = Scalar( 0.0 );
-                    }
-                }
+                        const auto& s = spheres( j );
+                        return s.centerDistance( p ) - s.radius;
+                    },
+                    best );
+                phi( q ) = best;
+                const auto& sphere = spheres( i );
+                const Scalar dist = sphere.centerDistance( p );
+                for ( int d = 0; d < dim_int; ++d )
+                    normals( q, d ) = dist > Scalar( 1.0e-14 )
+                                          ? ( p[d] - sphere.center[d] ) / dist
+                                          : Scalar( d == 0 );
             } );
     }
 
     //-----------------------------------------------------------------------//
-    //! Mark 1 in hits(q) for each box intersecting any particle surface.
+    //! Preserve existing scene hits and mark boxes touching a particle surface.
     template <class BoxesView, class HitsView>
     void intersectsBoxes( const BoxesView& boxes_min_max,
                           const HitsView& hits ) const
     {
-        const int nboxes = static_cast<int>( boxes_min_max.extent( 0 ) );
-        if ( nboxes == 0 || _num_particles == 0 )
+        if ( empty() || boxes_min_max.extent( 0 ) == 0 )
             return;
-
-        execution_space exec{};
-        Kokkos::View<ArborX::Box<dim_int, Scalar>*, MemorySpace> qboxes(
-            Kokkos::view_alloc( Kokkos::WithoutInitializing,
-                                "cloud_query_boxes" ),
-            nboxes );
+        const auto tree = _tree;
+        const auto spheres = _spheres;
         Kokkos::parallel_for(
-            "cloud_pack_boxes",
-            Kokkos::RangePolicy<execution_space>( exec, 0, nboxes ),
+            "ibm_particle_intersections",
+            Kokkos::RangePolicy<execution_space>( 0,
+                                                  boxes_min_max.extent( 0 ) ),
             KOKKOS_LAMBDA( const int q ) {
-                ArborX::Point<dim_int, Scalar> bmin{};
-                ArborX::Point<dim_int, Scalar> bmax{};
+                box_type box{};
                 for ( int d = 0; d < dim_int; ++d )
                 {
-                    bmin[d] = boxes_min_max( q, d );
-                    bmax[d] = boxes_min_max( q, dim_int + d );
+                    box.low[d] = boxes_min_max( q, d );
+                    box.high[d] = boxes_min_max( q, dim_int + d );
                 }
-                qboxes( q ) = ArborX::Box<dim_int, Scalar>{ bmin, bmax };
-            } );
-
-        auto sph_view = _spheres;
-        _bvh.query(
-            exec,
-            ArborX::Experimental::attach_indices(
-                ArborX::Experimental::make_intersects( qboxes ) ),
-            KOKKOS_LAMBDA( const auto& predicate, const prim_type& leaf ) {
-                const int q = ArborX::getData( predicate );
-                const auto& qbox = ArborX::getGeometry( predicate );
-                const auto& sph = sph_view( leaf.index );
-
-                // ArborX::intersects(box, sphere) guarantees d_min <= radius.
-                // Check farthest corner of qbox so blocks completely buried
-                // inside a large sphere remain unmarked for surface cut.
-                Scalar dmax2 = Scalar( 0.0 );
-                for ( int d = 0; d < dim_int; ++d )
-                {
-                    const Scalar a =
-                        Kokkos::fabs( sph.centroid()[d] - qbox.minCorner()[d] );
-                    const Scalar b =
-                        Kokkos::fabs( qbox.maxCorner()[d] - sph.centroid()[d] );
-                    const Scalar f = Kokkos::fmax( a, b );
-                    dmax2 += f * f;
-                }
-                if ( dmax2 >= sph.radius() * sph.radius() )
-                {
+                if ( tree.visit( [&]( const box_type& bounds )
+                                 { return box.intersects( bounds ); },
+                                 [&]( int i )
+                                 { return spheres( i ).cuts( box ); } ) )
                     hits( q ) = 1;
-                    return ArborX::CallbackTreeTraversalControl::early_exit;
-                }
-                return ArborX::CallbackTreeTraversalControl::
-                    normal_continuation;
             } );
     }
 
   private:
-    int _num_particles = 0;
-    Kokkos::View<sphere_type*, MemorySpace> _spheres;
-    bvh_type _bvh;
+    Kokkos::View<Sphere*, MemorySpace> _spheres;
+    bvh_type _tree;
 };
 
 //---------------------------------------------------------------------------//

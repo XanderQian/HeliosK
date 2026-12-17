@@ -26,7 +26,7 @@ TEST_CASE( "CutCellMesh classifies blocks, locks AMR max_level, and packs "
     high.fill( Scalar( 1.0 ) );
     std::array<int, Dim> ncells{}, block_hint{};
     ncells.fill( 24 );
-    block_hint.fill( 6 );
+    block_hint.fill( 8 );
     std::array<bool, Dim> periodic{};
     periodic.fill( false );
     std::array<bool, Dim> refine_dim{};
