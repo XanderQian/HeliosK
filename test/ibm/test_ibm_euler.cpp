@@ -419,7 +419,7 @@ TEST_CASE( "YAML IBM with STL, sphere, AMR locking, and Silo output runs "
         "  enable: true\n"
         "  max_level: 1\n"
         "  block_cells: " +
-        std::string( Dim == 3 ? "[6, 6, 6]" : "[6, 6]" ) +
+        std::string( Dim == 3 ? "[8, 8, 8]" : "[8, 8]" ) +
         "\n"
         "  regrid_interval: 5\n"
         "  refine_threshold: 0.2\n"
