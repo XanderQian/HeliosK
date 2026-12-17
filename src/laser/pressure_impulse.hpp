@@ -13,6 +13,7 @@
 #include <string>
 
 #include "laser/ablation_pressure.hpp"
+#include "laser/laser_source.hpp"
 #include "laser/surface_absorption.hpp"
 #include "vof/initial_condition.hpp"
 
@@ -73,7 +74,7 @@ struct PressureImpulse
   The projected surface impulse is used exactly once to construct a velocity
   potential. The dipole is reported separately in the centre-of-mass frame.
 */
-inline PressureImpulse pressureImpulse( const LaserConfig& laser,
+inline PressureImpulse pressureImpulse( const LaserSource& laser,
                                         const SurfaceAbsorption& grid,
                                         const AblationPressure& pressure,
                                         const vof::InitialCondition& drop,

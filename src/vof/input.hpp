@@ -14,6 +14,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include "laser/ablation_pressure.hpp"
+#include "laser/laser_source.hpp"
 #include "laser/surface_absorption.hpp"
 #include "vof/initial_condition.hpp"
 #include "vof/sheet_geometry.hpp"
@@ -31,7 +32,7 @@ struct Input
     Liquid liquid;
     InitialCondition drop;
     GeometryConfig geometry;
-    laser::LaserConfig illumination;
+    laser::LaserSource illumination;
     laser::SurfaceAbsorption optical_surface;
     laser::AblationPressure ablation;
     Scalar end, max_dt, cfl, tolerance;

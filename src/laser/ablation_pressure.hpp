@@ -10,7 +10,7 @@
 #include <cmath>
 #include <vector>
 
-#include "laser/laser_config.hpp"
+#include "laser/laser_source.hpp"
 
 namespace heliosk
 {

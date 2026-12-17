@@ -104,14 +104,16 @@ find_package(Catch2 3 REQUIRED)
 set(heliosk_multiphase_sources
   test/model/test_two_phase_model.cpp test/multiphase/test_level_set.cpp
   test/multiphase/test_interface_amr.cpp
-  test/physics/test_ionization.cpp test/laser/test_metal_optics.cpp)
+  test/physics/test_ionization.cpp test/laser/test_metal_optics.cpp
+  test/laser/test_laser_source.cpp)
 file(GLOB heliosk_vof_sources RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
   CONFIGURE_DEPENDS "test/vof/*.cpp")
 list(APPEND heliosk_vof_sources test/io/test_vof_checkpoint.cpp
   test/equation/test_projection.cpp test/run/test_ins_vof.cpp)
 
 if(HELIOSK_MODEL STREQUAL "ins_vof")
-  set(heliosk_test_sources ${heliosk_vof_sources} test/amr/test_octree.cpp)
+  set(heliosk_test_sources ${heliosk_vof_sources} test/amr/test_octree.cpp
+    test/laser/test_laser_source.cpp)
 elseif(HELIOSK_MODEL STREQUAL "two_phase")
   set(heliosk_test_sources ${heliosk_multiphase_sources})
 elseif(HELIOSK_MODEL STREQUAL "sharp_interface")

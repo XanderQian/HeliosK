@@ -12,7 +12,7 @@
 #include <type_traits>
 #include <vector>
 
-#include "laser/laser_config.hpp"
+#include "laser/laser_source.hpp"
 #include "physics/physical_constants.hpp"
 #include "vof/fields.hpp"
 #include "vof/interface.hpp"
