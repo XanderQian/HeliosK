@@ -17,13 +17,8 @@ namespace ibm
   \file conservative_mixing.hpp
   \brief Atomic-free gather conservative mixing for small cut cells.
 
-  Implements Hu et al. (2006) / Meyer et al. (2010) conservative mixing over
-  CutBlocks without unstructured merge graphs or atomic additions:
-    - Outgoing terms for cells with 0 < alpha < mix_threshold cancel alpha
-      analytically, avoiding division by tiny volume fractions.
-    - Recipient cells gather incoming exchanges symmetrically by calling the
-      identical pure target-selection function on small Moore neighbors,
-      enforcing exact discrete conservation across blocks and MPI ranks.
+  Distribute each small volume over its normal-aligned neighbors before
+  returning the resulting conservative neighborhood averages.
 */
 namespace impl
 {
@@ -66,7 +61,6 @@ KOKKOS_INLINE_FUNCTION void findMixingTargets(
             return alpha_v( cb, ii, jj );
     };
 
-    Scalar a_self = getAlpha( i, j, k );
     num_targets = 0;
 
     Scalar raw_w[dim_int]{};
@@ -127,9 +121,9 @@ KOKKOS_INLINE_FUNCTION void findMixingTargets(
     }
 
     // Concave fallback: pick the single in-domain Moore neighbor with largest
-    // volume fraction strictly exceeding alpha_self to keep target graph DAG.
+    // regular volume fraction. Never route a donor to another donor.
     num_targets = 0;
-    Scalar best_alpha = a_self;
+    Scalar best_alpha = 0;
     int best_off[3] = { 0, 0, 0 };
     bool found = false;
 
@@ -158,7 +152,7 @@ KOKKOS_INLINE_FUNCTION void findMixingTargets(
                     continue;
 
                 const Scalar aj = getAlpha( ni, nj, nk );
-                if ( aj > best_alpha )
+                if ( aj >= mix_threshold && aj > best_alpha )
                 {
                     best_alpha = aj;
                     best_off[0] = dx;
@@ -180,268 +174,193 @@ KOKKOS_INLINE_FUNCTION void findMixingTargets(
     }
 }
 
+template <class View>
+KOKKOS_INLINE_FUNCTION Scalar fluidVolume( const View& v, int cb, int i, int j,
+                                           int k )
+{
+    if constexpr ( View::rank == 4 )
+        return v( cb, i, j, k );
+    else
+        return v( cb, i, j );
+}
+
+template <class View>
+KOKKOS_INLINE_FUNCTION typename View::reference_type
+component( const View& v, int b, int i, int j, int k, int c )
+{
+    if constexpr ( View::rank == 5 )
+        return v( b, i, j, k, c );
+    else
+        return v( b, i, j, c );
+}
 } // namespace impl
 
 //---------------------------------------------------------------------------//
-//! Apply conservative mixing to produce RHS (U_mixed - U_stage) / dt on
-//! owned cells of CutBlocks without atomic operations.
+//! Apply conservative volume-weighted redistribution. A donor i assigns
+//! fractions xi_ij of its extensive state and volume to regular neighbors j.
+//! Each j receives ONE pool P_j = (W_j + sum xi_ij W_i) /
+//! (alpha_j + sum xi_ij alpha_i). Returning sum xi_ij P_j to i preserves
+//! sum alpha U exactly, even with overlapping neighborhoods. Positive pools
+//! imply positive donor states by convexity. The RK acceptance test rejects
+//! the entire step if a pool or isolated cell is inadmissible.
 template <class ModelType, class FieldType, class MeshType, class CutMeshType>
     requires model::UsesEulerFlux<ModelType>::value
 void applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
-                              const FieldType& tentative_w,
-                              const MeshType& mesh, const CutMeshType& cut_mesh,
-                              const typename ModelType::Params& params,
+                              FieldType& tentative_w, const MeshType& mesh,
+                              const CutMeshType& cut_mesh,
+                              const typename ModelType::Params&,
                               const Scalar dt, const Scalar mix_threshold )
 {
-    constexpr std::size_t NSD = FieldType::num_space_dim;
-    constexpr int dim_int = static_cast<int>( NSD );
+    if ( dt <= 0 )
+        return;
+    constexpr int dim = FieldType::num_space_dim;
     constexpr int ncons = ModelType::ncons();
-    constexpr int nprim = ModelType::nprim();
-    using PIdx = typename ModelType::PIdx;
     using exec_space = typename FieldType::execution_space;
     using mem_space = typename FieldType::memory_space;
-
-    const int ncb = cut_mesh.numCutBlocks();
-    if ( ncb == 0 || dt <= Scalar( 0.0 ) )
-        return;
-
     const int ng = cut_mesh.haloWidth();
-    const auto& block_cells = cut_mesh.blockCells();
-    Kokkos::Array<int, dim_int> bc{};
-    for ( int d = 0; d < dim_int; ++d )
-        bc[d] = block_cells[d];
-
-    const auto cut_ids = cut_mesh.cutBlockIds();
-    const auto alpha_v = cut_mesh.volumeFraction();
-    const auto wnorm_v = cut_mesh.wallNormal();
-    const auto ap_v = cut_mesh.faceAperture();
-    const auto phys_bc = mesh.template physicalBoundaryMasks<mem_space>();
-
-    const auto u_view = state.view();
-    const auto w_view = tentative_w.view();
-    const auto r_view = rhs_out.view();
-    const Scalar inv_dt = Scalar( 1.0 ) / dt;
-
-    auto runCell =
-        KOKKOS_LAMBDA( const int cb, const int i, const int j, const int k )
+    const auto shape = cut_mesh.blockCells();
+    Kokkos::Array<int, dim> bc{};
+    int cells = 1;
+    for ( int d = 0; d < dim; ++d )
     {
-        const int b = cut_ids( cb );
+        bc[d] = shape[d];
+        cells *= bc[d];
+    }
+    const auto ids = cut_mesh.cutBlockIds();
+    const auto alpha = cut_mesh.volumeFraction();
+    const auto normals = cut_mesh.wallNormal();
+    const auto aperture = cut_mesh.faceAperture();
+    const auto physical = mesh.template physicalBoundaryMasks<mem_space>();
+    const auto u = state.view(), w = tentative_w.view(), r = rhs_out.view();
+    const auto range =
+        Kokkos::RangePolicy<exec_space>( 0, cut_mesh.numCutBlocks() * cells );
 
-        auto getAlpha = [&]( const int ii, const int jj, const int kk )
-        {
-            if constexpr ( NSD == 3 )
-                return alpha_v( cb, ii, jj, kk );
-            else
-                return alpha_v( cb, ii, jj );
-        };
-
-        auto readU =
-            [&]( const int ii, const int jj, const int kk, Scalar* out )
-        {
-            for ( int m = 0; m < ncons; ++m )
+    // The donor owns its stencil. Exchange signed axial weights so recipients
+    // across a partition never need a second halo layer to rediscover it.
+    // A diagonal fallback has one unit-weight target and a separate flag.
+    Kokkos::parallel_for(
+        "mixing_fractions", range, KOKKOS_LAMBDA( int index ) {
+            const int cb = index / cells, b = ids( cb ), q = index % cells;
+            const int i = ng + q % bc[0], j = ng + q / bc[0] % bc[1],
+                      k = dim == 3 ? ng + q / ( bc[0] * bc[1] ) : 0;
+            const Scalar a = impl::fluidVolume( alpha, cb, i, j, k );
+            int targets[dim][3]{}, count = 0;
+            Scalar xi[dim]{};
+            if ( a > 0 && a < mix_threshold )
+                impl::findMixingTargets<dim>(
+                    b, cb, i, j, k, ng, bc, alpha, normals, aperture, physical,
+                    mix_threshold, targets, xi, count );
+            for ( int c = 0; c < ncons; ++c )
+                impl::component( r, b, i, j, k, c ) = 0;
+            for ( int t = 0; t < count; ++t )
             {
-                if constexpr ( NSD == 3 )
-                    out[m] = u_view( b, ii, jj, kk, m );
-                else
-                    out[m] = u_view( b, ii, jj, m );
-            }
-        };
-
-        auto readW =
-            [&]( const int ii, const int jj, const int kk, Scalar* out )
-        {
-            for ( int m = 0; m < ncons; ++m )
-            {
-                if constexpr ( NSD == 3 )
-                    out[m] = w_view( b, ii, jj, kk, m );
-                else
-                    out[m] = w_view( b, ii, jj, m );
-            }
-        };
-
-        auto writeRhs = [&]( const Scalar* rhs_cell )
-        {
-            for ( int m = 0; m < ncons; ++m )
-            {
-                if constexpr ( NSD == 3 )
-                    r_view( b, i, j, k, m ) = rhs_cell[m];
-                else
-                    r_view( b, i, j, m ) = rhs_cell[m];
-            }
-        };
-
-        const Scalar alpha_i = getAlpha( i, j, k );
-        if ( alpha_i <= Scalar( 0.0 ) )
-        {
-            Scalar zero_r[ncons]{};
-            writeRhs( zero_r );
-            return;
-        }
-
-        Scalar U_i[ncons], W_i[ncons];
-        readU( i, j, k, U_i );
-        readW( i, j, k, W_i );
-
-        Scalar U_mixed[ncons]{};
-        if ( alpha_i < mix_threshold )
-        {
-            int targets_off[dim_int][3]{};
-            Scalar xi[dim_int]{};
-            int ntargets = 0;
-            impl::findMixingTargets<NSD>( b, cb, i, j, k, ng, bc, alpha_v,
-                                          wnorm_v, ap_v, phys_bc, mix_threshold,
-                                          targets_off, xi, ntargets );
-
-            if ( ntargets > 0 )
-            {
-                for ( int t = 0; t < ntargets; ++t )
+                int axes = 0;
+                for ( int d = 0; d < dim; ++d )
                 {
-                    const int jx = i + targets_off[t][0];
-                    const int jy = j + targets_off[t][1];
-                    const int jz = k + targets_off[t][2];
-                    const Scalar alpha_j = getAlpha( jx, jy, jz );
-                    Scalar W_j[ncons];
-                    readW( jx, jy, jz, W_j );
-                    const Scalar denom = alpha_j + alpha_i * xi[t];
-                    const Scalar scale = xi[t] / denom;
-                    for ( int m = 0; m < ncons; ++m )
-                        U_mixed[m] += scale * ( xi[t] * W_i[m] + W_j[m] );
+                    impl::component( r, b, i, j, k, d ) +=
+                        xi[t] * targets[t][d];
+                    axes += targets[t][d] != 0;
                 }
+                if ( axes > 1 )
+                    impl::component( r, b, i, j, k, dim ) = 1;
             }
-            else if ( alpha_i > Scalar( 1.0e-12 ) )
-            {
-                const Scalar inv_a = Scalar( 1.0 ) / alpha_i;
-                for ( int m = 0; m < ncons; ++m )
-                    U_mixed[m] = W_i[m] * inv_a;
-            }
-            else
-            {
-                for ( int m = 0; m < ncons; ++m )
-                    U_mixed[m] = U_i[m];
-            }
-        }
-        else
-        {
-            const Scalar inv_a = Scalar( 1.0 ) / alpha_i;
-            for ( int m = 0; m < ncons; ++m )
-                U_mixed[m] = W_i[m] * inv_a;
-        }
+        } );
+    // All ranks participate, even those without cut blocks.
+    rhs_out.fillGhosts();
 
-        // Gather incoming exchanges from any small Moore neighbor k targeting
-        // i.
-        Scalar incoming_w[ncons]{};
-        bool has_incoming = false;
-        const int kz_min = ( NSD == 3 ) ? -1 : 0;
-        const int kz_max = ( NSD == 3 ) ? 1 : 0;
-        for ( int dz = kz_min; dz <= kz_max; ++dz )
-        {
-            if constexpr ( NSD == 3 )
-            {
-                if ( ( dz < 0 && i >= 0 && k <= ng && phys_bc( b, 4 ) != 0 ) ||
-                     ( dz > 0 && k >= ng + bc[2] - 1 && phys_bc( b, 5 ) != 0 ) )
-                {
-                    continue;
-                }
-            }
-            for ( int dy = -1; dy <= 1; ++dy )
-            {
-                if ( ( dy < 0 && j <= ng && phys_bc( b, 2 ) != 0 ) ||
-                     ( dy > 0 && j >= ng + bc[1] - 1 && phys_bc( b, 3 ) != 0 ) )
-                {
-                    continue;
-                }
-                for ( int dx = -1; dx <= 1; ++dx )
-                {
-                    if ( dx == 0 && dy == 0 && dz == 0 )
-                        continue;
-                    if ( ( dx < 0 && i <= ng && phys_bc( b, 0 ) != 0 ) ||
-                         ( dx > 0 && i >= ng + bc[0] - 1 &&
-                           phys_bc( b, 1 ) != 0 ) )
+    // Only regular cells write W. Their stencil reads W only from donors.
+    Kokkos::parallel_for(
+        "mixing_pools", range, KOKKOS_LAMBDA( int index ) {
+            const int cb = index / cells, b = ids( cb ), q = index % cells;
+            const int i = ng + q % bc[0], j = ng + q / bc[0] % bc[1],
+                      k = dim == 3 ? ng + q / ( bc[0] * bc[1] ) : 0;
+            Scalar volume = impl::fluidVolume( alpha, cb, i, j, k );
+            if ( volume <= 0 || volume < mix_threshold )
+                return;
+            Scalar total[ncons];
+            for ( int c = 0; c < ncons; ++c )
+                total[c] = impl::component( w, b, i, j, k, c );
+            for ( int dz = dim == 3 ? -1 : 0; dz <= ( dim == 3 ? 1 : 0 ); ++dz )
+                for ( int dy = -1; dy <= 1; ++dy )
+                    for ( int dx = -1; dx <= 1; ++dx )
                     {
-                        continue;
-                    }
-
-                    const int ki = i + dx;
-                    const int kj = j + dy;
-                    const int kk = k + dz;
-                    const Scalar alpha_k = getAlpha( ki, kj, kk );
-                    if ( alpha_k <= Scalar( 0.0 ) || alpha_k >= mix_threshold )
-                        continue;
-
-                    int k_targets[dim_int][3]{};
-                    Scalar k_xi[dim_int]{};
-                    int k_ntargets = 0;
-                    impl::findMixingTargets<NSD>(
-                        b, cb, ki, kj, kk, ng, bc, alpha_v, wnorm_v, ap_v,
-                        phys_bc, mix_threshold, k_targets, k_xi, k_ntargets );
-
-                    for ( int t = 0; t < k_ntargets; ++t )
-                    {
-                        if ( ki + k_targets[t][0] == i &&
-                             kj + k_targets[t][1] == j &&
-                             kk + k_targets[t][2] == k )
+                        const int shift[3] = { dx, dy, dz },
+                                  pos[3] = { i, j, k };
+                        bool outside = false;
+                        for ( int d = 0; d < dim; ++d )
+                            outside |= ( pos[d] + shift[d] < ng &&
+                                         physical( b, 2 * d ) ) ||
+                                       ( pos[d] + shift[d] >= ng + bc[d] &&
+                                         physical( b, 2 * d + 1 ) );
+                        if ( outside )
+                            continue;
+                        const int x = i + dx, y = j + dy, z = k + dz;
+                        const Scalar a =
+                            impl::fluidVolume( alpha, cb, x, y, z );
+                        if ( a <= 0 || a >= mix_threshold )
+                            continue;
+                        const bool diagonal =
+                            impl::component( r, b, x, y, z, dim ) != 0;
+                        int axes = 0;
+                        Scalar fraction = 0;
+                        for ( int d = 0; d < dim; ++d )
                         {
-                            Scalar W_k[ncons];
-                            readW( ki, kj, kk, W_k );
-                            const Scalar factor =
-                                k_xi[t] / ( alpha_i + alpha_k * k_xi[t] );
-                            for ( int m = 0; m < ncons; ++m )
+                            const Scalar weight =
+                                impl::component( r, b, x, y, z, d );
+                            if ( diagonal && weight != -shift[d] )
                             {
-                                incoming_w[m] += factor * ( alpha_i * W_k[m] -
-                                                            alpha_k * W_i[m] );
+                                fraction = 0;
+                                break;
                             }
-                            has_incoming = true;
+                            if ( shift[d] != 0 )
+                            {
+                                ++axes;
+                                fraction = -shift[d] * weight;
+                            }
                         }
+                        if ( fraction <= 0 || ( !diagonal && axes != 1 ) )
+                            continue;
+                        volume += fraction * a;
+                        for ( int c = 0; c < ncons; ++c )
+                            total[c] +=
+                                fraction * impl::component( w, b, x, y, z, c );
                     }
+            for ( int c = 0; c < ncons; ++c )
+                impl::component( w, b, i, j, k, c ) = total[c] / volume;
+        } );
+    tentative_w.fillGhosts();
+
+    Kokkos::parallel_for(
+        "mixing_return", range, KOKKOS_LAMBDA( int index ) {
+            const int cb = index / cells, b = ids( cb ), q = index % cells;
+            const int i = ng + q % bc[0], j = ng + q / bc[0] % bc[1],
+                      k = dim == 3 ? ng + q / ( bc[0] * bc[1] ) : 0;
+            const Scalar a = impl::fluidVolume( alpha, cb, i, j, k );
+            if ( a <= 0 )
+                return;
+            int targets[dim][3]{}, count = 0;
+            Scalar xi[dim]{};
+            if ( a < mix_threshold )
+                impl::findMixingTargets<dim>(
+                    b, cb, i, j, k, ng, bc, alpha, normals, aperture, physical,
+                    mix_threshold, targets, xi, count );
+            for ( int c = 0; c < ncons; ++c )
+            {
+                Scalar mixed = 0;
+                if ( count == 0 )
+                {
+                    mixed = impl::component( w, b, i, j, k, c );
+                    if ( a < mix_threshold )
+                        mixed /= a;
                 }
+                for ( int t = 0; t < count; ++t )
+                    mixed += xi[t] * impl::component( w, b, i + targets[t][0],
+                                                      j + targets[t][1],
+                                                      k + targets[t][2], c );
+                impl::component( r, b, i, j, k, c ) =
+                    ( mixed - impl::component( u, b, i, j, k, c ) ) / dt;
             }
-        }
-
-        if ( has_incoming )
-        {
-            const Scalar inv_a = Scalar( 1.0 ) / alpha_i;
-            for ( int m = 0; m < ncons; ++m )
-                U_mixed[m] += incoming_w[m] * inv_a;
-        }
-
-        // Positivity safety guard on final mixed state.
-        Scalar P_chk[nprim]{};
-        ModelType::consToPrim( U_mixed, P_chk, params );
-        if ( !Kokkos::isfinite( P_chk[PIdx::rho] ) ||
-             !Kokkos::isfinite( P_chk[PIdx::p] ) ||
-             P_chk[PIdx::rho] <= Scalar( 1.0e-13 ) ||
-             P_chk[PIdx::p] <= Scalar( 1.0e-13 ) )
-        {
-            for ( int m = 0; m < ncons; ++m )
-                U_mixed[m] = U_i[m];
-        }
-
-        Scalar rhs_cell[ncons];
-        for ( int m = 0; m < ncons; ++m )
-            rhs_cell[m] = ( U_mixed[m] - U_i[m] ) * inv_dt;
-        writeRhs( rhs_cell );
-    };
-
-    if constexpr ( NSD == 3 )
-    {
-        Kokkos::parallel_for(
-            "ibm_conservative_mixing_3d",
-            Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<4>>(
-                { 0, ng, ng, ng },
-                { ncb, ng + bc[0], ng + bc[1], ng + bc[2] } ),
-            KOKKOS_LAMBDA( const int cb, const int i, const int j,
-                           const int k ) { runCell( cb, i, j, k ); } );
-    }
-    else
-    {
-        Kokkos::parallel_for(
-            "ibm_conservative_mixing_2d",
-            Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<3>>(
-                { 0, ng, ng }, { ncb, ng + bc[0], ng + bc[1] } ),
-            KOKKOS_LAMBDA( const int cb, const int i, const int j ) {
-                runCell( cb, i, j, 0 );
-            } );
-    }
+        } );
 }
 
 } // namespace ibm

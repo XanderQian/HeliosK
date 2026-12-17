@@ -10,6 +10,7 @@
 #ifndef HELIOSK_MULTIPHASE_SHARP_INTERFACE_HPP
 #define HELIOSK_MULTIPHASE_SHARP_INTERFACE_HPP
 
+#include "equation/euler_flux.hpp"
 #include "hydro/positivity.hpp"
 #include "hydro/riemann/hllc.hpp"
 #include "hydro/riemann/wavespeed/roe_average.hpp"
@@ -400,12 +401,13 @@ KOKKOS_INLINE_FUNCTION Scalar upwindDerivative( const View& u, int b, int i,
 
 template <class Field, class FaceFlux, class Mesh>
 void computeRhs( Field& rhs, const Field& state, FaceFlux& faces,
-                 const Mesh& mesh, const M::Params& params )
+                 const Mesh& mesh, const M::Params& params, Scalar dt = 0 )
 {
     computeFlux<0>( state, faces.template flux<0>(), mesh, params );
     computeFlux<1>( state, faces.template flux<1>(), mesh, params );
     // Interface stencils are finest-level locked. In pure-phase regions,
     // restrict fine Euler fluxes onto their coarse faces before divergence.
+    equation::limitFaceFluxes<M>( state, faces, mesh, params, dt );
     faces.synchronize();
     const auto u = state.view(), r = rhs.view();
     const auto fx = faces.template flux<0>().view(),

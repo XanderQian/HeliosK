@@ -75,6 +75,7 @@ class SharpInterfaceModel
     : public Model<SharpInterfaceModel, SharpInterfaceEOS::Params>
 {
   public:
+    using Phase = SharpPhaseModel;
     using EOSType = SharpInterfaceEOS;
     using Params = EOSType::Params;
     static constexpr bool uses_euler_flux = true;

@@ -221,6 +221,106 @@ void computeEulerFlux( FaceFlux<CellFieldType>& face_flux,
     }
 }
 
+//---------------------------------------------------------------------------//
+//! Limit the total flux, including viscous terms, before fine-to-coarse
+//! restriction. A face shared by two same-level blocks has identical inputs.
+template <int Dir, class M, class Field, class Faces, class Mesh>
+void limitFluxDir( const Field& state, Faces& faces, const Mesh& mesh,
+                   const typename M::Params& params, Scalar dt )
+{
+    constexpr auto nsd = Field::num_space_dim;
+    constexpr int n = M::ncons();
+    const auto u = state.view();
+    const auto f = faces.template flux<Dir>().view();
+    const auto inv_dx =
+        mesh.template blockInvCellSizes<typename Field::memory_space>();
+    const auto shape = mesh.blockCells();
+    const int ng = mesh.haloWidth();
+    const int nx = shape[0] + ( Dir == 0 ), ny = shape[1] + ( Dir == 1 );
+    int count = nx * ny;
+    if constexpr ( nsd == 3 )
+        count *= shape[2] + ( Dir == 2 );
+    using exec = typename Field::execution_space;
+    Kokkos::parallel_for(
+        "limit_compressible_flux",
+        Kokkos::RangePolicy<exec>( 0, mesh.numLocalBlocks() * count ),
+        KOKKOS_LAMBDA( int index ) {
+            const int b = index / count, offset = index % count;
+            const int i = ng + offset % nx, j = ng + offset / nx % ny,
+                      k = ng + offset / ( nx * ny );
+            Scalar beta = 0;
+            for ( std::size_t d = 0; d < nsd; ++d )
+                beta += 2 * dt * inv_dx( b, d );
+            Scalar l[n], r[n], flux[n], velocity = 0;
+            for ( int c = 0; c < n; ++c )
+            {
+                if constexpr ( nsd == 3 )
+                {
+                    l[c] = u( b, i - ( Dir == 0 ), j - ( Dir == 1 ),
+                              k - ( Dir == 2 ), c );
+                    r[c] = u( b, i, j, k, c );
+                    flux[c] = f( b, i, j, k, c );
+                }
+                else
+                {
+                    l[c] = u( b, i - ( Dir == 0 ), j - ( Dir == 1 ), c );
+                    r[c] = u( b, i, j, c );
+                    flux[c] = f( b, i, j, c );
+                }
+            }
+            if constexpr ( requires { M::has_level_set; } )
+            {
+                if constexpr ( nsd == 3 )
+                    velocity = f( b, i, j, k, n );
+                else
+                    velocity = f( b, i, j, n );
+            }
+            Scalar theta;
+            if constexpr ( requires { M::has_sharp_interface; } )
+            {
+                const int g = M::CIdx::gas;
+                const Scalar liquid = hydro::limitFlux<typename M::Phase>(
+                    l, r, flux, velocity, Dir, beta, params.liquid );
+                const Scalar gas = hydro::limitFlux<typename M::Phase>(
+                    l + g, r + g, flux + g, velocity, Dir, beta, params.gas );
+                theta = Kokkos::min( liquid, gas );
+            }
+            else
+            {
+                theta = hydro::limitFlux<M>( l, r, flux, velocity, Dir, beta,
+                                             params );
+            }
+            if ( theta == 1 )
+                return;
+            for ( int c = 0; c < n; ++c )
+            {
+                if constexpr ( nsd == 3 )
+                    f( b, i, j, k, c ) = flux[c];
+                else
+                    f( b, i, j, c ) = flux[c];
+            }
+            if constexpr ( requires { M::has_level_set; } )
+            {
+                if constexpr ( nsd == 3 )
+                    f( b, i, j, k, n ) = velocity;
+                else
+                    f( b, i, j, n ) = velocity;
+            }
+        } );
+}
+
+template <class M, class Field, class Faces, class Mesh>
+void limitFaceFluxes( const Field& state, Faces& faces, const Mesh& mesh,
+                      const typename M::Params& params, Scalar dt )
+{
+    if ( dt <= 0 )
+        return;
+    limitFluxDir<0, M>( state, faces, mesh, params, dt );
+    limitFluxDir<1, M>( state, faces, mesh, params, dt );
+    if constexpr ( Field::num_space_dim == 3 )
+        limitFluxDir<2, M>( state, faces, mesh, params, dt );
+}
+
 } // namespace equation
 } // namespace heliosk
 

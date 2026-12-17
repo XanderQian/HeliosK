@@ -29,8 +29,8 @@ template <class ModelType, class ReconstructorType, class RiemannType,
           class CellFieldType, class MeshType, int NumExtra>
 void computeRHS( CellFieldType& rhs, const CellFieldType& state,
                  FaceFlux<CellFieldType, NumExtra>& face_flux,
-                 const MeshType& mesh,
-                 const typename ModelType::Params& params )
+                 const MeshType& mesh, const typename ModelType::Params& params,
+                 Scalar dt = 0 )
 {
     static_assert( model::UsesEulerFlux<ModelType>::value,
                    "computeRHS: no RHS implementation for ModelType" );
@@ -39,7 +39,8 @@ void computeRHS( CellFieldType& rhs, const CellFieldType& state,
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
     if constexpr ( requires { ModelType::has_sharp_interface; } )
     {
-        multiphase::sharp::computeRhs( rhs, state, face_flux, mesh, params );
+        multiphase::sharp::computeRhs( rhs, state, face_flux, mesh, params,
+                                       dt );
     }
     else
     {
@@ -75,6 +76,7 @@ void computeRHS( CellFieldType& rhs, const CellFieldType& state,
             }
         }
 
+        limitFaceFluxes<ModelType>( state, face_flux, mesh, params, dt );
         // Collective across MPI ranks even when a rank owns zero local blocks.
         face_flux.synchronize();
 
