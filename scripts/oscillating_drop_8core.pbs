@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+#PBS -N heliosk_drop8
+#PBS -q batch
+#PBS -l nodes=1:ppn=8
+#PBS -l walltime=04:00:00
+#PBS -j oe
+#PBS -o /dev/null
+#PBS -e /dev/null
+
+set -eo pipefail
+repo_dir=${PBS_O_WORKDIR:?Submit from the HeliosK project directory}
+cpu_cores=${HELIOSK_CORES:-8}
+run_suffix=${HELIOSK_RUN_SUFFIX:-}
+[[ "$cpu_cores" =~ ^[1-9][0-9]*$ && "$cpu_cores" -le 80 ]] || {
+    printf 'Invalid HELIOSK_CORES: %s\n' "$cpu_cores" >&2; exit 1;
+}
+[[ "$run_suffix" =~ ^[a-zA-Z0-9_]*$ ]] || {
+    printf 'Invalid HELIOSK_RUN_SUFFIX: %s\n' "$run_suffix" >&2; exit 1;
+}
+mkdir -p "$repo_dir/Log"
+log_file="$repo_dir/Log/heliosk_oscillating_drop_8core.log"
+simulation=${HELIOSK_CASE:-oscillating_drop}
+if [[ "$simulation" == sharp_drop ]]; then
+    log_file="$repo_dir/Log/heliosk_sharp_drop${run_suffix:+_$run_suffix}.log"
+fi
+: > "$log_file"
+exec >> "$log_file" 2>&1
+source "$HOME/miniforge3/etc/profile.d/conda.sh"
+conda activate "$HOME/miniforge3/envs/hpc"
+set -u
+cd "$repo_dir"
+
+# The sharp model has its own build and output paths.
+build_dir="$repo_dir/build/two_phase2d"
+result_dir=output/oscillating_drop_2d_8core
+if [[ "$simulation" == sharp_drop ]]; then
+    build_dir="$repo_dir/build/sharp2d"
+    result_dir="output/oscillating_drop_sharp_2d${run_suffix:+_$run_suffix}"
+    if [[ ${HELIOSK_REUSE_BUILD:-0} != 1 ]]; then
+        cmake -S "$repo_dir" -B "$build_dir" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DHELIOSK_DIM=2 -DHELIOSK_MODEL=sharp_interface
+        cmake --build "$build_dir" --target heliosk analyze_oscillating_drop --parallel "$cpu_cores"
+    fi
+fi
+solver="$build_dir/heliosk"
+[[ -x "$solver" ]] || { printf 'Missing executable: %s\n' "$solver"; exit 1; }
+input_file="$build_dir/oscillating_drop_8core.yaml"
+if [[ "$simulation" == sharp_drop ]]; then
+    input_file="$repo_dir/examples/oscillating_drop_sharp_2d.yaml"
+    if [[ -n "$run_suffix" ]]; then
+        input_file="$build_dir/oscillating_drop_sharp_$run_suffix.yaml"
+        sed "s#^  dir: output/oscillating_drop_sharp_2d\$#  dir: $result_dir#" \
+            examples/oscillating_drop_sharp_2d.yaml > "$input_file"
+        grep -q "^  dir: $result_dir\$" "$input_file"
+    fi
+else
+    sed 's#^  dir: output/oscillating_drop_2d$#  dir: output/oscillating_drop_2d_8core#' \
+        examples/oscillating_drop_2d.yaml > "$input_file"
+    grep -q '^  dir: output/oscillating_drop_2d_8core$' "$input_file"
+fi
+
+# This GridView PBS installation reports core slots in exec_host. Honor
+# those slots instead of letting MPI bind every job to the first eight cores.
+exec_hosts=$(qstat -f "$PBS_JOBID" | awk '
+    /^[ \t]*exec_host = / {
+        sub(/^[ \t]*exec_host = /, ""); hosts=$0; collect=1; next
+    }
+    collect && /^[ \t]+[^=]*$/ {
+        gsub(/[ \t]/, ""); hosts=hosts $0; next
+    }
+    collect { exit }
+    END { gsub(/[ \t]/, "", hosts); print hosts }
+')
+IFS=+ read -r -a allocation <<< "$exec_hosts"
+[[ ${#allocation[@]} -eq "$cpu_cores" ]] || {
+    printf 'Expected %s PBS slots, received: %s\n' "$cpu_cores" "$exec_hosts"; exit 1;
+}
+core_list=
+node_name=${allocation[0]%/*}
+for entry in "${allocation[@]}"; do
+    slot=${entry##*/}
+    [[ ${entry%/*} == "$node_name" && $slot =~ ^[0-9]+$ ]] || {
+        printf 'Unsupported PBS allocation: %s\n' "$exec_hosts"; exit 1;
+    }
+    core_list+="${core_list:+,}$slot"
+done
+
+export OMP_NUM_THREADS=1
+export OMP_PROC_BIND=true
+export OMP_PLACES=cores
+# Translate PBS core indices to one Linux CPU per physical core. Bind in the
+# rank shell so Open MPI's PE-list mapping cannot substitute another CPU set.
+export HELIOSK_PBS_CORES="$core_list"
+export HELIOSK_RANK_CPUS
+HELIOSK_RANK_CPUS=$(lscpu -p=CPU,CORE | awk -F, -v slots="$core_list" '
+    !/^#/ && !($2 in first_cpu) { first_cpu[$2]=$1 }
+    END {
+        count=split(slots, indices, ",")
+        for (i=1; i<=count; ++i) {
+            if (!(indices[i] in first_cpu)) exit 1
+            printf "%s%s", i==1 ? "" : ",", first_cpu[indices[i]]
+        }
+        print ""
+    }
+')
+printf 'PBS job: %s\nNode: %s\nStarted: %s\n' "$PBS_JOBID" "$(hostname)" "$(date -Is)"
+printf 'Parallelism: %s MPI processes, 1 OpenMP thread each\nPBS slots: %s\n' "$cpu_cores" "$exec_hosts"
+printf 'Linux CPUs: %s\n' "$HELIOSK_RANK_CPUS"
+printf 'Input: %s\nResults: %s/%s/phase.visit\n' "$input_file" "$repo_dir" "$result_dir"
+
+# Keep PBS host aliases (nodeN), which can differ from hostname (computN).
+# Explicit exports preserve thread settings across a daemon launched by SSH.
+mpiexec --hostfile "${PBS_NODEFILE:?PBS node file is required}" -n "$cpu_cores" \
+    --map-by slot --bind-to none \
+    -x OMP_NUM_THREADS -x OMP_PROC_BIND -x OMP_PLACES \
+    -x HELIOSK_RANK_CPUS -x HELIOSK_PBS_CORES \
+    /bin/bash -c '
+        set -euo pipefail
+        IFS=, read -r -a cpus <<< "$HELIOSK_RANK_CPUS"
+        taskset -pc "${cpus[$OMPI_COMM_WORLD_RANK]}" $$
+        printf "Rank %s: OMP_NUM_THREADS=%s; " "$OMPI_COMM_WORLD_RANK" "$OMP_NUM_THREADS"
+        taskset -pc $$
+        # Rank zero writes progress straight to the shared log, bypassing
+        # MPI output aggregation of progress lines ending in carriage returns.
+        if [[ "$OMPI_COMM_WORLD_RANK" == 0 ]]; then
+            exec >> "$3" 2>&1
+        fi
+        exec "$1" "$2"
+    ' _ "$solver" "$input_file" "$log_file"
+
+printf '\nSolver completed: %s\n' "$(date -Is)"
+if [[ -x "$build_dir/analyze_oscillating_drop" ]]; then
+    "$build_dir/analyze_oscillating_drop" \
+        "$result_dir/phase.visit" "$result_dir/diagnostics.csv"
+fi

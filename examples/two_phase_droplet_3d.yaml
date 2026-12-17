@@ -1,0 +1,31 @@
+# Numerical transport validation; these are not calibrated tin EOS parameters.
+case: two_phase_droplet
+mesh:
+  low: [0.0, 0.0, 0.0]
+  high: [1.0, 1.0, 1.0]
+  ncells: [32, 32, 32]
+  periodic: [true, true, true]
+amr:
+  enable: false
+  block_cells: [8, 8, 8]
+multiphase:
+  method: conservative_level_set
+  interface_width: 0.03125
+  compression_speed: 0.1
+  liquid: {gamma: 4.4, pressure_offset: 6.0}
+  gas: {gamma: 1.4, pressure_offset: 0.0}
+  droplet:
+    center: [0.35, 0.5, 0.5]
+    radius: 0.15
+    liquid_density: 1000.0
+    gas_density: 1.0
+    pressure: 2.0
+    velocity: [0.5, 0.0, 0.0]
+time:
+  cfl: 0.2
+  max_time: 0.1
+  max_steps: 10000
+output:
+  dir: output/two_phase_droplet_3d
+  prefix: phase
+  plot_interval: 10

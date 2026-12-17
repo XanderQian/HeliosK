@@ -16,9 +16,12 @@ endif()
 # Physical conservation model. The default Euler build contains no viscous
 # code paths; navier_stokes instantiates the independent NSModel and enables
 # runtime viscosity parsing from YAML.
-set(HELIOSK_MODEL "euler" CACHE STRING "Physical model (euler or navier_stokes)")
-if(NOT HELIOSK_MODEL STREQUAL "euler" AND NOT HELIOSK_MODEL STREQUAL "navier_stokes")
-  message(FATAL_ERROR "HELIOSK_MODEL must be euler or navier_stokes, got '${HELIOSK_MODEL}'")
+set(HELIOSK_MODEL "euler" CACHE STRING "Physical model (euler, navier_stokes, two_phase, sharp_interface)")
+if(NOT HELIOSK_MODEL MATCHES "^(euler|navier_stokes|two_phase|sharp_interface)$")
+  message(FATAL_ERROR "Unknown HELIOSK_MODEL '${HELIOSK_MODEL}'")
+endif()
+if(HELIOSK_MODEL STREQUAL "sharp_interface" AND NOT HELIOSK_DIM STREQUAL "2")
+  message(FATAL_ERROR "sharp_interface currently requires HELIOSK_DIM=2")
 endif()
 
 list(PREPEND CMAKE_PREFIX_PATH
@@ -68,14 +71,34 @@ target_compile_features(heliosk_core PUBLIC cxx_std_20)
 target_compile_definitions(heliosk_core PUBLIC HELIOSK_DIM=${HELIOSK_DIM})
 if(HELIOSK_MODEL STREQUAL "navier_stokes")
   target_compile_definitions(heliosk_core PUBLIC HELIOSK_MODEL_NAVIER_STOKES=1)
+elseif(HELIOSK_MODEL STREQUAL "two_phase")
+  target_compile_definitions(heliosk_core PUBLIC HELIOSK_MODEL_TWO_PHASE=1)
+elseif(HELIOSK_MODEL STREQUAL "sharp_interface")
+  target_compile_definitions(heliosk_core PUBLIC HELIOSK_MODEL_SHARP_INTERFACE=1
+    CABANA_GRID_ADAPTIVE_MAX_COMPONENTS=16)
 endif()
 
 add_executable(heliosk src/main.cpp)
 target_link_libraries(heliosk PRIVATE heliosk_core)
 
+add_executable(analyze_oscillating_drop EXCLUDE_FROM_ALL tools/analyze_oscillating_drop.cpp)
+target_include_directories(analyze_oscillating_drop SYSTEM PRIVATE "${SILO_INCLUDE_DIR}")
+target_link_libraries(analyze_oscillating_drop PRIVATE silo)
+
 enable_testing()
 find_package(Catch2 3 REQUIRED)
 file(GLOB_RECURSE heliosk_test_sources CONFIGURE_DEPENDS "test/*.cpp")
+if(HELIOSK_MODEL STREQUAL "two_phase")
+  # Single-material integration tests construct states/cases with that
+  # model's component layout. Select the matching coupled-material suite.
+  set(heliosk_test_sources test/test_runtime.cpp
+    test/model/test_two_phase_model.cpp test/multiphase/test_level_set.cpp
+    test/multiphase/test_interface_amr.cpp
+    test/physics/test_ionization.cpp test/laser/test_metal_optics.cpp)
+elseif(HELIOSK_MODEL STREQUAL "sharp_interface")
+  set(heliosk_test_sources test/test_runtime.cpp test/multiphase/test_sharp_interface.cpp
+    test/io/test_silo_time.cpp)
+endif()
 add_executable(heliosk_tests ${heliosk_test_sources})
 target_link_libraries(heliosk_tests PRIVATE heliosk_core Catch2::Catch2WithMain)
 include(Catch)
@@ -84,18 +107,41 @@ catch_discover_tests(heliosk_tests)
 # A small target for optical/material/MPI regression tests without building
 # unrelated IBM validation translation units.
 file(GLOB heliosk_laser_test_sources CONFIGURE_DEPENDS "test/laser/*.cpp")
-add_executable(heliosk_laser_tests test/test_runtime.cpp ${heliosk_laser_test_sources})
-target_link_libraries(heliosk_laser_tests PRIVATE heliosk_core Catch2::Catch2WithMain)
+if(NOT HELIOSK_MODEL STREQUAL "two_phase" AND NOT HELIOSK_MODEL STREQUAL "sharp_interface")
+  add_executable(heliosk_laser_tests test/test_runtime.cpp ${heliosk_laser_test_sources}
+    test/physics/test_ionization.cpp)
+  target_link_libraries(heliosk_laser_tests PRIVATE heliosk_core Catch2::Catch2WithMain)
+endif()
+
+if(NOT HELIOSK_MODEL STREQUAL "sharp_interface")
+  add_executable(heliosk_multiphase_tests test/test_runtime.cpp
+    test/model/test_two_phase_model.cpp test/multiphase/test_level_set.cpp
+    test/multiphase/test_interface_amr.cpp
+    test/physics/test_ionization.cpp test/laser/test_metal_optics.cpp)
+  target_link_libraries(heliosk_multiphase_tests PRIVATE heliosk_core Catch2::Catch2WithMain)
+endif()
 
 # MPI smoke test of the bare heliosk binary.
 find_program(MPIEXEC_EXECUTABLE mpiexec)
 if(MPIEXEC_EXECUTABLE)
   add_test(NAME mpi_smoke COMMAND ${MPIEXEC_EXECUTABLE} -np 2 $<TARGET_FILE:heliosk>)
+  set(heliosk_mpi_test_filter "[field],[equation],[run],[io],[case],[amr],[ibm]")
+  if(HELIOSK_MODEL STREQUAL "two_phase")
+    set(heliosk_mpi_test_filter "[multiphase]")
+  elseif(HELIOSK_MODEL STREQUAL "sharp_interface")
+    set(heliosk_mpi_test_filter "[sharp_interface]")
+  endif()
   add_test(
     NAME mpi_solver
-    COMMAND ${MPIEXEC_EXECUTABLE} -np 2 $<TARGET_FILE:heliosk_tests> "[field],[equation],[run],[io],[case],[amr],[ibm]" --order decl
+    COMMAND ${MPIEXEC_EXECUTABLE} -np 2 $<TARGET_FILE:heliosk_tests> "${heliosk_mpi_test_filter}" --order decl
   )
   set_tests_properties(mpi_smoke mpi_solver PROPERTIES ENVIRONMENT "OMP_PROC_BIND=false")
-  add_test(NAME laser_mpi COMMAND ${MPIEXEC_EXECUTABLE} -np 2 $<TARGET_FILE:heliosk_laser_tests> "[laser]" --order decl)
-  set_tests_properties(laser_mpi PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;OMP_PROC_BIND=false")
+  if(TARGET heliosk_laser_tests)
+    add_test(NAME laser_mpi COMMAND ${MPIEXEC_EXECUTABLE} -np 2 $<TARGET_FILE:heliosk_laser_tests> "[laser]" --order decl)
+    set_tests_properties(laser_mpi PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;OMP_PROC_BIND=false")
+  endif()
+  if(TARGET heliosk_multiphase_tests)
+    add_test(NAME multiphase_mpi COMMAND ${MPIEXEC_EXECUTABLE} -np 2 $<TARGET_FILE:heliosk_multiphase_tests> "[multiphase]" --order decl)
+    set_tests_properties(multiphase_mpi PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;OMP_PROC_BIND=false")
+  endif()
 endif()

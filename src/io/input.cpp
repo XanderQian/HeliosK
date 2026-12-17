@@ -86,6 +86,151 @@ SimulationInput parseNode( const YAML::Node& root )
     }
 
     // 3. EOS thermodynamic parameters.
+#if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
+    defined( HELIOSK_MODEL_SHARP_INTERFACE )
+    if ( cases::normalizeCaseName( cfg.case_name ) != "two_phase_droplet" )
+        throw std::runtime_error(
+            "two_phase build requires case: two_phase_droplet" );
+    const auto phases = root["multiphase"];
+    if ( !phases || !phases.IsMap() )
+        throw std::runtime_error( "two_phase requires a multiphase mapping" );
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+    const std::string expected_method = "sharp_interface_level_set";
+    if ( !phases["method"] ||
+         phases["method"].as<std::string>() != expected_method )
+        throw std::runtime_error( "sharp_interface requires multiphase.method: "
+                                  "sharp_interface_level_set" );
+    for ( const auto key : { "interface_width", "compression_speed",
+                             "compressible_volume_fraction" } )
+        if ( phases[key] )
+            throw std::runtime_error(
+                std::string(
+                    "sharp_interface has no diffuse-mixture option: " ) +
+                key );
+    if ( phases["reinitialization_interval"] )
+        cfg.eos_params.reinitialization_interval =
+            phases["reinitialization_interval"].as<int>();
+    if ( phases["reinitialization_steps"] )
+        cfg.eos_params.reinitialization_steps =
+            phases["reinitialization_steps"].as<int>();
+    if ( phases["reinitialization_cfl"] )
+        cfg.eos_params.reinitialization_cfl =
+            phases["reinitialization_cfl"].as<Scalar>();
+#else
+    if ( phases["method"] &&
+         phases["method"].as<std::string>() != "conservative_level_set" )
+        throw std::runtime_error(
+            "multiphase.method must be conservative_level_set" );
+#endif
+    if ( phases["phase_change"] && phases["phase_change"].as<bool>() )
+        throw std::runtime_error(
+            "multiphase phase change is not implemented" );
+    if ( phases["surface_tension"] )
+        cfg.eos_params.surface_tension = phases["surface_tension"].as<Scalar>();
+    if ( phases["capillary_cfl"] )
+        cfg.eos_params.capillary_cfl = phases["capillary_cfl"].as<Scalar>();
+    if constexpr ( Dim != 2 )
+        if ( cfg.eos_params.surface_tension != 0.0 )
+            throw std::runtime_error(
+                "nonzero surface tension currently requires HELIOSK_DIM=2" );
+    if ( root["eos"] )
+        throw std::runtime_error(
+            "two_phase uses multiphase.liquid/gas instead of eos" );
+    const auto read_material =
+        []( const YAML::Node& node, model::StiffenedMaterial& material )
+    {
+        if ( !node || !node.IsMap() || !node["gamma"] )
+            throw std::runtime_error(
+                "each multiphase material requires gamma" );
+        material.gamma = node["gamma"].as<Scalar>();
+        if ( node["pressure_offset"] )
+            material.pressure_offset = node["pressure_offset"].as<Scalar>();
+        if ( node["heat_capacity"] )
+            material.heat_capacity = node["heat_capacity"].as<Scalar>();
+        if ( node["atomic_mass_A"] )
+            material.atomic_mass_A = node["atomic_mass_A"].as<Scalar>();
+        if ( node["ionization_Z"] )
+            material.ionization_Z = node["ionization_Z"].as<Scalar>();
+        if ( node["ionization_model"] )
+        {
+            const auto method = node["ionization_model"].as<std::string>();
+            if ( method == "fixed" )
+                material.ionization_model = physics::IonizationModel::Fixed;
+            else if ( method == "neutral" )
+                material.ionization_model = physics::IonizationModel::Neutral;
+            else if ( method == "thomas_fermi" )
+                material.ionization_model =
+                    physics::IonizationModel::ThomasFermi;
+            else
+                throw std::runtime_error(
+                    "unknown multiphase ionization_model" );
+        }
+        if ( node["atomic_number"] )
+            material.atomic_number = node["atomic_number"].as<int>();
+        if ( material.ionization_model != physics::IonizationModel::Fixed &&
+             node["ionization_Z"] )
+            throw std::runtime_error(
+                "ionization_Z is only valid with ionization_model: fixed" );
+    };
+    read_material( phases["liquid"], cfg.eos_params.liquid );
+    read_material( phases["gas"], cfg.eos_params.gas );
+#ifdef HELIOSK_MODEL_TWO_PHASE
+    if ( !phases["interface_width"] )
+        throw std::runtime_error(
+            "multiphase.interface_width is required in coordinate units" );
+    cfg.eos_params.interface_width = phases["interface_width"].as<Scalar>();
+    if ( phases["compressible_volume_fraction"] )
+        cfg.eos_params.compressible_volume_fraction =
+            phases["compressible_volume_fraction"].as<bool>();
+    if ( phases["compression_speed"] )
+        cfg.eos_params.compression_speed =
+            phases["compression_speed"].as<Scalar>();
+#endif
+    const auto drop = phases["droplet"];
+    if ( !drop || !drop.IsMap() || !drop["radius"] || !drop["liquid_density"] ||
+         !drop["gas_density"] || !drop["pressure"] || !drop["center"] )
+        throw std::runtime_error( "multiphase.droplet requires center, radius, "
+                                  "liquid_density, gas_density and pressure" );
+    readFixedSequence( drop["center"], "multiphase.droplet.center",
+                       cfg.two_phase.center );
+    if ( drop["velocity"] )
+        readFixedSequence( drop["velocity"], "multiphase.droplet.velocity",
+                           cfg.two_phase.velocity );
+    if ( drop["strain_rate"] )
+        cfg.two_phase.strain_rate = drop["strain_rate"].as<Scalar>();
+    if ( !std::isfinite( cfg.two_phase.strain_rate ) )
+        throw std::runtime_error(
+            "multiphase.droplet.strain_rate must be finite" );
+    if constexpr ( Dim != 2 )
+        if ( cfg.two_phase.strain_rate != 0.0 )
+            throw std::runtime_error(
+                "droplet strain currently requires HELIOSK_DIM=2" );
+    cfg.two_phase.radius = drop["radius"].as<Scalar>();
+    cfg.two_phase.liquid_density = drop["liquid_density"].as<Scalar>();
+    cfg.two_phase.gas_density = drop["gas_density"].as<Scalar>();
+    cfg.two_phase.pressure = drop["pressure"].as<Scalar>();
+    for ( Scalar value : { cfg.two_phase.radius, cfg.two_phase.liquid_density,
+                           cfg.two_phase.gas_density, cfg.two_phase.pressure } )
+        if ( !std::isfinite( value ) || value <= 0.0 )
+            throw std::runtime_error(
+                "multiphase droplet scalars must be finite and positive" );
+#ifdef HELIOSK_MODEL_TWO_PHASE
+    if ( cfg.eos_params.interface_width >= cfg.two_phase.radius )
+        throw std::runtime_error(
+            "multiphase.interface_width must be smaller than droplet radius" );
+#endif
+    for ( std::size_t d = 0; d < Dim; ++d )
+        if ( !std::isfinite( cfg.two_phase.center[d] ) ||
+             !std::isfinite( cfg.two_phase.velocity[d] ) )
+            throw std::runtime_error(
+                "multiphase droplet requires finite center/velocity" );
+#else
+    if ( root["multiphase"] )
+        throw std::runtime_error(
+            "multiphase input requires HELIOSK_MODEL=two_phase" );
+    if ( cases::normalizeCaseName( cfg.case_name ) == "two_phase_droplet" )
+        throw std::runtime_error(
+            "two_phase_droplet requires HELIOSK_MODEL=two_phase" );
     if ( const YAML::Node eos = root["eos"] )
     {
         [&]<class P>( P& params )
@@ -97,9 +242,15 @@ SimulationInput parseNode( const YAML::Node& root )
             }
         }( cfg.eos_params );
     }
+#endif
     if ( !EOSType::valid( cfg.eos_params ) )
         throw std::runtime_error(
+#if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
+    defined( HELIOSK_MODEL_SHARP_INTERFACE )
+            "Invalid multiphase material, interface or capillary parameters" );
+#else
             "Invalid EOS parameters in YAML section eos" );
+#endif
 
     // 3b. Optional Navier-Stokes transport coefficients. Presence of the
     // viscosity section enables the terms unless enable is explicitly false;
@@ -258,6 +409,13 @@ SimulationInput parseNode( const YAML::Node& root )
                     std::array<Scalar, ModelType::CIdx::ncons> cons{};
                     ModelType::primToCons( prim.data(), cons.data(),
                                            cfg.eos_params );
+#if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
+    defined( HELIOSK_MODEL_SHARP_INTERFACE )
+                    if ( !ModelType::validComposition( cons.data() ) )
+                        throw std::runtime_error(
+                            "two_phase fixed boundary requires bounded liquid "
+                            "mass fraction and level set" );
+#endif
                     cfg.boundaries.setFixedFace( d, side, cons );
                 }
 
@@ -342,6 +500,31 @@ SimulationInput parseNode( const YAML::Node& root )
         }
     }
 
+#if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
+    defined( HELIOSK_MODEL_SHARP_INTERFACE )
+    // A centered symmetry plane may cut a droplet in half. Other boundaries
+    // retain the original strictly-contained-droplet requirement.
+    for ( int d = 0; d < static_cast<int>( Dim ); ++d )
+        for ( int side = 0; side < 2; ++side )
+        {
+            const Scalar plane =
+                side == 0 ? cfg.low_corner[d] : cfg.high_corner[d];
+            const Scalar extent =
+                cfg.two_phase.center[d] +
+                ( side == 0 ? -1.0 : 1.0 ) * cfg.two_phase.radius;
+            const bool inside = side == 0 ? extent > plane : extent < plane;
+            const bool symmetric =
+                cfg.boundaries.types[boundary::faceIndex( d, side )] ==
+                    boundary::Type::Symmetry &&
+                cfg.two_phase.center[d] == plane &&
+                cfg.two_phase.velocity[d] == 0.0;
+            if ( !inside && !symmetric )
+                throw std::runtime_error(
+                    "multiphase droplet must fit inside the domain or be "
+                    "centered on a stationary symmetry plane" );
+        }
+#endif
+
     // 5. Time integration limits and CFL number.
     const YAML::Node time_node = root["time"] ? root["time"] : root["run"];
     bool has_bound = false;
@@ -408,10 +591,25 @@ SimulationInput parseNode( const YAML::Node& root )
 
         if ( out["num_groups"] )
             cfg.output.num_groups = out["num_groups"].as<int>();
+        if ( out["plot_time_interval"] )
+            cfg.output.plot_time_interval =
+                out["plot_time_interval"].as<double>();
         if ( out["step_digits"] )
             cfg.output.step_digits = out["step_digits"].as<int>();
+        if ( out["filename_by_time"] )
+            cfg.output.filename_by_time = out["filename_by_time"].as<bool>();
+        if ( out["time_digits"] )
+            cfg.output.time_digits = out["time_digits"].as<int>();
     }
-    if ( cfg.output.plot_interval > 0 &&
+    if ( cfg.output.time_digits < 0 || cfg.output.time_digits > 17 )
+        throw std::runtime_error(
+            "output.time_digits must be between 0 and 17" );
+    if ( !std::isfinite( cfg.output.plot_time_interval ) ||
+         cfg.output.plot_time_interval < 0.0 )
+        throw std::runtime_error(
+            "output.plot_time_interval must be finite and non-negative" );
+    if ( ( cfg.output.plot_interval > 0 ||
+           cfg.output.plot_time_interval > 0.0 ) &&
          ( cfg.output.output_dir.empty() || cfg.output.prefix.empty() ) )
     {
         throw std::runtime_error(
@@ -685,6 +883,54 @@ SimulationInput parseNode( const YAML::Node& root )
 #endif
 
     cfg.laser = laser::parseLaserInput( root, cfg.eos_params.gamma );
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+    if ( cfg.ibm.hasGeometry() || cfg.laser.enabled )
+        throw std::runtime_error( "sharp_interface currently supports "
+                                  "2D inviscid flow without laser or IBM" );
+    for ( auto type : cfg.boundaries.types )
+        if ( type != boundary::Type::Symmetry &&
+             type != boundary::Type::ZeroGradient &&
+             type != boundary::Type::Periodic )
+            throw std::runtime_error( "sharp_interface supports symmetry, "
+                                      "zero_gradient and periodic boundaries" );
+#endif
+#ifdef HELIOSK_MODEL_TWO_PHASE
+    if ( cfg.ibm.hasGeometry() )
+        throw std::runtime_error(
+            "two_phase with cut-cell IBM is not implemented" );
+    if ( cfg.laser.hydro_scheme != "configured" )
+        throw std::runtime_error(
+            "two_phase uses coupled HLLC material/level-set fluxes; "
+            "laser.hydro_scheme must be configured" );
+    for ( auto type : cfg.boundaries.types )
+        if ( type == boundary::Type::NoSlipAdiabatic ||
+             type == boundary::Type::NoSlipIsothermal )
+            throw std::runtime_error( "two_phase inviscid model does not "
+                                      "support no-slip thermal walls" );
+    if ( cfg.laser.enabled )
+    {
+        for ( const auto name : { "liquid", "gas" } )
+        {
+            for ( const auto key : { "heat_capacity", "atomic_mass_A" } )
+                if ( !phases[name][key] )
+                    throw std::runtime_error(
+                        "two_phase laser requires explicit heat_capacity, "
+                        "atomic_mass_A and an ionization prescription for both "
+                        "phases" );
+            if ( !phases[name]["ionization_model"] &&
+                 !phases[name]["ionization_Z"] )
+                throw std::runtime_error(
+                    "each phase requires an explicit ionization prescription" );
+            const auto& material = std::string( name ) == "liquid"
+                                       ? cfg.eos_params.liquid
+                                       : cfg.eos_params.gas;
+            if ( material.ionization_model == physics::IonizationModel::Fixed &&
+                 !phases[name]["ionization_Z"] )
+                throw std::runtime_error(
+                    "fixed ionization requires ionization_Z" );
+        }
+    }
+#endif
     if ( cases::normalizeCaseName( cfg.case_name ) == "laser_droplet" )
     {
         if ( !cfg.laser.enabled || !cfg.laser.droplet.enabled ||
