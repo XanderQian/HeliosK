@@ -2,7 +2,7 @@
   <img src="assets/heliosk-logo.svg" alt="HeliosK logo" width="880">
 </p>
 
-<h3 align="center">Kokkos-native compressible hydrodynamics with block-based adaptive mesh refinement</h3>
+<h3 align="center">Kokkos-native hydrodynamics with block-based adaptive mesh refinement</h3>
 
 <p align="center">
   <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?logo=c%2B%2B&logoColor=white" alt="C++20">
@@ -17,6 +17,7 @@ HeliosK is a dimension-aware finite-volume hydrodynamics solver built on Kokkos,
 
 ## Highlights
 
+- 3D incompressible two-phase flow with geometric PLIC transport, consistent momentum fluxes, surface tension and a composite AMR pressure projection on MPI CPUs
 - High-order reconstruction schemes, including WENO and TENO families
 - HLL, HLLE, and HLLC Riemann solvers with multiple wave-speed estimates
 - Compressible Navier-Stokes physics with constant shear/bulk viscosity, Prandtl-closed heat conduction, moving no-slip walls, and parabolic time-step control
@@ -185,9 +186,39 @@ Example configurations include:
 - `examples/cylinder_mach3.yaml` — Mach 3.0 supersonic flow past a 2D cylinder with cut-cell IBM
 - `examples/cavity_re1000.yaml` — low-Mach lid-driven cavity at Re = 1000 (requires `HELIOSK_MODEL=navier_stokes`, `HELIOSK_DIM=2`)
 
+## 3D geometric VOF with adaptive refinement
+
+The [incompressible two-phase solver](docs/ins_vof/README.md) requires a
+host Kokkos backend and MPI. With the dependencies above installed, build
+and run the [static droplet](examples/tin_static_3d.yaml) on a CPU allocation.
+
+```bash
+cmake -S . -B build/ins-vof -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DHELIOSK_DIM=3 -DHELIOSK_MODEL=ins_vof
+cmake --build build/ins-vof
+export OMP_NUM_THREADS=1 OMP_PROC_BIND=false
+mpiexec -np 8 build/ins-vof/heliosk_tests --order decl
+mpiexec -np 8 build/ins-vof/heliosk examples/tin_static_3d.yaml
+```
+
+The [tin droplet example](examples/tin_predictive_3d.yaml) predicts local
+thinning between regrids and sets separate refinement limits for sheets,
+rims, ligaments and necks. The [restart study](docs/ins_vof/predictive.md)
+explains the checkpoint format and compares MPI partitions. The
+[grid study](docs/ins_vof/pbs_results.md) reports separate resolution checks
+for a prescribed impulse and a periodic filament.
+
+![Early deformation of a 67 µm tin droplet after a laser impulse](docs/ins_vof/predictive/167302/shape.png)
+
 ## Laser energy deposition
 
-An SI single-temperature laser module provides Cell-AVG
+Both solvers use the same pulse integrals and incident ray sampling. In
+the 3D `ins_vof` model, the [surface pressure impulse](docs/ins_vof/laser.md)
+sets the initial velocity of a frozen spherical target once, before time
+integration. The [tin example](examples/tin_laser_3d.yaml) follows its
+post-pulse deformation with geometric VOF and AMR.
+
+For compressible flow, the SI single-temperature laser module provides Cell-AVG
 parabolic ray tracing, inverse-bremsstrahlung heating, AMR/MPI ray migration,
 source subcycling, and Silo/CSV diagnostics. See [the implementation guide](docs/laser.md)
 for supported physics, units, build instructions, tests, and current limitations.

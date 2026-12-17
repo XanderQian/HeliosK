@@ -1,0 +1,247 @@
+//---------------------------------------------------------------------------//
+/*!
+  \file test_projection.cpp
+  \brief Composite pressure gradients, flux continuity and capillary balance.
+*/
+#include <catch2/catch_test_macros.hpp>
+
+#include "equation/projection.hpp"
+
+namespace heliosk
+{
+namespace vof
+{
+namespace projection_test
+{
+
+Mesh octree()
+{
+    Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 1, 1, 1 }, { 16, 16, 16 },
+               { true, true, false }, 4, 1, { 8, 8, 8 } );
+    std::vector<Cabana::Grid::RefineFlag> flags(
+        mesh.numLocalBlocks(), Cabana::Grid::RefineFlag::Keep );
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+    {
+        const auto& id = mesh.globalGrid()->localLeaf( b );
+        if ( !id.coord[0] && !id.coord[1] && !id.coord[2] )
+            flags[b] = Cabana::Grid::RefineFlag::Refine;
+    }
+    mesh.adapt( flags, 0 );
+    return mesh;
+}
+
+template <class F>
+void cells( const Mesh& mesh, F&& f )
+{
+    const auto dx = mesh.blockCellSizes();
+    const auto low = mesh.blockLowCorners();
+    const int g = mesh.haloWidth();
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+        for ( int i = g; i < g + 8; ++i )
+            for ( int j = g; j < g + 8; ++j )
+                for ( int k = g; k < g + 8; ++k )
+                {
+                    const Scalar h = dx( b, 0 );
+                    f( b, i, j, k, h, low( b, 0 ) + h * ( i - g + 0.5 ),
+                       low( b, 1 ) + h * ( j - g + 0.5 ),
+                       low( b, 2 ) + h * ( k - g + 0.5 ) );
+                }
+}
+
+Scalar maximum( Scalar value )
+{
+    MPI_Allreduce( MPI_IN_PLACE, &value, 1, MPI_DOUBLE, MPI_MAX,
+                   MPI_COMM_WORLD );
+    return value;
+}
+
+} // namespace projection_test
+
+//---------------------------------------------------------------------------//
+TEST_CASE( "Composite projection conserves normal flux across periodic, "
+           "coarse-fine and MPI boundaries",
+           "[vof][projection][mpi]" )
+{
+    const auto mesh = projection_test::octree();
+    REQUIRE( mesh.numGlobalBlocks() == 15 );
+    Liquid liquid{};
+    liquid.sigma = 0;
+    liquid.rho_gas = 1;
+    liquid.rho_liquid = 10000;
+    State state( "tentative", mesh.localGrid() );
+    Cells<1> p( "pressure", mesh.localGrid() ),
+        curvature( "curvature", mesh.localGrid() );
+    Kokkos::deep_copy( p.view(), Scalar( 0 ) );
+    Faces<1> speeds( mesh.localGrid() );
+    const auto q = state.view();
+    projection_test::cells(
+        mesh,
+        [&]( int b, int i, int j, int k, Scalar, Scalar x, Scalar y, Scalar z )
+        {
+            const Scalar c = x + y + z < 1.1 ? 1 : 0;
+            const Scalar rho = liquid.density( c );
+            q( b, i, j, k, 0 ) = c;
+            q( b, i, j, k, 1 ) = rho * x * z;
+            q( b, i, j, k, 2 ) = rho * ( 0.4 - y );
+            q( b, i, j, k, 3 ) = rho * ( x + z );
+        } );
+
+    Projection solve( mesh );
+    constexpr Scalar dt = 0.005, tol = 1.e-10;
+    REQUIRE_THROWS_AS(
+        solve.project( state, p, curvature, speeds, liquid, dt, tol, 0 ),
+        std::runtime_error );
+    const int it =
+        solve.project( state, p, curvature, speeds, liquid, dt, tol, 700 );
+    REQUIRE( it > 0 );
+    const auto u = faceViews( speeds );
+    Scalar residual = 0, wall = 0;
+    projection_test::cells(
+        mesh,
+        [&]( int b, int i, int j, int k, Scalar h, Scalar, Scalar, Scalar z )
+        {
+            const Scalar div =
+                ( u[0]( b, i + 1, j, k, 0 ) - u[0]( b, i, j, k, 0 ) +
+                  u[1]( b, i, j + 1, k, 0 ) - u[1]( b, i, j, k, 0 ) +
+                  u[2]( b, i, j, k + 1, 0 ) - u[2]( b, i, j, k, 0 ) ) /
+                h;
+            residual = std::max( residual, std::abs( dt * div ) );
+            if ( z == h / 2 )
+                wall = std::max( wall, std::abs( u[2]( b, i, j, k, 0 ) ) );
+            if ( z == 1 - h / 2 )
+                wall = std::max( wall, std::abs( u[2]( b, i, j, k + 1, 0 ) ) );
+        } );
+    REQUIRE( projection_test::maximum( residual ) <= tol * 1.001 );
+    REQUIRE( projection_test::maximum( wall ) == 0 );
+    speeds.synchronize();
+    Scalar mismatch = 0;
+    projection_test::cells(
+        mesh,
+        [&]( int b, int i, int j, int k, Scalar h, Scalar, Scalar, Scalar )
+        {
+            const Scalar div =
+                ( u[0]( b, i + 1, j, k, 0 ) - u[0]( b, i, j, k, 0 ) +
+                  u[1]( b, i, j + 1, k, 0 ) - u[1]( b, i, j, k, 0 ) +
+                  u[2]( b, i, j, k + 1, 0 ) - u[2]( b, i, j, k, 0 ) ) /
+                h;
+            mismatch = std::max( mismatch, std::abs( dt * div ) );
+        } );
+    REQUIRE( projection_test::maximum( mismatch ) <= tol * 1.001 );
+}
+
+//---------------------------------------------------------------------------//
+TEST_CASE(
+    "Constant curvature balances the pressure jump on a moving octree drop",
+    "[vof][projection][mpi]" )
+{
+    const auto mesh = projection_test::octree();
+    Liquid liquid{};
+    liquid.rho_gas = 1;
+    liquid.rho_liquid = 1000;
+    liquid.sigma = 0.5;
+    State state( "translating", mesh.localGrid() );
+    Cells<1> pressure( "pressure", mesh.localGrid() ),
+        curvature( "curvature", mesh.localGrid() );
+    Faces<1> speeds( mesh.localGrid() );
+    const auto q = state.view(), p = pressure.view(), kap = curvature.view();
+    constexpr Scalar dt = 0.01, kappa = 8;
+    const Scalar translation[3] = { 0.125, -0.25, 0 };
+    Scalar sums[2]{};
+    projection_test::cells(
+        mesh,
+        [&]( int b, int i, int j, int k, Scalar h, Scalar x, Scalar y,
+             Scalar z )
+        {
+            x -= 0.5;
+            y -= 0.5;
+            z -= 0.5;
+            // Manufactured C crosses each refinement boundary without a
+            // pure-liquid to pure-gas jump. Curvature is supplied only in cuts.
+            const Scalar r = std::sqrt( x * x + y * y + z * z );
+            const Scalar c = std::clamp( 0.5 + ( 0.25 - r ) / 0.12, 0., 1. );
+            sums[0] += c * h * h * h;
+            sums[1] += h * h * h;
+            q( b, i, j, k, 0 ) = c;
+            // An odd-even pressure mode must not survive the projection.
+            p( b, i, j, k, 0 ) = ( i + j + k ) % 2 ? 1 : -1;
+            kap( b, i, j, k, 0 ) = c > 0 && c < 1 ? kappa : 0;
+            for ( int d = 0; d < 3; ++d )
+                q( b, i, j, k, d + 1 ) = liquid.density( c ) * translation[d];
+        } );
+    MPI_Allreduce( MPI_IN_PLACE, sums, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );
+    Projection solve( mesh );
+    solve.project( state, pressure, curvature, speeds, liquid, dt, 1.e-13,
+                   700 );
+    const auto u = faceViews( speeds );
+    Scalar motion = 0, pressure_error = 0;
+    projection_test::cells(
+        mesh,
+        [&]( int b, int i, int j, int k, Scalar, Scalar, Scalar, Scalar )
+        {
+            const Scalar c = q( b, i, j, k, 0 );
+            const Scalar exact =
+                kappa * liquid.sigma * ( c - sums[0] / sums[1] );
+            pressure_error = std::max( pressure_error,
+                                       std::abs( p( b, i, j, k, 0 ) - exact ) );
+            for ( int d = 0; d < 3; ++d )
+            {
+                const Scalar v = q( b, i, j, k, d + 1 ) / liquid.density( c );
+                motion = std::max( motion, std::abs( v - translation[d] ) );
+                motion = std::max( motion, std::abs( u[d]( b, i, j, k, 0 ) -
+                                                     translation[d] ) );
+            }
+        } );
+    REQUIRE( projection_test::maximum( motion ) < 1.e-9 );
+    REQUIRE( projection_test::maximum( pressure_error ) < 1.e-6 );
+}
+
+//---------------------------------------------------------------------------//
+TEST_CASE(
+    "A resolved cut takes precedence over a trace, including zero curvature",
+    "[vof][projection]" )
+{
+    REQUIRE( faceCurvature( 1.e-15, 0.4, -300, 0 ) == 0 );
+    REQUIRE( faceCurvature( 0.6, 1 - 1.e-15, 3, 400 ) == 3 );
+    REQUIRE( faceCurvature( 0.25, 0.75, 0, 4 ) == 2 );
+    REQUIRE( faceCurvature( 1, 0, 3, 5 ) == 4 );
+    REQUIRE( faceCurvature( 0, 1.e-15, 0, 3 ) == 3 );
+}
+
+//---------------------------------------------------------------------------//
+TEST_CASE( "Constant capillary jump balances across a sharp coarse-fine face",
+           "[vof][projection][mpi]" )
+{
+    const auto mesh = projection_test::octree();
+    const Liquid liquid{ 10000, 1, 0, 0, 0.54 };
+    State state( "aligned", mesh.localGrid() );
+    Cells<1> pressure( "pressure", mesh.localGrid() ),
+        kappa( "curvature", mesh.localGrid() );
+    Faces<1> velocity( mesh.localGrid() );
+    const auto q = state.view();
+    Kokkos::deep_copy( q, Scalar( 0 ) );
+    Kokkos::deep_copy( pressure.view(), Scalar( 0 ) );
+    Kokkos::deep_copy( kappa.view(), Scalar( 6 ) );
+    projection_test::cells( mesh, [&]( int b, int i, int j, int k, Scalar,
+                                       Scalar, Scalar, Scalar z )
+                            { q( b, i, j, k, 0 ) = z < 0.5; } );
+    Projection projection( mesh );
+    projection.project( state, pressure, kappa, velocity, liquid, 0.01, 1.e-13,
+                        700 );
+    Scalar error = 0, motion = 0;
+    const auto w = faceViews( velocity );
+    projection_test::cells(
+        mesh,
+        [&]( int b, int i, int j, int k, Scalar, Scalar, Scalar, Scalar z )
+        {
+            const Scalar exact = ( z < 0.5 ? 3 : -3 ) * liquid.sigma;
+            error = std::max(
+                error, std::abs( pressure.view()( b, i, j, k, 0 ) - exact ) );
+            for ( int d = 0; d < 3; ++d )
+                motion = std::max( motion, std::abs( w[d]( b, i, j, k, 0 ) ) );
+        } );
+    REQUIRE( projection_test::maximum( error ) < 1.e-6 );
+    REQUIRE( projection_test::maximum( motion ) < 1.e-9 );
+}
+
+} // namespace vof
+} // namespace heliosk

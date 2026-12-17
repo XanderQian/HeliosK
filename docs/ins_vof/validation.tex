@@ -1,0 +1,36 @@
+\secpage{三维求解器的初版验收}\label{sec:implemented}
+\sub{可直接运行的配置}
+同一代码库增加 \code{HELIOSK_MODEL=ins_vof} 和 \code{HELIOSK_DIM=3} 的组合。采用本机 CPU、Kokkos Serial 和 8 个 MPI 进程。依赖位置、配置命令及输入字段见 \code{implementation.md}。下列命令在已配置的仓库根目录执行。
+\begin{quote}\small
+\begin{verbatim}
+cmake --build build/ins-vof --parallel 8
+ctest --test-dir build/ins-vof -j8 --output-on-failure
+cd build/ins-vof
+export OMP_NUM_THREADS=1
+mpiexec -np 8 ./heliosk ../../examples/tin_spreading_3d.yaml
+mpiexec -np 8 ./heliosk ../../examples/tin_filament_3d.yaml
+\end{verbatim}
+\end{quote}
+\sub{与前文设计的对应关系}
+\begin{itemize}
+\item \textbf{界面与输运。} 解析半空间体积和截距求逆。按邻域体积分数残差选法向，轮换六种分裂顺序。单相模板做受限线性速度重构，混合格及跨相模板使用供体速度。这样避免重相几乎排空时，把速度梯度引入的动量差留在少量轻相内。黏性显式处理。
+\item \textbf{压力和张力。} 全部叶单元参与复合投影，粗面与四个细面压力均值耦合。采用块内对称 Gauss--Seidel 预条件 PCG。单元速度取两面速度修正的均值回写，面速度满足散度约束。曲率依次用完整高度、局部高度拟合和法向散度。逐步输出三类计数。
+\item \textbf{AMR。} 界面与即将扫过的区间保持最细。混合父格用 PLIC 分配液体，子格继承父格速度。重网格后重建面速度并做一次无毛细载荷的投影。尚未使用多重网格、逐子面跨层界面裁剪或自动拒步重试。
+\end{itemize}
+\sub{八进程回归}
+新增的 20 项测试在每个进程上均通过，覆盖几何逆解、平移、黏性衰减、三维冲量、周期液丝、变密度投影、跨层迁移和连通域。另运行 30 ns 锡滴短算例以及既有可压缩路径的 7 项独立 AMR 回归，均通过。
+\markbox{在静滴算例中，使用计算出的曲率，首步内外压差相对 $2\sigma/R$ 的偏差为 $0.554\%$。这里仅检验初始压差，长期寄生流和平衡形态仍需收敛检验。}
+
+\secpage{初版基线的两个独立实算截面}\label{sec:sections}
+\begin{center}
+\includegraphics[width=\linewidth]{sections.png}
+\end{center}
+{\footnotesize\color{muted}直接读取 Silo 叶单元的 $C$，取中面正侧的相邻一层单元。下排左右端在周期域上相连，属于同一个连通体。两排代表不同的初值与外相。}
+
+\sub{A \quad 锡滴早期展平}
+初始直径 $67\um$，$U=19.7\ms$，$W=1.5$，方位扰动 $m=6$、幅度 $0.01$，密度比 $10^4$。最细格长 $4\um$。推进 60 步，叶块从 120 增至 288。相对于液体质心的径向均方根由 $21.25\um$ 增至 $31.27\um$，轴向均方根由 $15.02\um$ 降至 $8.96\um$。全程液体体积最大相对变化约 $3.53\times10^{-15}$。
+
+\sub{B \quad 周期液丝夹断}
+初始半径为 $4[1+0.4\cos(4\pi x/L)]\um$，$L=80\um$，格长 $1\um$，密度比 $10^3$。以 $C\ge0.5$ 和六面相邻统计，$2.73\us$ 帧仍连通，$3.45\us$ 帧可见两个主要连通体。到 $6\us$ 共 303 步，两个主体的等效半径约为 $7.90\um$ 和 $7.89\um$，全程液体体积最大相对变化约 $6.99\times10^{-14}$。全部单元的体积统计包括低于连通阈值的液体。
+
+\markbox{\textbf{可用范围。} 展平末步有 $863/1867$ 个混合格使用曲率回退。液丝初始最窄处仅 4.8 格。两个算例支持检查展平趋势和夹断功能，仍不能据此推断整滴液缘自发长丝的数量、卫星滴粒径和首次脱落时刻。}

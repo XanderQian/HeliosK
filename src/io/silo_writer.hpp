@@ -152,7 +152,11 @@ inline void validateVarNames( const std::vector<std::string>& names,
   \return Path to the root .silo file written for this step.
 */
 template <class WritePolicy, class MeshType, class FieldType>
-    requires OutputPolicy<WritePolicy, typename WritePolicy::ModelType>
+    requires OutputPolicy<WritePolicy, typename WritePolicy::ModelType> ||
+             requires( const FieldType& field,
+                       const typename WritePolicy::Params& params ) {
+                 WritePolicy::sampleOwned( field, params );
+             }
 std::string writeSiloPlotfile(
     const MeshType& mesh, const FieldType& state,
     const typename WritePolicy::Params& params, const int step,
@@ -218,7 +222,15 @@ std::string writeSiloPlotfile(
     MPI_Barrier( comm );
 
     // 1. Sample owned diagnostics on device and copy to host.
-    auto dev_sampled = sampleOwnedOutput<WritePolicy>( state, params );
+    // Projection schemes also need face and auxiliary cell fields. They
+    // supply their own sampling pass with the same unghosted LayoutLeft.
+    auto dev_sampled = [&]()
+    {
+        if constexpr ( requires { WritePolicy::sampleOwned( state, params ); } )
+            return WritePolicy::sampleOwned( state, params );
+        else
+            return sampleOwnedOutput<WritePolicy>( state, params );
+    }();
     auto host_sampled =
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), dev_sampled );
 
