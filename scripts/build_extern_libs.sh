@@ -18,10 +18,6 @@ INDICATORS_REPO="https://github.com/p-ranav/indicators.git"
 INDICATORS_BRANCH="${INDICATORS_BRANCH:-master}"
 INDICATORS_SOURCE="${SOURCE_DIR}/indicators"
 
-ARBORX_REPO="https://github.com/arborx/ArborX.git"
-ARBORX_BRANCH="${ARBORX_BRANCH:-master}"
-ARBORX_SOURCE="${SOURCE_DIR}/ArborX"
-
 YAML_VERSION="0.9.0"
 YAML_ARCHIVE="yaml-cpp-${YAML_VERSION}.tar.gz"
 YAML_URL="https://github.com/jbeder/yaml-cpp/archive/refs/tags/yaml-cpp-${YAML_VERSION}.tar.gz"
@@ -114,8 +110,8 @@ need_command sha256sum
 
 if [[ "${1:-}" == "clean" ]]; then
   echo "==> removing external-library build trees"
-  rm -rf "${BUILD_DIR}/kokkos" "${BUILD_DIR}/yaml-cpp" "${BUILD_DIR}/silo" "${BUILD_DIR}/cabana" "${BUILD_DIR}/indicators" "${BUILD_DIR}/arborx" \
-         "${INSTALL_DIR}/kokkos" "${INSTALL_DIR}/yaml-cpp" "${INSTALL_DIR}/silo" "${INSTALL_DIR}/cabana" "${INSTALL_DIR}/indicators" "${INSTALL_DIR}/arborx"
+  rm -rf "${BUILD_DIR}/kokkos" "${BUILD_DIR}/yaml-cpp" "${BUILD_DIR}/silo" "${BUILD_DIR}/cabana" "${BUILD_DIR}/indicators" \
+         "${INSTALL_DIR}/kokkos" "${INSTALL_DIR}/yaml-cpp" "${INSTALL_DIR}/silo" "${INSTALL_DIR}/cabana" "${INSTALL_DIR}/indicators"
 fi
 
 clone_or_update "${KOKKOS_REPO}" "${KOKKOS_BRANCH}" "${KOKKOS_SOURCE}"
@@ -124,7 +120,6 @@ if [[ ! -f "${CABANA_SOURCE}/CMakeLists.txt" ]]; then
   exit 1
 fi
 clone_or_update "${INDICATORS_REPO}" "${INDICATORS_BRANCH}" "${INDICATORS_SOURCE}"
-clone_or_update "${ARBORX_REPO}" "${ARBORX_BRANCH}" "${ARBORX_SOURCE}"
 download_if_missing "${YAML_URL}" "${DOWNLOAD_DIR}/${YAML_ARCHIVE}"
 verify_sha256 "${DOWNLOAD_DIR}/${YAML_ARCHIVE}" "${YAML_SHA256}"
 extract_if_missing "${DOWNLOAD_DIR}/${YAML_ARCHIVE}" "${YAML_SOURCE}"
@@ -201,7 +196,6 @@ cmake -S "${CABANA_SOURCE}" -B "${BUILD_DIR}/cabana" -G "${GENERATOR}" \
   -DCabana_REQUIRE_SERIAL=ON \
   -DCabana_REQUIRE_OPENMP="${KOKKOS_OPENMP}" \
   -DCabana_REQUIRE_MPI=ON \
-  -DCabana_REQUIRE_ARBORX=OFF \
   -DCabana_REQUIRE_ALL=OFF \
   -DCabana_REQUIRE_HYPRE=OFF \
   -DCabana_REQUIRE_HEFFTE=OFF \
@@ -229,24 +223,9 @@ echo "==> building and installing indicators"
 cmake --build "${BUILD_DIR}/indicators" --parallel "${JOBS}"
 cmake --install "${BUILD_DIR}/indicators"
 
-echo "==> configuring ArborX ${ARBORX_BRANCH}"
-cmake -S "${ARBORX_SOURCE}" -B "${BUILD_DIR}/arborx" -G "${GENERATOR}" \
-  -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
-  -DCMAKE_INSTALL_PREFIX="${INSTALL_DIR}/arborx" \
-  -DCMAKE_PREFIX_PATH="${INSTALL_DIR}/kokkos;${CONDA_PREFIX:-}" \
-  -DARBORX_ENABLE_MPI=OFF \
-  -DARBORX_ENABLE_TESTS=OFF \
-  -DARBORX_ENABLE_EXAMPLES=OFF \
-  -DARBORX_ENABLE_BENCHMARKS=OFF
-
-echo "==> building and installing ArborX"
-cmake --build "${BUILD_DIR}/arborx" --parallel "${JOBS}"
-cmake --install "${BUILD_DIR}/arborx"
-
 echo "==> external libraries installed"
 echo "    Kokkos:     ${INSTALL_DIR}/kokkos ($(git -C "${KOKKOS_SOURCE}" rev-parse --short=12 HEAD))"
 echo "    yaml-cpp:   ${INSTALL_DIR}/yaml-cpp"
 echo "    Silo:       ${INSTALL_DIR}/silo (${SILO_VERSION})"
 echo "    Cabana:     ${INSTALL_DIR}/cabana (vendored in-tree)"
 echo "    indicators: ${INSTALL_DIR}/indicators ($(git -C "${INDICATORS_SOURCE}" rev-parse --short=12 HEAD))"
-echo "    ArborX:     ${INSTALL_DIR}/arborx ($(git -C "${ARBORX_SOURCE}" rev-parse --short=12 HEAD))"

@@ -76,9 +76,9 @@ else()
 endif()
 set_package_properties(MPI PROPERTIES TYPE RECOMMENDED PURPOSE "Used for distributed parallelization")
 
-# find ArborX
-Cabana_add_dependency( PACKAGE ArborX )
-set_package_properties(ArborX PROPERTIES TYPE OPTIONAL PURPOSE "Used for neighbor search")
+# HeliosK uses its own geometric searches. Keep the optional neighbor
+# extension disabled even if a package is present in the build environment.
+set(Cabana_ENABLE_ARBORX OFF)
 
 # find ALL
 Cabana_add_dependency( PACKAGE ALL )

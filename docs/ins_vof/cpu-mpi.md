@@ -54,7 +54,6 @@ cmake --build build/cpu-mpi --parallel 4 \
 | 依赖 | 分支 | 测试时的提交 |
 | --- | --- | --- |
 | Kokkos | develop | `88a5789333367793306d3d8b6e0eb52f7d4340d3` |
-| ArborX | master | `4afe1fb15ff31b5f40715238756042bbf828ff74` |
 | indicators | master | `3872f37abd90d7557bac5f834bfb45bd6c75259a` |
 
 ## 双进程验证和限制

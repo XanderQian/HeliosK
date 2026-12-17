@@ -13,7 +13,7 @@
 
 ## Overview
 
-HeliosK is a dimension-aware finite-volume hydrodynamics solver built on Kokkos, Cabana, ArborX, MPI, Silo, and yaml-cpp. It supports compile-time 2D or 3D binaries, structured single-grid simulations, dynamically enabled octree/quadtree block-based adaptive mesh refinement, and cut-cell immersed boundaries for analytic geometries and arbitrary STL surfaces.
+HeliosK is a dimension-aware finite-volume hydrodynamics solver built on Kokkos, Cabana, MPI, Silo, and yaml-cpp. It supports compile-time 2D or 3D binaries, structured single-grid simulations, dynamically enabled octree/quadtree block-based adaptive mesh refinement, and cut-cell immersed boundaries for analytic geometries and arbitrary STL surfaces.
 
 ## Highlights
 
@@ -23,7 +23,7 @@ HeliosK is a dimension-aware finite-volume hydrodynamics solver built on Kokkos,
 - Compressible Navier-Stokes physics with constant shear/bulk viscosity, Prandtl-closed heat conduction, moving no-slip walls, and parabolic time-step control
 - Explicit Euler and SSPRK3 time integration
 - Runtime-selectable block AMR with 2:1 balancing, flux synchronization, and conservative regridding
-- Cut-cell immersed boundary method (IBM) via Kokkos-native ArborX, Marching Tetrahedra/Triangles, exact rigid-wall Riemann flux, layer-by-layer solid ghost extrapolation, and GPU-friendly conservative mixing
+- Cut-cell immersed boundary method (IBM) with an in-tree bounding volume hierarchy for particle and STL queries, Marching Tetrahedra/Triangles, exact rigid-wall Riemann flux, layer-by-layer solid ghost extrapolation, and GPU-friendly conservative mixing
 - MPI mesh decomposition with YAML-driven simulation configuration
 - Multiblock Silo output for visualization and analysis
 
@@ -104,7 +104,6 @@ installed below `extern_libs/install/` by `scripts/build_extern_libs.sh`:
 | --- | --- | --- |
 | [Kokkos](https://github.com/kokkos/kokkos) | `develop` | Performance-portable execution backends (Serial/OpenMP host backends; CUDA/HIP for GPU builds) |
 | [Cabana](https://github.com/ECP-copa/Cabana) | vendored in-tree | Grid infrastructure, extended with the block-based `AdaptiveMesh` AMR mesh type (forked from upstream `master` at `2e52143b6c06`, tracked under `extern_libs/src/Cabana/`) |
-| [ArborX](https://github.com/arborx/ArborX) | `master` | Kokkos-native spatial search for cut-cell immersed-boundary geometry queries |
 | [Silo](https://github.com/LLNL/Silo) | 4.12.1 | Multiblock PDB output with PMPIO parallel I/O |
 | [yaml-cpp](https://github.com/jbeder/yaml-cpp) | 0.9.0 | YAML case configuration |
 | [indicators](https://github.com/p-ranav/indicators) | `master` | Terminal progress display |
@@ -116,7 +115,10 @@ and the multiblock Silo plotfiles can be visualized directly with
 
 ## Build
 
-Use the project conda environment and build the external dependencies first:
+Use the project conda environment and build the external dependencies first.
+On an existing checkout, rerun the dependency script once to refresh Cabana's
+generated headers and exported CMake targets. The IBM spatial index is part
+of HeliosK and needs no separate installation.
 
 ```bash
 conda activate hpc
@@ -504,9 +506,8 @@ reference pulse conversion, a 5 ps leading-tail check and 100 ps of peak-intensi
 surface heating. The updated full 40 ns material case has not been run; these
 checks do not establish quantitative ablation or grid convergence. Detailed
 verification is recorded in [laser_validation.md](docs/laser_validation.md).
-The existing NS/laser suite also passed. The broader Euler regression has one
-IBM fixture failure (`block_cells=6` with a stencil requiring at least 8);
-the same failure was reproduced in an isolated, unmodified GitHub baseline.
+The existing NS/laser suite also passed. IBM regression meshes use at least
+eight cells per refinable block axis for the four ghost layers of WENO7.
 
 ## Oscillating drop (2D)
 
