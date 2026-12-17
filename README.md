@@ -134,9 +134,22 @@ cmake --preset release -DHELIOSK_DIM=2
 cmake --build --preset release
 ```
 
-`HELIOSK_MODEL` selects the compiled conservation model. The default `euler`
-build contains no viscous code paths; `navier_stokes` enables the independent
-compressible Navier-Stokes model and runtime `viscosity:` YAML coefficients:
+`HELIOSK_MODEL` selects one solver per build directory. The default is
+`euler` in 3D. Choose a matching dimension and input file for each build.
+
+| `HELIOSK_MODEL` | `HELIOSK_DIM` | Flow and interface | Laser coupling |
+| --- | --- | --- | --- |
+| `euler` | 2, 3 | Compressible inviscid flow | Plasma heating |
+| `navier_stokes` | 2, 3 | Compressible viscous flow | Plasma heating |
+| `two_phase` | 2, 3 | Compressible conservative Level Set | Plasma heating and optional 2D metal surface absorption |
+| `sharp_interface` | 2 | Compressible signed-distance Level Set with Ghost Fluid interface states | Disabled |
+| `ins_vof` | 3 | Incompressible geometric VOF with pressure projection on MPI CPUs | Initial surface pressure impulse |
+
+The [sharp-interface solver](docs/sharp_interface.md) uses geometric area
+fractions for diagnostics. Its fluid interface is distinct from the cut-cell
+IBM used for fixed solid boundaries.
+
+For a 2D Navier-Stokes case with runtime viscosity coefficients, use
 
 ```bash
 cmake -S . -B build/ns2d -G Ninja -DCMAKE_BUILD_TYPE=Release \
