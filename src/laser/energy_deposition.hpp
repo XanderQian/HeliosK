@@ -64,11 +64,11 @@ class EnergyDeposition
     //! for strang_midpoint, since explicit Euler would spoil Strang accuracy.
     void deposit( field_type& state, const mesh_type& mesh,
                   const EOSParams& params, Scalar time, Scalar dt, int step,
-                  const std::function<void( field_type& )>& synchronize );
-    //! Private source state for a trial hydrodynamic step. Its diagnostics
-    //! and path records remain unpublished until the full step succeeds.
-    std::unique_ptr<EnergyDeposition> trialSource() const;
-    void acceptStep( const mesh_type& mesh, int step, Scalar time, Scalar dt );
+                  const std::function<void( field_type& )>& synchronize,
+                  bool defer_output = false );
+    //! Write deferred ray paths and the power summary after the coupled step.
+    void writeDiagnostics( const mesh_type& mesh, int step, Scalar time,
+                           Scalar dt );
     Scalar limitDt( const field_type& state, const mesh_type& mesh, Scalar time,
                     Scalar proposed ) const;
     void markRefinement( const mesh_type& mesh,
@@ -89,7 +89,6 @@ class EnergyDeposition
         std::vector<PathPoint> paths;
     };
     std::vector<RaySample> _ray_samples;
-    bool _defer_output = false;
     bool _summary_started = false;
     int _sample_step = 0;
 

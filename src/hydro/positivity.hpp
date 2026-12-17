@@ -20,7 +20,7 @@ namespace hydro
 inline constexpr Scalar density_min = 1.0e-13;
 inline constexpr Scalar pressure_min = 1.0e-13;
 
-//! Only recoverable, collectively diagnosed failures may restart the step.
+//! An invalid state or unresolved source terminates the current evolution.
 struct InadmissibleStep : std::runtime_error
 {
     using std::runtime_error::runtime_error;

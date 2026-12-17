@@ -361,33 +361,34 @@ TEST_CASE( "Oblique rays turn at the analytical critical-density fraction",
     }
 }
 
-TEST_CASE( "Discarded laser trial leaves no records or published power",
+TEST_CASE( "Laser diagnostics wait for the complete coupled step",
            "[laser][mpi][positivity]" )
 {
     test::OpticalDomain d( 0.2 );
     const int rank = d.mesh.globalGrid()->commRank();
     const std::string path = "output/positivity_test/accepted.csv";
     d.config.summary_csv = path;
+    d.config.write_ray_paths_every = 1;
+    const auto rays =
+        std::filesystem::path( path ).parent_path() /
+        ( "laser_paths_step_1_rank_" + std::to_string( rank ) + ".csv" );
+    std::filesystem::remove( rays );
     if ( rank == 0 )
         std::filesystem::remove( path );
     MPI_Barrier( MPI_COMM_WORLD );
     laser::EnergyDeposition laser( d.config );
     laser.refresh( d.state, d.mesh, d.params );
-    auto trial = laser.trialSource();
-    auto state = test::OpticalDomain::Field( "trial", d.mesh.localGrid() );
-    Kokkos::deep_copy( state.view(), d.state.view() );
     const Scalar dt = 1.0e-12;
-    trial->deposit( state, d.mesh, d.params, 0, dt, 1,
-                    []( test::OpticalDomain::Field& f ) { f.fillGhosts(); } );
-    CHECK( laser.lastAudit().deposited == 0 );
-    CHECK( trial->lastAudit().deposited > 0 );
+    laser.deposit(
+        d.state, d.mesh, d.params, 0, dt, 1,
+        []( test::OpticalDomain::Field& f ) { f.fillGhosts(); },
+        /*defer_output=*/true );
+    CHECK( laser.lastAudit().deposited > 0 );
+    CHECK_FALSE( std::filesystem::exists( rays ) );
     if ( rank == 0 )
         CHECK_FALSE( std::filesystem::exists( path ) );
-    trial.reset();
-    trial = laser.trialSource();
-    trial->deposit( d.state, d.mesh, d.params, 0, dt, 1,
-                    []( test::OpticalDomain::Field& f ) { f.fillGhosts(); } );
-    trial->acceptStep( d.mesh, 1, 0, dt );
+    laser.writeDiagnostics( d.mesh, 1, 0, dt );
+    CHECK( std::filesystem::exists( rays ) );
     if ( rank == 0 )
     {
         std::ifstream file( path );

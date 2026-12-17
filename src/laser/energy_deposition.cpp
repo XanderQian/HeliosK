@@ -895,10 +895,11 @@ Scalar EnergyDeposition::limitDt( const field_type& state,
 void EnergyDeposition::deposit(
     field_type& state, const mesh_type& mesh, const EOSParams& params,
     Scalar time, Scalar dt, int step,
-    const std::function<void( field_type& )>& synchronize )
+    const std::function<void( field_type& )>& synchronize, bool defer_output )
 {
     if ( !enabled() )
         return;
+    _ray_samples.clear();
     const int cells = trace_detail::cellsPerBlock( mesh ),
               ng = mesh.haloWidth();
     const auto shape = trace_detail::blockShape( mesh );
@@ -992,7 +993,7 @@ void EnergyDeposition::deposit(
         if ( _config.write_ray_paths_every > 0 &&
              step % _config.write_ray_paths_every == 0 )
         {
-            if ( _defer_output )
+            if ( defer_output )
                 _ray_samples.push_back(
                     { time + elapsed, std::move( _paths ) } );
             else
@@ -1017,27 +1018,12 @@ void EnergyDeposition::deposit(
                       total.cutoff - total.missed ) /
             total.input;
     _source_dt = dt;
-    if ( !_defer_output )
+    if ( !defer_output )
         writeSummary( mesh, step, time + dt, dt );
 }
 
-std::unique_ptr<EnergyDeposition> EnergyDeposition::trialSource() const
-{
-    auto trial = std::make_unique<EnergyDeposition>( _config );
-    trial->_summary_started = _summary_started;
-    trial->_defer_output = true;
-    // Geometry is read-only. trace() reconstructs the plasma and clears
-    // deposited power, so an attempt never writes through the old views.
-    trial->_grid = _grid;
-    trial->_geometry = _geometry;
-    trial->_diagnostics =
-        DiagnosticView( "trial_laser_diagnostics", _diagnostics.extent( 0 ),
-                        _diagnostics.extent( 1 ), num_diagnostics );
-    return trial;
-}
-
-void EnergyDeposition::acceptStep( const mesh_type& mesh, int step, Scalar time,
-                                   Scalar dt )
+void EnergyDeposition::writeDiagnostics( const mesh_type& mesh, int step,
+                                         Scalar time, Scalar dt )
 {
     for ( auto& sample : _ray_samples )
     {
@@ -1045,7 +1031,6 @@ void EnergyDeposition::acceptStep( const mesh_type& mesh, int step, Scalar time,
         writePaths( mesh, step, sample.time );
     }
     _ray_samples.clear();
-    _defer_output = false;
     writeSummary( mesh, step, time + dt, dt );
 }
 

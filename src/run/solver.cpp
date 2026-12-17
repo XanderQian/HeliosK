@@ -41,7 +41,6 @@ Solver::Solver(
     , _ibm_scene( std::move( ibm_scene ) )
     , _mesh( mesh )
     , _state( "conserved_state", _mesh.localGrid() )
-    , _trial( "trial_state", _mesh.localGrid() )
     , _stage( "rk_stage", _mesh.localGrid() )
     , _rhs( "rhs", _mesh.localGrid() )
     , _face_flux( _mesh.localGrid() )
@@ -95,7 +94,6 @@ Solver::Solver( MPI_Comm comm, const io::SimulationInput& input )
              input.amr.effectiveMaxLevel(), input.amr.block_cells,
              input.amr.refine_dim )
     , _state( "conserved_state", _mesh.localGrid() )
-    , _trial( "trial_state", _mesh.localGrid() )
     , _stage( "rk_stage", _mesh.localGrid() )
     , _rhs( "rhs", _mesh.localGrid() )
     , _face_flux( _mesh.localGrid() )
@@ -196,7 +194,6 @@ void Solver::allocateFieldsForMesh( const bool allocate_state )
     auto lg = _mesh.localGrid();
     if ( allocate_state )
         _state = field_type( "conserved_state", lg );
-    _trial = field_type( "trial_state", lg );
     _stage = field_type( "rk_stage", lg );
     _rhs = field_type( "rhs", lg );
     if ( useIbm() )
@@ -658,65 +655,38 @@ void Solver::evolve( const Scalar t_end, const Scalar cfl,
             dt = t_end - _time;
         if ( timed_output && _time + dt > next_output )
             dt = next_output - _time;
-        // Keep all stages, source subcycles and interface reinitialization on
-        // a trial state. Publication and output happen only on acceptance.
-        constexpr int max_retries = 12;
-        for ( int attempt = 0;; ++attempt )
+        if ( !( dt > 0 ) || !std::isfinite( dt ) || _time + dt == _time )
+            throw std::runtime_error(
+                "invalid or unresolvable hydrodynamic time step" );
+
+        stage_number = 0;
+        const bool split =
+            _laser && _laser->config().coupling == "strang_midpoint";
+        step_dt = split ? 0.5 * dt : dt;
+        IntegratorType::advance( rhs_fn, _state, _stage, _rhs, _time, step_dt );
+        if ( _laser )
         {
-            if ( !( dt > 0 ) || !std::isfinite( dt ) || _time + dt == _time )
-                throw std::runtime_error(
-                    "invalid or unresolvable hydrodynamic time step" );
-            stage_number = 0;
-            Kokkos::deep_copy( _trial.view(), _state.view() );
-            std::unique_ptr<laser::EnergyDeposition> source;
-            try
-            {
-                const bool split =
-                    _laser && _laser->config().coupling == "strang_midpoint";
-                step_dt = split ? 0.5 * dt : dt;
-                IntegratorType::advance( rhs_fn, _trial, _stage, _rhs, _time,
-                                         step_dt );
-                if ( _laser )
-                {
-                    validateState( _trial, "pre-deposition", stage_number );
-                    source = _laser->trialSource();
-                    source->deposit( _trial, _mesh, _params, _time, dt,
-                                     _step + 1, [this]( field_type& u )
-                                     { prepareGhosts( u ); } );
-                    validateState( _trial, "laser source", stage_number );
-                    if ( split )
-                        IntegratorType::advance( rhs_fn, _trial, _stage, _rhs,
-                                                 _time + step_dt, step_dt );
-                }
-#ifdef HELIOSK_MODEL_SHARP_INTERFACE
-                if ( _params.reinitialization_interval > 0 &&
-                     ( _step + 1 ) % _params.reinitialization_interval == 0 )
-                    multiphase::sharp::reinitialize(
-                        _trial, _stage, _mesh, _params,
-                        [this]( field_type& u ) { prepareGhosts( u ); } );
-#endif
-                validateState( _trial, "completed step", stage_number );
-            }
-            catch ( const hydro::InadmissibleStep& e )
-            {
-                if ( attempt == max_retries || _time + dt * 0.5 == _time )
-                    throw std::runtime_error(
-                        std::string( "positivity retries exhausted: " ) +
-                        e.what() );
-                dt *= 0.5;
-                ++_rejected_steps;
-                if ( _mesh.globalGrid()->commRank() == 0 && attempt == 0 )
-                    std::cerr << e.what() << ", retry dt=" << dt << '\n';
-                continue;
-            }
-            if ( source )
-            {
-                source->acceptStep( _mesh, _step + 1, _time, dt );
-                _laser = std::move( source );
-            }
-            Kokkos::deep_copy( _state.view(), _trial.view() );
-            break;
+            validateState( _state, "pre-deposition", stage_number );
+            _laser->deposit(
+                _state, _mesh, _params, _time, dt, _step + 1,
+                [this]( field_type& u ) { prepareGhosts( u ); },
+                /*defer_output=*/true );
+            validateState( _state, "laser source", stage_number );
+            if ( split )
+                IntegratorType::advance( rhs_fn, _state, _stage, _rhs,
+                                         _time + step_dt, step_dt );
         }
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+        if ( _params.reinitialization_interval > 0 &&
+             ( _step + 1 ) % _params.reinitialization_interval == 0 )
+            multiphase::sharp::reinitialize( _state, _stage, _mesh, _params,
+                                             [this]( field_type& u )
+                                             { prepareGhosts( u ); } );
+#endif
+        validateState( _state, "completed step", stage_number );
+        if ( _laser )
+            _laser->writeDiagnostics( _mesh, _step + 1, _time, dt );
+
         last_dt = dt;
         _time += dt;
         ++_step;
@@ -771,12 +741,12 @@ void Solver::run()
     evolve( _max_time, _cfl, _output_cfg, _max_steps );
     const auto counts = positivityCounts();
     if ( _mesh.globalGrid()->commRank() == 0 &&
-         ( counts.reconstructions || counts.fluxes || _rejected_steps ) )
+         ( counts.reconstructions || counts.fluxes ) )
         std::cout << "positivity: limited reconstructions="
                   << counts.reconstructions
                   << " limited fluxes=" << counts.fluxes
                   << " inconclusive LF splits=" << counts.inconclusive_splits
-                  << " rejected steps=" << _rejected_steps << '\n';
+                  << '\n';
 }
 
 } // namespace run
