@@ -21,7 +21,7 @@
 #include "ibm/cut_cell_mesh.hpp"
 #include "io/io_config.hpp"
 #include "io/write_policy.hpp"
-#include "laser/energy_deposition.hpp"
+#include "laser/diagnostics.hpp"
 #include "types.hpp"
 
 namespace heliosk

@@ -256,14 +256,21 @@ LaserConfig parseLaserInput( const YAML::Node& root, Scalar eos_gamma )
                  "invalid ray path sampling limits" );
     }
     parseBeams( node, c );
-    for ( const auto& beam : node["beams"] )
-        require( !beam["azimuthal_modes"],
+    for ( std::size_t i = 0; i < c.beams.size(); ++i )
+    {
+        require( !node["beams"][i]["azimuthal_modes"],
                  "azimuthal_modes requires the ins_vof laser coupling" );
+        if ( c.metal_optics.enabled )
+            require(
+                std::abs( c.beams[i].wavelength / c.metal_optics.wavelength -
+                          1.0 ) <= 1.0e-6,
+                "metal optical constants must match every beam wavelength" );
+    }
     return c;
 }
 
 //---------------------------------------------------------------------------//
-void parseBeams( const YAML::Node& node, LaserConfig& c )
+void parseBeams( const YAML::Node& node, LaserSource& c )
 {
     using namespace input_detail;
     require( node && node.IsMap(), "laser must be a mapping" );
@@ -411,14 +418,7 @@ void parseBeams( const YAML::Node& node, LaserConfig& c )
     }
     std::size_t total_rays = 0;
     for ( const auto& beam : c.beams )
-    {
         total_rays += beam.num_rays;
-        if ( c.metal_optics.enabled )
-            require(
-                std::abs( beam.wavelength / c.metal_optics.wavelength - 1.0 ) <=
-                    1.0e-6,
-                "metal optical constants must match every beam wavelength" );
-    }
     require( total_rays <= 10000000, "total beam ray count exceeds 10000000" );
 }
 } // namespace laser

@@ -3,6 +3,7 @@
 
 #include "config.hpp"
 #include "field/field.hpp"
+#include "laser/diagnostics.hpp"
 #include "laser/laser_config.hpp"
 #include "laser/plasma_state.hpp"
 #include "laser/ray.hpp"
@@ -19,12 +20,6 @@ namespace heliosk
 {
 namespace laser
 {
-using DiagnosticView =
-    Kokkos::View<Scalar***, Kokkos::LayoutRight, MemorySpace>;
-inline constexpr int num_diagnostics = 6;
-inline const std::array<std::string, num_diagnostics> diagnostic_names{
-    "laser_depo", "laser_energy_density", "ne", "Te", "ne_over_nc", "Z_eff" };
-
 struct PowerAudit
 {
     Scalar input = 0.0;
