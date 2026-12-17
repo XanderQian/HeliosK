@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/heliosk-logo.svg" alt="HeliosK logo" width="880">
+  <img src="assets/heliosk-logo.png" alt="HeliosK logo" width="288">
 </p>
 
 <h3 align="center">Kokkos-native hydrodynamics with block-based adaptive mesh refinement</h3>
