@@ -1,0 +1,74 @@
+# Driven tin sheet in the translating frame. SI. Exploratory resolution.
+# For the matched control omit azimuthal_modes and impulse_modes.
+mesh:
+  low_corner: [-3.84e-4, -3.84e-4, -1.28e-4]
+  high_corner: [3.84e-4, 3.84e-4, 1.28e-4]
+  num_cells: [48, 48, 16]
+  periodic: [false, false, false]
+amr:
+  enable: true
+  max_level: 5
+  block_cells: [8, 8, 8]
+  regrid_interval: 4
+  # Reserve L4-L5 for local constrictions in this CPU survey.
+  geometry:
+    axis: z
+    interface_level: 2
+    structure_level: 3
+    film_cells: 6
+    rim_cells: 8
+    ligament_cells: 8
+    neck_cells: 10
+    hysteresis: 1.15
+phases:
+  rho_liquid: 7000.0
+  rho_gas: 7.0
+  mu_liquid: 1.8e-3
+  mu_gas: 1.8e-5
+  sigma: 0.54
+droplet:
+  center: [0, 0, 0]
+  radius: 3.35e-5
+  degree: 16
+laser:
+  enabled: true
+  coupling: pressure_impulse
+  surface: sphere
+  latitudes: 64
+  azimuths: 96
+  pulses:
+    - {id: 1, type: gaussian, energy: 7.0e-3, fwhm: 1.0e-8}
+  beams:
+    - id: 1
+      pulse_id: 1
+      wavelength: 1.064e-6
+      grid_type: radial
+      num_rays: 4194304
+      profile: gaussian
+      azimuthal_modes: [{m: 6, amplitude: 0.02, phase: 0.35}]
+      lens_position: [0, 0, -3.0e-4]
+      target_position: [0, 0, 0]
+      lens_semi_axes: [2.5e-4, 2.5e-4]
+      target_semi_axes: [2.5e-4, 2.5e-4]
+      decay_radii: [8.107576e-5, 8.107576e-5]
+ablation:
+  model: empirical
+  absorptance: 0.30
+  reference_intensity: 1.0e13
+  reference_pressure: 1.0e9
+  exponent: 1.0
+  impulse_modes: [{m: 10, amplitude: 0.01, phase: 0.65}]
+time:
+  end: 4.0e-6
+  max_dt: 4.0e-8
+  max_steps: 5000
+  cfl: 0.4
+projection:
+  tolerance: 1.0e-10
+  max_iterations: 1800
+output:
+  directory: tin_instability
+  plot_interval: 20
+  geometry_interval: 4
+  fragments: true
+  fragment_interval: 4
