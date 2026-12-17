@@ -1,3 +1,4 @@
+#include "hydro/positivity.hpp"
 #include "model/two_phase_model.hpp"
 #include "multiphase/level_set.hpp"
 #include "run/cfl.hpp"
@@ -324,3 +325,28 @@ TEST_CASE(
 }
 
 #endif // end HELIOSK_DIM == 2
+
+TEST_CASE( "Face restriction bounds partial mass and compressible volume "
+           "fraction together",
+           "[multiphase][positivity]" )
+{
+    using M = model::TwoPhaseModel;
+    M::Params params{};
+    Scalar p[M::nprim()]{}, u[M::ncons()]{}, f[M::ncons()]{}, v = 0;
+    p[0] = 1;
+    p[M::PIdx::p] = 1;
+    p[M::PIdx::alpha] = 0.5;
+    p[M::PIdx::liquid_mass_fraction] = 0.1;
+    M::primToCons( p, u, params );
+    REQUIRE( hydro::isAdmissibleState<M>( u, params ) );
+    f[M::CIdx::liquid_mass] = 10;
+    f[M::CIdx::alpha] = -100;
+    const auto theta = hydro::limitFlux<M>( u, u, f, v, 0, 0.1, params );
+    CHECK( theta > 0 );
+    CHECK( theta < 1 );
+    CHECK( hydro::admissibleContribution<M>( u, f, 0.1, v, params ) );
+    CHECK( hydro::admissibleContribution<M>( u, f, -0.1, v, params ) );
+    u[M::CIdx::alpha] = 1.01;
+    CHECK( hydro::stateError<M>( u, params ) ==
+           hydro::StateError::Composition );
+}

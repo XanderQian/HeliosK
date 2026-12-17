@@ -1,3 +1,5 @@
+#include "case/mach3_flow.hpp"
+#include "run/solver.hpp"
 #include <array>
 #include <cmath>
 #include <mpi.h>
@@ -285,3 +287,38 @@ TEST_CASE( "ConservativeMixing conserves mass/momentum/energy across small "
                  Catch::Approx( global_w[c] ).margin( 1.0e-13 ) );
     }
 }
+
+#if HELIOSK_DIM == 2
+TEST_CASE( "An impulsive Mach 5 cylinder expansion stays admissible",
+           "[ibm][positivity][mach5]" )
+{
+    using namespace heliosk;
+    const EOSParams params{ 1.4 };
+    std::array<int, 2> shape{ 128, 64 }, block{ 16, 16 };
+    mesh::Mesh<Scalar, Dim> grid(
+        MPI_COMM_WORLD, { -2, -2 }, { 6, 2 }, shape, { false, false },
+        ReconstructorType::requiredNumGhost(), 0, block );
+    auto scene = std::make_shared<ibm::GeometryScene<Dim, MemorySpace>>();
+    ibm::SphereConfig cylinder;
+    cylinder.radius = 0.5;
+    scene->addSphere( cylinder );
+    scene->build();
+    ibm::IbmConfig ibm_cfg;
+    ibm_cfg.enable = true;
+    ibm_cfg.extrapolation_order = ibm::ExtrapolationOrder::Linear;
+    boundary::BoundarySet<ModelType> boundaries;
+    boundaries.types.fill( boundary::Type::ZeroGradient );
+    const Scalar primitive[] = { 1.4, 5.0, 0.0, 1.0 };
+    std::array<Scalar, ModelType::ncons()> inflow{};
+    ModelType::primToCons( primitive, inflow.data(), params );
+    boundaries.setFixedFace( 0, 0, inflow );
+    run::Solver solver( grid, params, boundaries, {}, ibm_cfg, scene );
+    cases::Mach3Flow<ModelType> initial;
+    initial.mach_inf = 5;
+    cases::initializeCase( grid, solver.state(), params, initial );
+    solver.evolve( 0.2, 0.4, {}, 500 );
+    CHECK( solver.time() == Catch::Approx( 0.2 ) );
+    CHECK( solver.stepCount() < 500 );
+    CHECK( solver.computeDt( 0.4 ) > 0 );
+}
+#endif
