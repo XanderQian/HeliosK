@@ -35,8 +35,11 @@ template <int Dir, class ModelType, class ReconstructorType, class RiemannType,
           class CellFieldType, class FaceFieldType>
     requires( model::UsesEulerFlux<ModelType>::value &&
               riemann::RiemannSolver<RiemannType, ModelType> )
-void computeEulerFluxDir( FaceFieldType& flux_field, const CellFieldType& state,
-                          const typename ModelType::Params& params )
+void computeEulerFluxDir(
+    FaceFieldType& flux_field, const CellFieldType& state,
+    const typename ModelType::Params& params,
+    Kokkos::View<unsigned long long*, typename CellFieldType::memory_space>
+        counts = {} )
 {
     constexpr std::size_t NSD = CellFieldType::num_space_dim;
     constexpr int ncons = ModelType::ncons();
@@ -137,8 +140,12 @@ void computeEulerFluxDir( FaceFieldType& flux_field, const CellFieldType& state,
                     ReconstructorType::reconstructFace( sL, sR, PL[m], PR[m] );
                 }
 
-                hydro::limitFaceState<ModelType>( pL_sten[left], PL );
-                hydro::limitFaceState<ModelType>( pR_sten[right], PR );
+                const Scalar theta_l =
+                    hydro::limitFaceState<ModelType>( pL_sten[left], PL );
+                const Scalar theta_r =
+                    hydro::limitFaceState<ModelType>( pR_sten[right], PR );
+                if ( ( theta_l < 1 || theta_r < 1 ) && counts.data() )
+                    Kokkos::atomic_add( &counts( 0 ), 1ULL );
                 RiemannType::solve( params, PL, PR, Dir, flux );
                 for ( int m = 0; m < ncons; ++m )
                     f_view( b, i, j, k, m ) = flux[m];
@@ -189,8 +196,12 @@ void computeEulerFluxDir( FaceFieldType& flux_field, const CellFieldType& state,
                     ReconstructorType::reconstructFace( sL, sR, PL[m], PR[m] );
                 }
 
-                hydro::limitFaceState<ModelType>( pL_sten[left], PL );
-                hydro::limitFaceState<ModelType>( pR_sten[right], PR );
+                const Scalar theta_l =
+                    hydro::limitFaceState<ModelType>( pL_sten[left], PL );
+                const Scalar theta_r =
+                    hydro::limitFaceState<ModelType>( pR_sten[right], PR );
+                if ( ( theta_l < 1 || theta_r < 1 ) && counts.data() )
+                    Kokkos::atomic_add( &counts( 0 ), 1ULL );
                 RiemannType::solve( params, PL, PR, Dir, flux );
                 for ( int m = 0; m < ncons; ++m )
                     f_view( b, i, j, m ) = flux[m];
@@ -211,13 +222,14 @@ void computeEulerFlux( FaceFlux<CellFieldType>& face_flux,
     constexpr std::size_t NSD = CellFieldType::num_space_dim;
 
     computeEulerFluxDir<0, ModelType, ReconstructorType, RiemannType>(
-        face_flux.template flux<0>(), state, params );
+        face_flux.template flux<0>(), state, params, face_flux.limitCounts() );
     computeEulerFluxDir<1, ModelType, ReconstructorType, RiemannType>(
-        face_flux.template flux<1>(), state, params );
+        face_flux.template flux<1>(), state, params, face_flux.limitCounts() );
     if constexpr ( NSD == 3 )
     {
         computeEulerFluxDir<2, ModelType, ReconstructorType, RiemannType>(
-            face_flux.template flux<2>(), state, params );
+            face_flux.template flux<2>(), state, params,
+            face_flux.limitCounts() );
     }
 }
 
@@ -232,6 +244,7 @@ void limitFluxDir( const Field& state, Faces& faces, const Mesh& mesh,
     constexpr int n = M::ncons();
     const auto u = state.view();
     const auto f = faces.template flux<Dir>().view();
+    const auto counts = faces.limitCounts();
     const auto inv_dx =
         mesh.template blockInvCellSizes<typename Field::memory_space>();
     const auto shape = mesh.blockCells();
@@ -279,10 +292,16 @@ void limitFluxDir( const Field& state, Faces& faces, const Mesh& mesh,
             if constexpr ( requires { M::has_sharp_interface; } )
             {
                 const int g = M::CIdx::gas;
-                const Scalar liquid = hydro::limitFlux<typename M::Phase>(
-                    l, r, flux, velocity, Dir, beta, params.liquid );
-                const Scalar gas = hydro::limitFlux<typename M::Phase>(
-                    l + g, r + g, flux + g, velocity, Dir, beta, params.gas );
+                const Scalar liquid =
+                    l[M::CIdx::phi] < 0 && r[M::CIdx::phi] < 0
+                        ? 1
+                        : hydro::limitFlux<typename M::Phase>(
+                              l, r, flux, velocity, Dir, beta, params.liquid );
+                const Scalar gas = l[M::CIdx::phi] >= 0 && r[M::CIdx::phi] >= 0
+                                       ? 1
+                                       : hydro::limitFlux<typename M::Phase>(
+                                             l + g, r + g, flux + g, velocity,
+                                             Dir, beta, params.gas );
                 theta = Kokkos::min( liquid, gas );
             }
             else
@@ -292,6 +311,9 @@ void limitFluxDir( const Field& state, Faces& faces, const Mesh& mesh,
             }
             if ( theta == 1 )
                 return;
+            Kokkos::atomic_add( &counts( 1 ), 1ULL );
+            if ( theta < 0 )
+                Kokkos::atomic_add( &counts( 2 ), 1ULL );
             for ( int c = 0; c < n; ++c )
             {
                 if constexpr ( nsd == 3 )

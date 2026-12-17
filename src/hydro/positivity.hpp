@@ -115,22 +115,27 @@ KOKKOS_INLINE_FUNCTION Scalar limitFaceState( const Scalar* center,
 template <class M>
 KOKKOS_INLINE_FUNCTION bool
 admissibleContribution( const Scalar* u, const Scalar* f, Scalar weight,
-                        Scalar speed, const typename M::Params& params )
+                        Scalar speed, const typename M::Params& params,
+                        const Scalar* reference, Scalar local_velocity )
 {
     Scalar trial[M::ncons()];
     for ( int c = 0; c < M::ncons(); ++c )
-        trial[c] = u[c] + weight * f[c];
+        trial[c] = u[c] + weight * ( f[c] - reference[c] );
     if constexpr ( requires { M::has_level_set; } )
         trial[M::CIdx::alpha] =
             u[M::CIdx::alpha] +
-            weight * ( f[M::CIdx::alpha] -
-                       M::volumeDilatationCoefficient( u, params ) * speed );
+            weight * ( ( f[M::CIdx::alpha] - reference[M::CIdx::alpha] ) -
+                       M::volumeDilatationCoefficient( u, params ) *
+                           ( speed - local_velocity ) );
     return isAdmissibleState<M>( trial, params );
 }
 
 //! Hu, Adams & Shu (JCP 2013). With weights proportional to 1/dx,
 //! beta = 2 dt sum_d(1/dx_d) makes the unsplit Euler update a convex
-//! combination of the signed face contributions. Use one coefficient for
+//! combination of the signed face contributions. Subtract the cell physical
+//! flux in each direction. It cancels between opposite faces and preserves
+//! uniform high-Mach flow even if beta times the flow speed exceeds one.
+//! Use one coefficient for
 //! both cells, all conserved quantities and the volume transport velocity.
 //! Return a negative value if even the local LF split is inadmissible.
 //! The full update is checked separately after synchronization and sources.
@@ -140,9 +145,6 @@ KOKKOS_INLINE_FUNCTION Scalar limitFlux( const Scalar* left,
                                          Scalar& velocity, int dir, Scalar beta,
                                          const typename M::Params& params )
 {
-    if ( admissibleContribution<M>( left, flux, -beta, velocity, params ) &&
-         admissibleContribution<M>( right, flux, beta, velocity, params ) )
-        return 1;
     constexpr int n = M::ncons();
     Scalar pl[M::nprim()], pr[M::nprim()], fl[n], fr[n], low[n];
     M::consToPrim( left, pl, params );
@@ -150,6 +152,11 @@ KOKKOS_INLINE_FUNCTION Scalar limitFlux( const Scalar* left,
     M::fluxFromPrim( pl, dir, fl, params );
     M::fluxFromPrim( pr, dir, fr, params );
     const Scalar vl = pl[M::PIdx::u + dir], vr = pr[M::PIdx::u + dir];
+    if ( admissibleContribution<M>( left, flux, -beta, velocity, params, fl,
+                                    vl ) &&
+         admissibleContribution<M>( right, flux, beta, velocity, params, fr,
+                                    vr ) )
+        return 1;
     Scalar al = Adiabatic<M>::evaluate( pl, params );
     Scalar ar = Adiabatic<M>::evaluate( pr, params );
     if constexpr ( requires { M::frozenSoundSpeedSquared( pl, params ); } )
@@ -169,8 +176,8 @@ KOKKOS_INLINE_FUNCTION Scalar limitFlux( const Scalar* left,
         finite = finite && Kokkos::isfinite( flux[c] );
     }
     const bool safe =
-        admissibleContribution<M>( left, low, -beta, v0, params ) &&
-        admissibleContribution<M>( right, low, beta, v0, params );
+        admissibleContribution<M>( left, low, -beta, v0, params, fl, vl ) &&
+        admissibleContribution<M>( right, low, beta, v0, params, fr, vr );
     Scalar lower = 0, upper = 1;
     if ( safe && finite )
     {
@@ -183,8 +190,10 @@ KOKKOS_INLINE_FUNCTION Scalar limitFlux( const Scalar* left,
             for ( int c = 0; c < n; ++c )
                 trial[c] = ( 1 - t ) * low[c] + t * flux[c];
             const Scalar v = ( 1 - t ) * v0 + t * velocity;
-            if ( admissibleContribution<M>( left, trial, -beta, v, params ) &&
-                 admissibleContribution<M>( right, trial, beta, v, params ) )
+            if ( admissibleContribution<M>( left, trial, -beta, v, params, fl,
+                                            vl ) &&
+                 admissibleContribution<M>( right, trial, beta, v, params, fr,
+                                            vr ) )
                 lower = t;
             else
                 upper = t;

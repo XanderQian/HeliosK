@@ -45,7 +45,7 @@ TEST_CASE( "Positive Mach 5 wake stencils can undershoot at the face",
         CHECK( face[c] == center[c] );
 }
 
-TEST_CASE( "Shared flux limits pressure and density without changing their sum",
+TEST_CASE( "Shared flux limits pressure and density on both sides",
            "[hydro][positivity]" )
 {
     Gas::Params params{ 1.4 };
@@ -54,6 +54,8 @@ TEST_CASE( "Shared flux limits pressure and density without changing their sum",
     u[Gas::CIdx::E] = 2.5;
     Scalar velocity = 0;
     Scalar flux[Gas::ncons()]{};
+    Scalar reference[Gas::ncons()];
+    Gas::fluxFromCons( u, 0, reference, params );
     flux[1] = 1;
     CHECK( hydro::limitFlux<Gas>( u, u, flux, velocity, 0, 0.1, params ) == 1 );
     for ( int m : { 0, 1, static_cast<int>( Gas::CIdx::E ) } )
@@ -66,9 +68,9 @@ TEST_CASE( "Shared flux limits pressure and density without changing their sum",
         CHECK( theta > 0 );
         CHECK( theta < 1 );
         CHECK( hydro::admissibleContribution<Gas>( u, flux, -0.1, velocity,
-                                                   params ) );
+                                                   params, reference, 0 ) );
         CHECK( hydro::admissibleContribution<Gas>( u, flux, 0.1, velocity,
-                                                   params ) );
+                                                   params, reference, 0 ) );
     }
     flux[0] = std::numeric_limits<Scalar>::infinity();
     CHECK( hydro::limitFlux<Gas>( u, u, flux, velocity, 0, 0.1, params ) == 0 );
@@ -88,9 +90,30 @@ TEST_CASE( "Heat flux limiting preserves positive thermal energy",
     Scalar u[NS::ncons()]{}, f[NS::ncons()]{}, v = 0;
     u[0] = 1;
     u[NS::CIdx::E] = 2.5;
+    Scalar reference[NS::ncons()];
+    NS::fluxFromCons( u, 0, reference, params );
     f[NS::CIdx::E] = -500;
     const auto theta = hydro::limitFlux<NS>( u, u, f, v, 0, 0.1, params );
     CHECK( theta > 0 );
     CHECK( theta < 1 );
-    CHECK( hydro::admissibleContribution<NS>( u, f, 0.1, v, params ) );
+    CHECK( hydro::admissibleContribution<NS>( u, f, 0.1, v, params, reference,
+                                              0 ) );
+}
+
+TEST_CASE( "Fast uniform flow and small flux perturbations retain high order",
+           "[hydro][positivity]" )
+{
+    Gas::Params params{ 1.4 };
+    Scalar p[Gas::nprim()]{}, u[Gas::ncons()], f[Gas::ncons()];
+    p[0] = 1.4;
+    p[1] = 5;
+    p[Gas::PIdx::p] = 1;
+    Gas::primToCons( p, u, params );
+    Gas::fluxFromPrim( p, 0, f, params );
+    f[0] += 1.0e-6;
+    Scalar velocity = 5;
+    const Scalar original = f[0];
+    CHECK( hydro::limitFlux<Gas>( u, u, f, velocity, 0, 1.6 / 7, params ) ==
+           1 );
+    CHECK( f[0] == original );
 }

@@ -201,7 +201,9 @@ void Solver::allocateFieldsForMesh( const bool allocate_state )
     _rhs = field_type( "rhs", lg );
     if ( useIbm() )
         _tentative_state = field_type( "tentative_conserved_state", lg );
+    const auto counts = _face_flux.limitCounts();
     _face_flux = face_flux_type( lg );
+    Kokkos::deep_copy( _face_flux.limitCounts(), counts );
 }
 
 //---------------------------------------------------------------------------//
@@ -214,7 +216,7 @@ void Solver::rebuildCutCells()
     }
 }
 
-namespace
+namespace solid_cells
 {
 
 template <std::size_t NSD, int NCons, class ViewType, class CutMeshType>
@@ -305,7 +307,7 @@ void sanitizeSolidCellsImpl( ViewType u_view, const CutMeshType& cut_mesh,
     }
 }
 
-} // namespace
+} // namespace solid_cells
 
 //---------------------------------------------------------------------------//
 void Solver::sanitizeSolidCells( field_type& u ) const
@@ -324,11 +326,10 @@ void Solver::sanitizeSolidCells( field_type& u ) const
     for ( int m = 0; m < ncons; ++m )
         C_ref[m] = C_ref_raw[m];
 
-    sanitizeSolidCellsImpl<Dim, ncons>( u.view(), *_cut_mesh, _mesh.haloWidth(),
-                                        _mesh.blockCells(), C_ref );
+    solid_cells::sanitizeSolidCellsImpl<Dim, ncons>(
+        u.view(), *_cut_mesh, _mesh.haloWidth(), _mesh.blockCells(), C_ref );
 }
 
-//---------------------------------------------------------------------------//
 //---------------------------------------------------------------------------//
 //! A collective acceptance decision is essential before the next halo
 //! exchange. Only a failing rank copies one cell out of device memory.
@@ -370,9 +371,9 @@ void Solver::validateState( const field_type& state, const char* operation,
         }
         for ( int c = 0; c < n; ++c )
         {
-            q[c] = ibm::impl::component( u, b, i, j, k, c );
+            q[c] = field::component( u, b, i, j, k, c );
             if ( dt != 0 )
-                q[c] += dt * ibm::impl::component( r, b, i, j, k, c );
+                q[c] += dt * field::component( r, b, i, j, k, c );
         }
         return true;
     };
@@ -754,7 +755,29 @@ void Solver::evolve( const Scalar t_end, const Scalar cfl,
 }
 
 //---------------------------------------------------------------------------//
-void Solver::run() { evolve( _max_time, _cfl, _output_cfg, _max_steps ); }
+Solver::PositivityCounts Solver::positivityCounts() const
+{
+    const auto local = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), _face_flux.limitCounts() );
+    unsigned long long global[3]{};
+    MPI_Allreduce( local.data(), global, 3, MPI_UNSIGNED_LONG_LONG, MPI_SUM,
+                   _mesh.globalGrid()->comm() );
+    return { global[0], global[1], global[2] };
+}
+
+//---------------------------------------------------------------------------//
+void Solver::run()
+{
+    evolve( _max_time, _cfl, _output_cfg, _max_steps );
+    const auto counts = positivityCounts();
+    if ( _mesh.globalGrid()->commRank() == 0 &&
+         ( counts.reconstructions || counts.fluxes || _rejected_steps ) )
+        std::cout << "positivity: limited reconstructions="
+                  << counts.reconstructions
+                  << " limited fluxes=" << counts.fluxes
+                  << " inconclusive LF splits=" << counts.inconclusive_splits
+                  << " rejected steps=" << _rejected_steps << '\n';
+}
 
 } // namespace run
 } // namespace heliosk

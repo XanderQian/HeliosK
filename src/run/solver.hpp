@@ -87,6 +87,15 @@ class Solver
     //! Failed attempts since construction. Only accepted steps advance time.
     int rejectedSteps() const { return _rejected_steps; }
 
+    struct PositivityCounts
+    {
+        unsigned long long reconstructions;
+        unsigned long long fluxes;
+        unsigned long long inconclusive_splits;
+    };
+    //! Collective sum of face evaluations, including rejected attempts.
+    PositivityCounts positivityCounts() const;
+
     //! Synchronize sibling/cross-rank ghosts and physical boundaries on u.
     void prepareGhosts( field_type& u ) const;
 

@@ -3,6 +3,7 @@
 
 #include <Kokkos_Core.hpp>
 
+#include "field/field.hpp"
 #include "ibm/cut_cell_mesh.hpp"
 #include "model/euler_model.hpp"
 #include "types.hpp"
@@ -184,15 +185,6 @@ KOKKOS_INLINE_FUNCTION Scalar fluidVolume( const View& v, int cb, int i, int j,
         return v( cb, i, j );
 }
 
-template <class View>
-KOKKOS_INLINE_FUNCTION typename View::reference_type
-component( const View& v, int b, int i, int j, int k, int c )
-{
-    if constexpr ( View::rank == 5 )
-        return v( b, i, j, k, c );
-    else
-        return v( b, i, j, c );
-}
 } // namespace impl
 
 //---------------------------------------------------------------------------//
@@ -251,18 +243,18 @@ void applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
                     b, cb, i, j, k, ng, bc, alpha, normals, aperture, physical,
                     mix_threshold, targets, xi, count );
             for ( int c = 0; c < ncons; ++c )
-                impl::component( r, b, i, j, k, c ) = 0;
+                field::component( r, b, i, j, k, c ) = 0;
             for ( int t = 0; t < count; ++t )
             {
                 int axes = 0;
                 for ( int d = 0; d < dim; ++d )
                 {
-                    impl::component( r, b, i, j, k, d ) +=
+                    field::component( r, b, i, j, k, d ) +=
                         xi[t] * targets[t][d];
                     axes += targets[t][d] != 0;
                 }
                 if ( axes > 1 )
-                    impl::component( r, b, i, j, k, dim ) = 1;
+                    field::component( r, b, i, j, k, dim ) = 1;
             }
         } );
     // All ranks participate, even those without cut blocks.
@@ -279,7 +271,7 @@ void applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
                 return;
             Scalar total[ncons];
             for ( int c = 0; c < ncons; ++c )
-                total[c] = impl::component( w, b, i, j, k, c );
+                total[c] = field::component( w, b, i, j, k, c );
             for ( int dz = dim == 3 ? -1 : 0; dz <= ( dim == 3 ? 1 : 0 ); ++dz )
                 for ( int dy = -1; dy <= 1; ++dy )
                     for ( int dx = -1; dx <= 1; ++dx )
@@ -300,13 +292,13 @@ void applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
                         if ( a <= 0 || a >= mix_threshold )
                             continue;
                         const bool diagonal =
-                            impl::component( r, b, x, y, z, dim ) != 0;
+                            field::component( r, b, x, y, z, dim ) != 0;
                         int axes = 0;
                         Scalar fraction = 0;
                         for ( int d = 0; d < dim; ++d )
                         {
                             const Scalar weight =
-                                impl::component( r, b, x, y, z, d );
+                                field::component( r, b, x, y, z, d );
                             if ( diagonal && weight != -shift[d] )
                             {
                                 fraction = 0;
@@ -323,10 +315,10 @@ void applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
                         volume += fraction * a;
                         for ( int c = 0; c < ncons; ++c )
                             total[c] +=
-                                fraction * impl::component( w, b, x, y, z, c );
+                                fraction * field::component( w, b, x, y, z, c );
                     }
             for ( int c = 0; c < ncons; ++c )
-                impl::component( w, b, i, j, k, c ) = total[c] / volume;
+                field::component( w, b, i, j, k, c ) = total[c] / volume;
         } );
     tentative_w.fillGhosts();
 
@@ -349,16 +341,16 @@ void applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
                 Scalar mixed = 0;
                 if ( count == 0 )
                 {
-                    mixed = impl::component( w, b, i, j, k, c );
+                    mixed = field::component( w, b, i, j, k, c );
                     if ( a < mix_threshold )
                         mixed /= a;
                 }
                 for ( int t = 0; t < count; ++t )
-                    mixed += xi[t] * impl::component( w, b, i + targets[t][0],
-                                                      j + targets[t][1],
-                                                      k + targets[t][2], c );
-                impl::component( r, b, i, j, k, c ) =
-                    ( mixed - impl::component( u, b, i, j, k, c ) ) / dt;
+                    mixed += xi[t] * field::component( w, b, i + targets[t][0],
+                                                       j + targets[t][1],
+                                                       k + targets[t][2], c );
+                field::component( r, b, i, j, k, c ) =
+                    ( mixed - field::component( u, b, i, j, k, c ) ) / dt;
             }
         } );
 }

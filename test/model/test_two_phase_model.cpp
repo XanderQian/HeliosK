@@ -339,13 +339,17 @@ TEST_CASE( "Face restriction bounds partial mass and compressible volume "
     p[M::PIdx::liquid_mass_fraction] = 0.1;
     M::primToCons( p, u, params );
     REQUIRE( hydro::isAdmissibleState<M>( u, params ) );
+    Scalar reference[M::ncons()];
+    M::fluxFromCons( u, 0, reference, params );
     f[M::CIdx::liquid_mass] = 10;
     f[M::CIdx::alpha] = -100;
     const auto theta = hydro::limitFlux<M>( u, u, f, v, 0, 0.1, params );
     CHECK( theta > 0 );
     CHECK( theta < 1 );
-    CHECK( hydro::admissibleContribution<M>( u, f, 0.1, v, params ) );
-    CHECK( hydro::admissibleContribution<M>( u, f, -0.1, v, params ) );
+    CHECK( hydro::admissibleContribution<M>( u, f, 0.1, v, params, reference,
+                                             0 ) );
+    CHECK( hydro::admissibleContribution<M>( u, f, -0.1, v, params, reference,
+                                             0 ) );
     u[M::CIdx::alpha] = 1.01;
     CHECK( hydro::stateError<M>( u, params ) ==
            hydro::StateError::Composition );

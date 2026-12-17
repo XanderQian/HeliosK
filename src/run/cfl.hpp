@@ -152,7 +152,9 @@ struct HyperbolicCFL
                             inv_dx( b, 0 ), inv_dx( b, 1 ), inv_dx( b, 2 ) };
                         const Scalar r =
                             inverseDt<3>( P, block_inv_dx, params, cfl );
-                        if ( r > max_rate )
+                        if ( !Kokkos::isfinite( r ) )
+                            max_rate = std::numeric_limits<Scalar>::infinity();
+                        else if ( r > max_rate )
                             max_rate = r;
                     },
                     Kokkos::Max<Scalar>( local_max_rate ) );
@@ -180,7 +182,9 @@ struct HyperbolicCFL
                             inv_dx( b, 0 ), inv_dx( b, 1 ) };
                         const Scalar r =
                             inverseDt<2>( P, block_inv_dx, params, cfl );
-                        if ( r > max_rate )
+                        if ( !Kokkos::isfinite( r ) )
+                            max_rate = std::numeric_limits<Scalar>::infinity();
+                        else if ( r > max_rate )
                             max_rate = r;
                     },
                     Kokkos::Max<Scalar>( local_max_rate ) );
@@ -193,6 +197,8 @@ struct HyperbolicCFL
         MPI_Allreduce( &local_max_rate, &global_max_rate, 1, mpi_scalar,
                        MPI_MAX, mesh.globalGrid()->comm() );
 
+        if ( !std::isfinite( global_max_rate ) )
+            throw std::runtime_error( "Nonfinite CFL rate" );
         if ( global_max_rate <= Scalar( 0.0 ) )
         {
             throw std::runtime_error(
@@ -316,7 +322,9 @@ struct ParabolicCFL
                             inv_dx( b, 0 ), inv_dx( b, 1 ), inv_dx( b, 2 ) };
                         const Scalar r =
                             inverseDt<3>( P, block_inv_dx, params );
-                        if ( r > max_rate )
+                        if ( !Kokkos::isfinite( r ) )
+                            max_rate = std::numeric_limits<Scalar>::infinity();
+                        else if ( r > max_rate )
                             max_rate = r;
                     },
                     Kokkos::Max<Scalar>( local_max_rate ) );
@@ -344,7 +352,9 @@ struct ParabolicCFL
                             inv_dx( b, 0 ), inv_dx( b, 1 ) };
                         const Scalar r =
                             inverseDt<2>( P, block_inv_dx, params );
-                        if ( r > max_rate )
+                        if ( !Kokkos::isfinite( r ) )
+                            max_rate = std::numeric_limits<Scalar>::infinity();
+                        else if ( r > max_rate )
                             max_rate = r;
                     },
                     Kokkos::Max<Scalar>( local_max_rate ) );
@@ -357,6 +367,8 @@ struct ParabolicCFL
         MPI_Allreduce( &local_max_rate, &global_max_rate, 1, mpi_scalar,
                        MPI_MAX, mesh.globalGrid()->comm() );
 
+        if ( !std::isfinite( global_max_rate ) )
+            throw std::runtime_error( "Nonfinite CFL rate" );
         if ( global_max_rate <= Scalar( 0.0 ) )
             return std::numeric_limits<Scalar>::max();
 
