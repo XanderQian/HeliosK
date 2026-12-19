@@ -58,7 +58,13 @@ stateError( const Scalar* u, const typename M::Params& params ) noexcept
     for ( int c = 0; c < M::nprim(); ++c )
         if ( !Kokkos::isfinite( p[c] ) )
             return StateError::Nonfinite;
-    if ( p[M::PIdx::p] <= pressure_min )
+    if constexpr ( requires { M::has_level_set; } )
+    {
+        if ( !M::EOSType::admissiblePressure( p[M::PIdx::alpha], p[M::PIdx::p],
+                                              params, pressure_min ) )
+            return StateError::Pressure;
+    }
+    else if ( p[M::PIdx::p] <= pressure_min )
         return StateError::Pressure;
     if constexpr ( requires { M::validPhaseStates( p ); } )
         if ( !M::validPhaseStates( p ) )
@@ -78,8 +84,10 @@ isAdmissibleState( const Scalar* u, const typename M::Params& params ) noexcept
 //! Use the same coefficient for every component. Leave good faces untouched.
 template <class M>
 KOKKOS_INLINE_FUNCTION Scalar limitFaceState( const Scalar* center,
-                                              Scalar* face )
+                                              Scalar* face,
+                                              const typename M::Params& params )
 {
+    using P = typename M::PIdx;
     Scalar theta = 1;
     for ( int c = 0; c < M::nprim(); ++c )
     {
@@ -87,6 +95,31 @@ KOKKOS_INLINE_FUNCTION Scalar limitFaceState( const Scalar* center,
         {
             theta = 0;
             break;
+        }
+        if constexpr ( requires { M::has_level_set; } )
+        {
+            // The mixture pressure bound depends on the limited alpha.
+            if ( c == P::p )
+                continue;
+            if ( c == M::PIdx::alpha || c == M::PIdx::liquid_mass_fraction )
+            {
+                // Roundoff on a pure-phase plateau must not flatten a
+                // smooth pressure or velocity profile.
+                constexpr Scalar tol = 32 * Kokkos::epsilon_v<Scalar>;
+                if ( face[c] < -tol )
+                    theta = Kokkos::min(
+                        theta, center[c] > 0
+                                   ? center[c] / ( center[c] - face[c] )
+                                   : Scalar( 0 ) );
+                else if ( face[c] > 1 + tol )
+                    theta = Kokkos::min(
+                        theta, center[c] < 1
+                                   ? ( 1 - center[c] ) / ( face[c] - center[c] )
+                                   : Scalar( 0 ) );
+                else
+                    face[c] =
+                        Kokkos::clamp( face[c], Scalar( 0 ), Scalar( 1 ) );
+            }
         }
         if ( c == M::PIdx::rho || c == M::PIdx::p )
         {
@@ -98,14 +131,53 @@ KOKKOS_INLINE_FUNCTION Scalar limitFaceState( const Scalar* center,
                                                 : Scalar( 0 ) );
         }
     }
-    if ( theta == 1 && face[M::PIdx::rho] > density_min &&
-         face[M::PIdx::p] > pressure_min )
+    if constexpr ( requires { M::has_level_set; } )
+    {
+        // Interpolate p and alpha together. The pressure offset is a ratio
+        // of affine functions of alpha, so a fixed pressure floor is unsafe.
+        const auto valid = [&]( Scalar t )
+        {
+            const Scalar alpha = Kokkos::clamp( ( 1 - t ) * center[P::alpha] +
+                                                    t * face[P::alpha],
+                                                Scalar( 0 ), Scalar( 1 ) );
+            const Scalar p = ( 1 - t ) * center[P::p] + t * face[P::p];
+            return M::EOSType::admissiblePressure( alpha, p, params,
+                                                   pressure_min );
+        };
+        if ( theta == 1 && face[P::rho] > density_min && valid( 1 ) )
+            return theta;
+        theta *= 1.0 - 1.0e-6;
+        if ( theta > 0 && !valid( theta ) )
+        {
+            Scalar lower = 0, upper = theta;
+            for ( int it = 0; it < 36; ++it )
+            {
+                const Scalar t = 0.5 * ( lower + upper );
+                if ( valid( t ) )
+                    lower = t;
+                else
+                    upper = t;
+            }
+            theta = lower * ( 1.0 - 1.0e-6 );
+            if ( !valid( theta ) )
+                theta = 0;
+        }
+    }
+    else if ( theta == 1 && face[P::rho] > density_min &&
+              face[P::p] > pressure_min )
         return theta;
-    // Keep the result inside the open admissible set in floating point.
-    theta *= 1.0 - 1.0e-6;
+    else
+        theta *= 1.0 - 1.0e-6;
     for ( int c = 0; c < M::nprim(); ++c )
         face[c] = theta == 0 ? center[c]
                              : ( 1 - theta ) * center[c] + theta * face[c];
+    if constexpr ( requires { M::has_level_set; } )
+    {
+        // Cell averages admit roundoff beyond the pure-phase endpoints.
+        // Bound the two face fractions only, never the conserved cell data.
+        for ( int c = M::PIdx::liquid_mass_fraction; c <= M::PIdx::alpha; ++c )
+            face[c] = Kokkos::clamp( face[c], Scalar( 0 ), Scalar( 1 ) );
+    }
     return theta;
 }
 
@@ -122,12 +194,17 @@ admissibleContribution( const Scalar* u, const Scalar* f, Scalar weight,
     for ( int c = 0; c < M::ncons(); ++c )
         trial[c] = u[c] + weight * ( f[c] - reference[c] );
     if constexpr ( requires { M::has_level_set; } )
+    {
         trial[M::CIdx::alpha] =
             u[M::CIdx::alpha] +
             weight * ( ( f[M::CIdx::alpha] - reference[M::CIdx::alpha] ) -
                        M::volumeDilatationCoefficient( u, params ) *
                            ( speed - local_velocity ) );
-    return isAdmissibleState<M>( trial, params );
+        return isAdmissibleState<M>( trial, params ) &&
+               M::validFluxComposition( u, trial );
+    }
+    else
+        return isAdmissibleState<M>( trial, params );
 }
 
 //! Hu, Adams & Shu (JCP 2013). With weights proportional to 1/dx,

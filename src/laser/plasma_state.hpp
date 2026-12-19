@@ -35,6 +35,35 @@ struct PlasmaState
     Scalar effective_charge;
 };
 
+//! Ionization needs a positive temperature for every material with a
+//! nonzero mass and volume. Frozen mixture acoustics alone cannot ensure it.
+template <class Model>
+KOKKOS_INLINE_FUNCTION bool
+admissiblePlasmaState( const Scalar* u, const Scalar* p,
+                       const typename Model::Params& eos )
+{
+    const Scalar rho = u[Model::CIdx::rho];
+    const Scalar pressure = p[Model::PIdx::p];
+    if ( !Kokkos::isfinite( rho ) || rho < 0 || !Kokkos::isfinite( pressure ) )
+        return false;
+    if constexpr ( requires { Model::has_level_set; } )
+    {
+        if ( rho > 0 )
+        {
+            const Scalar alpha = p[Model::PIdx::alpha];
+            const Scalar liquid = u[Model::CIdx::liquid_mass];
+            return Model::validComposition( u ) &&
+                   Model::EOSType::admissiblePressure( alpha, pressure, eos,
+                                                       hydro::pressure_min ) &&
+                   ( alpha <= 0 || liquid <= 0 ||
+                     pressure + eos.liquid.pressure_offset > 0 ) &&
+                   ( alpha >= 1 || liquid >= rho ||
+                     pressure + eos.gas.pressure_offset > 0 );
+        }
+    }
+    return pressure >= 0;
+}
+
 KOKKOS_INLINE_FUNCTION PlasmaState plasmaState( Scalar rho, Scalar pressure,
                                                 const PlasmaConfig& c )
 {
@@ -122,9 +151,11 @@ PlasmaField<typename State::memory_space> buildPlasmaField(
             if ( rho > 0.0 )
                 Model::consToPrim( conserved, prim, eos );
             const Scalar pressure = prim[Model::PIdx::p];
-            if ( !Kokkos::isfinite( rho ) || !Kokkos::isfinite( pressure ) ||
-                 rho < 0.0 || pressure < 0.0 )
+            if ( !admissiblePlasmaState<Model>( conserved, prim, eos ) )
+            {
                 Kokkos::atomic_add( &invalid(), 1 );
+                return;
+            }
             auto s = plasmaState( rho, pressure, material );
             if constexpr ( requires {
                                Model::electronState(
@@ -191,9 +222,7 @@ PlasmaField<typename State::memory_space> buildPlasmaField(
                     if ( rho > 0.0 )
                         Model::consToPrim( conserved, prim, eos );
                     const Scalar pressure = prim[Model::PIdx::p];
-                    if ( !Kokkos::isfinite( rho ) ||
-                         !Kokkos::isfinite( pressure ) || rho < 0.0 ||
-                         pressure < 0.0 )
+                    if ( !admissiblePlasmaState<Model>( conserved, prim, eos ) )
                     {
                         bool owned = true;
                         const int coord[3] = { i, j, k };
@@ -207,6 +236,12 @@ PlasmaField<typename State::memory_space> buildPlasmaField(
                              << ( owned ? " owned" : " halo" ) << " rho=" << rho
                              << " p=" << pressure
                              << " E=" << conserved[Model::CIdx::E];
+                        if constexpr ( requires { Model::has_level_set; } )
+                            text << " alpha=" << prim[Model::PIdx::alpha]
+                                 << " p+p_inf_liquid="
+                                 << pressure + eos.liquid.pressure_offset
+                                 << " p+p_inf_gas="
+                                 << pressure + eos.gas.pressure_offset;
                         detail = text.str();
                     }
                 }

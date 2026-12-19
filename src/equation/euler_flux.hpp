@@ -2,7 +2,6 @@
 #define HELIOSK_EQUATION_EULER_FLUX_HPP
 
 #include <stdexcept>
-#include <utility>
 
 #include <Cabana_Grid.hpp>
 #include <Kokkos_Core.hpp>
@@ -10,6 +9,7 @@
 #include "equation/face_flux.hpp"
 #include "field/field.hpp"
 #include "hydro/positivity.hpp"
+#include "hydro/reconstruction/reconstruction.hpp"
 #include "hydro/riemann/riemann.hpp"
 #include "model/euler_model.hpp"
 #include "types.hpp"
@@ -51,28 +51,12 @@ struct EulerFace
     typename Model::Params params;
     Counts counts;
 
-    // Resolve the offsets at compile time so device code never indexes
-    // std::array and the shared stencil can stay in registers.
-    template <std::size_t... S>
-    static constexpr auto stencil( std::index_sequence<S...> )
-    {
-        constexpr int g = Reconstruction::requiredNumGhost();
-        return Kokkos::Array<int, 2 * sizeof...( S )>{
-            ( g + Reconstruction::offsetsL()[S] )...,
-            ( g + Reconstruction::offsetsR()[S] )... };
-    }
-
-    static constexpr auto stencil_offsets =
-        stencil( std::make_index_sequence<Reconstruction::stencilSize()>{} );
-
     KOKKOS_INLINE_FUNCTION void operator()( int b, int i, int j,
                                             int k = 0 ) const
     {
         constexpr int ncons = Model::ncons();
         constexpr int nprim = Model::nprim();
         constexpr int radius = Reconstruction::requiredNumGhost();
-        constexpr int size = Reconstruction::stencilSize();
-        constexpr auto offsets = stencil_offsets;
         Scalar primitive[2 * radius][nprim];
         for ( int s = 0; s < 2 * radius; ++s )
         {
@@ -85,20 +69,11 @@ struct EulerFace
             Model::consToPrim( q, primitive[s], params );
         }
         Scalar pl[nprim], pr[nprim], flux[ncons];
-        for ( int c = 0; c < nprim; ++c )
-        {
-            Scalar sl[size], sr[size];
-            for ( int s = 0; s < size; ++s )
-            {
-                sl[s] = primitive[offsets[s]][c];
-                sr[s] = primitive[offsets[size + s]][c];
-            }
-            Reconstruction::reconstructFace( sl, sr, pl[c], pr[c] );
-        }
+        hydro::reconstructPrimitives<Reconstruction>( primitive, pl, pr );
         const Scalar theta_l =
-            hydro::limitFaceState<Model>( primitive[radius - 1], pl );
+            hydro::limitFaceState<Model>( primitive[radius - 1], pl, params );
         const Scalar theta_r =
-            hydro::limitFaceState<Model>( primitive[radius], pr );
+            hydro::limitFaceState<Model>( primitive[radius], pr, params );
         if ( ( theta_l < 1 || theta_r < 1 ) && counts.data() )
             Kokkos::atomic_add( &counts( 0 ), 1ULL );
         Riemann::solve( params, pl, pr, Dir, flux );

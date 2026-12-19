@@ -6,6 +6,7 @@
 #include "case/two_phase_droplet.hpp"
 #include "equation/rhs.hpp"
 #include "laser/optics.hpp"
+#include "laser/plasma_state.hpp"
 #include "run/solver.hpp"
 #include <array>
 #include <catch2/catch_approx.hpp>
@@ -15,6 +16,7 @@
 #include <fstream>
 #include <silo.h>
 #include <sstream>
+#include <type_traits>
 #include <unistd.h>
 
 namespace heliosk
@@ -23,6 +25,20 @@ namespace test
 {
 
 #if HELIOSK_DIM == 2
+YAML::Node tinLaserCase()
+{
+    const auto example = std::filesystem::path( __FILE__ )
+                             .parent_path()
+                             .parent_path()
+                             .parent_path() /
+                         "examples/two_phase_laser_2d.yaml";
+    auto root = YAML::LoadFile( example.string() );
+    // A refinable block must accommodate twice the stencil radius.
+    if constexpr ( two_phase_halo_width > 4 )
+        root["amr"]["block_cells"] = std::array<int, 2>{ 16, 16 };
+    return root;
+}
+
 struct MetalSlab
 {
     using ModelType = model::TwoPhaseModel;
@@ -66,6 +82,31 @@ io::SimulationInput twoPhaseInput( int resolution = 16 )
     return input;
 }
 
+//! Equal intrinsic densities give Y=alpha and an exactly linear contact.
+struct LinearContact
+{
+    using ModelType = model::TwoPhaseModel;
+    Scalar pressure = 2;
+    KOKKOS_INLINE_FUNCTION void
+    operator()( const Kokkos::Array<Scalar, Dim>&,
+                const Kokkos::Array<Scalar, Dim>& xi, Scalar* u,
+                const ModelType::Params& params ) const noexcept
+    {
+        using M = ModelType;
+        Scalar p[M::nprim()]{};
+        Scalar alpha = 0.25;
+        for ( std::size_t d = 0; d < Dim; ++d )
+        {
+            alpha += 0.1 * xi[d];
+            p[M::PIdx::u + d] = 0.5;
+        }
+        p[M::PIdx::rho] = 1;
+        p[M::PIdx::p] = pressure;
+        p[M::PIdx::alpha] = p[M::PIdx::liquid_mass_fraction] = alpha;
+        M::primToCons( p, u, params );
+    }
+};
+
 struct TwoPhaseMeasures
 {
     Scalar totals[6]{}; // total mass, liquid mass, energy, alpha, alpha*x,
@@ -102,10 +143,7 @@ TwoPhaseMeasures measureTwoPhase( const run::Solver& solver,
                     for ( int n = 0; n < M::ncons(); ++n )
                         c[n] = multiphase::cellAt( u, b, i, j, k, n );
                     M::consToPrim( c, p, solver.params() );
-                    for ( int n = 0; n < M::ncons(); ++n )
-                        if ( !std::isfinite( c[n] ) )
-                            ++local.invalid;
-                    if ( !M::validComposition( c ) || !( p[M::PIdx::p] > 0.0 ) )
+                    if ( !hydro::isAdmissibleState<M>( c, solver.params() ) )
                         ++local.invalid;
                     const Scalar alpha = p[M::PIdx::alpha];
                     const Scalar x = x0( b, 0 ) + ( i - ng + 0.5 ) * dx( b, 0 );
@@ -157,13 +195,65 @@ TwoPhaseMeasures measureTwoPhase( const run::Solver& solver,
 
 using namespace heliosk;
 
+TEST_CASE(
+    "Two-phase RHS reconstructs mass and indicator fluxes across block faces",
+    "[multiphase][mpi][reconstruction]" )
+{
+    using M = ModelType;
+    // Exercise the high-order path even in the default first-order build.
+    using R =
+        std::conditional_t<std::is_same_v<ReconstructorType, hydro::Weno1>,
+                           hydro::Upwind3, ReconstructorType>;
+    auto input = test::twoPhaseInput();
+    input.eos_params.compression_speed = 0;
+    run::Solver solver( MPI_COMM_WORLD, input );
+    const auto& mesh = solver.mesh();
+    cases::initializeCase( mesh, solver.state(), solver.params(),
+                           test::LinearContact{} );
+    solver.prepareStateForRhs( solver.state() );
+    run::Solver::face_flux_type flux( mesh.localGrid() );
+    run::Solver::field_type rhs( "contact_rhs", mesh.localGrid() );
+    equation::computeRHS<M, R, RiemannType>( rhs, solver.state(), flux, mesh,
+                                             solver.params() );
+    const int ng = mesh.haloWidth();
+    const auto x0 = mesh.blockLowCorners<Kokkos::HostSpace>();
+    const auto dx = mesh.blockCellSizes<Kokkos::HostSpace>();
+    auto check = [&]( const auto& field, int dir )
+    {
+        const auto f = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{},
+                                                            field.view() );
+        int local = 0, global = 0;
+        for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+        {
+            // The middle face needs cells on both sides of a block boundary.
+            if ( x0( b, dir ) != 0.5 )
+                continue;
+            Scalar alpha = 0.25;
+            for ( int d = 0; d < static_cast<int>( Dim ); ++d )
+                alpha +=
+                    0.1 * ( x0( b, d ) + ( d == dir ? 0 : 0.5 * dx( b, d ) ) );
+            for ( int c : { M::CIdx::alpha, M::CIdx::liquid_mass } )
+                CHECK( multiphase::cellAt( f, b, ng, ng, ng, c ) ==
+                       Catch::Approx( 0.5 * alpha ).margin( 1e-12 ) );
+            ++local;
+        }
+        MPI_Allreduce( &local, &global, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD );
+        CHECK( global > 0 );
+    };
+    check( flux.flux<0>(), 0 );
+    check( flux.flux<1>(), 1 );
+#if HELIOSK_DIM == 3
+    check( flux.flux<2>(), 2 );
+#endif
+}
+
 TEST_CASE( "Stationary two-material interface preserves pressure and extensive "
            "quantities",
            "[multiphase][mpi][run]" )
 {
     const auto input = test::twoPhaseInput();
     run::Solver solver( MPI_COMM_WORLD, input );
-    CHECK( solver.mesh().haloWidth() >= 2 );
+    CHECK( solver.mesh().haloWidth() == two_phase_halo_width );
     const auto before = test::measureTwoPhase( solver, input );
     solver.run();
     const auto after = test::measureTwoPhase( solver, input );
@@ -174,6 +264,37 @@ TEST_CASE( "Stationary two-material interface preserves pressure and extensive "
         CHECK( after.totals[c] ==
                Catch::Approx( before.totals[c] ).epsilon( 1.0e-11 ) );
     CHECK( solver.time() == Catch::Approx( input.max_time ) );
+}
+
+TEST_CASE( "Frozen SG tension survives SSPRK3 while plasma checks each phase",
+           "[multiphase][mpi][run][laser][positivity]" )
+{
+    auto input = test::twoPhaseInput();
+    input.eos_params.compression_speed = 0;
+    input.two_phase.pressure = -0.25;
+    // Put the entire periodic domain in pure liquid.
+    input.two_phase.radius = 3;
+    run::Solver solver( MPI_COMM_WORLD, input );
+    auto plasma = [&]()
+    {
+        solver.prepareStateForRhs( solver.state() );
+        laser::buildPlasmaField<ModelType>( solver.state(), solver.mesh(),
+                                            solver.params(),
+                                            input.laser.plasma );
+    };
+    CHECK_NOTHROW( plasma() );
+    solver.run();
+    const auto after = test::measureTwoPhase( solver, input );
+    CHECK( solver.time() == Catch::Approx( input.max_time ) );
+    CHECK( after.invalid == 0 );
+    CHECK( after.pressure_error < 1.e-11 );
+
+    // The same pressure supports real frozen waves in this mixture, but
+    // would imply a negative temperature for the ideal gas component.
+    cases::initializeCase( solver.mesh(), solver.state(), solver.params(),
+                           test::LinearContact{ input.two_phase.pressure } );
+    CHECK( test::measureTwoPhase( solver, input ).invalid == 0 );
+    CHECK_THROWS_AS( plasma(), std::runtime_error );
 }
 
 TEST_CASE( "Translating two-material droplet moves its interface and converges",
@@ -235,7 +356,9 @@ TEST_CASE( "Two-material AMR transfers conserve mass and energy with pressure "
            "equilibrium",
            "[multiphase][mpi][amr]" )
 {
-    auto input = test::twoPhaseInput();
+    constexpr int block = two_phase_halo_width > 4 ? 16 : 8;
+    auto input = test::twoPhaseInput( 2 * block );
+    input.amr.block_cells.fill( block );
     input.amr.enabled = true;
     input.amr.max_level = 1;
     input.amr.regrid_interval = 0;
@@ -394,6 +517,34 @@ TEST_CASE( "Two-phase input validates independent materials and rejects "
     const auto input = io::parseInputString( text );
     CHECK( input.eos_params.liquid.gamma == 4.4 );
     CHECK( input.eos_params.gas.gamma == 1.4 );
+    auto fixed = YAML::Load( text );
+    std::array<Scalar, ModelType::nprim()> prim{};
+    using P = ModelType::PIdx;
+    prim[P::rho] = 1000;
+    prim[P::alpha] = prim[P::liquid_mass_fraction] = 1;
+    prim[P::p] = -0.25;
+    fixed["boundary"]["x_lo"] = "fixed_value";
+    fixed["boundary"]["x_lo_prim"] = prim;
+    CHECK_NOTHROW( io::parseInputString( YAML::Dump( fixed ) ) );
+    fixed["multiphase"]["compressible_volume_fraction"] = true;
+    CHECK_THROWS( io::parseInputString( YAML::Dump( fixed ) ) );
+    fixed["multiphase"]["compressible_volume_fraction"] = false;
+    prim[P::alpha] = prim[P::liquid_mass_fraction] = 0;
+    fixed["boundary"]["x_lo_prim"] = prim;
+    CHECK_THROWS( io::parseInputString( YAML::Dump( fixed ) ) );
+    // At this velocity roundoff in E - rho*u^2/2 can hide zero gas pressure.
+    prim[P::rho] = 1.225;
+    prim[P::u] = 105;
+    prim[P::p] = 0;
+    fixed["boundary"]["x_lo_prim"] = prim;
+    CHECK_THROWS( io::parseInputString( YAML::Dump( fixed ) ) );
+    prim[P::alpha] = prim[P::liquid_mass_fraction] = 1;
+    prim[P::rho] = 1000;
+    prim[P::u] = 974;
+    prim[P::p] = -6.e8;
+    fixed["multiphase"]["liquid"]["pressure_offset"] = 6.e8;
+    fixed["boundary"]["x_lo_prim"] = prim;
+    CHECK_THROWS( io::parseInputString( YAML::Dump( fixed ) ) );
     CHECK_THROWS( io::parseInputString( text + "  phase_change: true\n" ) );
     if constexpr ( Dim == 2 )
     {
@@ -500,10 +651,10 @@ TEST_CASE( "Surface tension adds momentum and mechanical work without phase "
     run::Solver solver( MPI_COMM_WORLD, input );
     run::Solver::field_type rhs( "capillary_rhs", solver.mesh().localGrid() );
     run::Solver::face_flux_type flux( solver.mesh().localGrid() );
-    multiphase::computeLevelSetFlux<0>( solver.state(), flux.flux<0>(),
-                                        solver.mesh(), solver.params() );
-    multiphase::computeLevelSetFlux<1>( solver.state(), flux.flux<1>(),
-                                        solver.mesh(), solver.params() );
+    multiphase::computeLevelSetFlux<0, ReconstructorType>(
+        solver.state(), flux.flux<0>(), solver.mesh(), solver.params() );
+    multiphase::computeLevelSetFlux<1, ReconstructorType>(
+        solver.state(), flux.flux<1>(), solver.mesh(), solver.params() );
     flux.synchronize();
     Kokkos::deep_copy( rhs.view(), 0.0 );
     multiphase::addSurfaceTensionRhs( solver.state(), rhs, flux, solver.mesh(),
@@ -594,12 +745,7 @@ TEST_CASE( "Matched capillary flux and force reduce a resting droplet residual",
 TEST_CASE( "Reference laser parameters and a 5 ps two-phase coupling check",
            "[multiphase][surface_tension][laser][mpi][run]" )
 {
-    const auto example = std::filesystem::path( __FILE__ )
-                             .parent_path()
-                             .parent_path()
-                             .parent_path() /
-                         "examples/two_phase_laser_2d.yaml";
-    auto input = io::loadInputFile( example.string() );
+    auto input = io::parseInputString( YAML::Dump( test::tinLaserCase() ) );
     CHECK( input.eos_params.surface_tension == 0.55 );
     CHECK( input.eos_params.liquid.ionization_model ==
            physics::IonizationModel::ThomasFermi );
@@ -728,12 +874,7 @@ TEST_CASE( "An opaque planar interface absorbs Fresnel power in surface cells",
 TEST_CASE( "Reference tin droplet receives laser power on its illuminated side",
            "[multiphase][metal_optics][mpi][laser]" )
 {
-    const auto example = std::filesystem::path( __FILE__ )
-                             .parent_path()
-                             .parent_path()
-                             .parent_path() /
-                         "examples/two_phase_laser_2d.yaml";
-    auto input = io::loadInputFile( example.string() );
+    auto input = io::parseInputString( YAML::Dump( test::tinLaserCase() ) );
     input.laser.enabled = false;
     run::Solver solver( MPI_COMM_WORLD, input );
     input.laser.enabled = true;
@@ -763,7 +904,7 @@ TEST_CASE( "Reference tin droplet receives laser power on its illuminated side",
     MPI_Allreduce( local, global, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );
     CHECK( global[0] == Catch::Approx( audit.deposited ) );
     CHECK( global[1] / global[0] > 0.99 );
-    const auto root = YAML::LoadFile( example.string() );
+    const auto root = test::tinLaserCase();
     auto invalid = YAML::Clone( root );
     invalid["multiphase"]["liquid"]["atomic_number"] = 0;
     CHECK_THROWS( io::parseInputString( YAML::Dump( invalid ) ) );
@@ -778,12 +919,7 @@ TEST_CASE( "Reference tin droplet receives laser power on its illuminated side",
 TEST_CASE( "Liquid tin remains admissible through strong surface heating",
            "[multiphase][metal_optics][mpi][laser][run]" )
 {
-    const auto example = std::filesystem::path( __FILE__ )
-                             .parent_path()
-                             .parent_path()
-                             .parent_path() /
-                         "examples/two_phase_laser_2d.yaml";
-    auto input = io::loadInputFile( example.string() );
+    auto input = io::parseInputString( YAML::Dump( test::tinLaserCase() ) );
     // A short flat peak-intensity exposure exercises the stiff liquid's
     // response, rather than only the weak leading tail of the full pulse.
     input.max_time = 1.0e-10;
@@ -809,12 +945,7 @@ TEST_CASE( "Tin laser pulse completes 40 ns without the 6.7 ns negative "
            "pressure regression",
            "[multiphase][metal_optics][mpi][laser][run][regression]" )
 {
-    const auto example = std::filesystem::path( __FILE__ )
-                             .parent_path()
-                             .parent_path()
-                             .parent_path() /
-                         "examples/two_phase_laser_2d.yaml";
-    auto input = io::loadInputFile( example.string() );
+    auto input = io::parseInputString( YAML::Dump( test::tinLaserCase() ) );
     REQUIRE( input.eos_params.compressible_volume_fraction );
     REQUIRE( input.max_time == Catch::Approx( 4.0e-8 ) );
     // Retain the original compact uniform-grid negative-pressure regression.

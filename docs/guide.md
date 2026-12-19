@@ -165,10 +165,12 @@ quantitative drag.
 
 ## Positivity in compressible runs
 
-The solver checks that fluid states are finite and that density and pressure
-both exceed `1e-13` in the simulation's units. Two-material runs also check
-composition and, for the sharp interface, both phase extensions. These bounds
-are acceptance criteria. The solver never adds mass or energy to meet them.
+The solver requires finite fluid states and density above `1e-13` in the
+simulation's units. The same threshold applies to pressure. The frozen
+`two_phase` model applies it to the [shifted mixture pressure](two_phase.md#pressure-admissibility),
+so a stiffened liquid can sustain tension. Two-material runs also check
+composition and, for the sharp interface, both phase extensions. The solver
+never adds mass or energy to meet these bounds.
 
 The configured reconstruction runs from the first step. A troubled WENO face
 state moves toward its own cell average until it is admissible. The

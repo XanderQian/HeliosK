@@ -33,6 +33,38 @@ OMP_NUM_THREADS=1 mpiexec -np 2 \
 | [Oscillating drop](../examples/oscillating_drop_2d.yaml) | [Capillary period and liquid mass](oscillating_drop.md) |
 | [Tin target](../examples/two_phase_laser_2d.yaml) | Planar laser heating in neutral argon with surface tension and AMR |
 
+## Face reconstruction
+
+`HELIOSK_TWO_PHASE_RECONSTRUCTION` selects the hydro reconstruction at build
+time in both 2D and 3D. The default `Weno1` uses piecewise-constant states.
+To run the droplet with WENO5-Z, reconfigure the build above and rebuild.
+
+```bash
+cmake -S . -B build/two_phase2d -DHELIOSK_TWO_PHASE_RECONSTRUCTION=Weno5Z
+cmake --build build/two_phase2d --parallel 2 --target heliosk heliosk_multiphase_tests
+```
+
+| Ghost layers per side | Supported values |
+| --- | --- |
+| 2 | `Weno1`, `Linear`, `Upwind3`, `Weno3JS`, `Weno3Z`, `Weno3N`, `Weno3FP` |
+| 3 | `Upwind5`, `Weno5JS`, `Weno5Z`, `Weno6CU`, `Weno6CUM1`, `Weno6CUM2`, `Teno5`, `Teno5A`, `Teno6`, `Teno6A` |
+| 4 | `Weno7JS`, `Weno7Z` |
+| 5 | `Weno9JS` |
+
+The solver reserves at least two ghost layers for interface geometry.
+On each refined axis, `amr.block_cells` must divide the root cell count,
+be even and span at least twice the halo width. With `Weno9JS`, change the
+tin target's `block_cells` to `[16, 16]`.
+
+The solver reconstructs density, velocity, pressure, liquid mass fraction
+and `alpha` from the first step. If a face state is inadmissible, a single
+factor contracts all its components towards the adjacent cell state to keep
+density positive, both fractions in [0, 1] and the
+[pressure criterion](#pressure-admissibility) satisfied. HLLC uses the
+resulting states with Roe wave estimates and no low-Mach correction. The
+Kapila response in the HLLC star state uses the upwind face composition
+and pressure. SSPRK3 advances the solution in time.
+
 ## Conservative level set
 
 The state contains total density, momentum, total fluid energy, liquid
@@ -75,9 +107,10 @@ These terms preserve a contact with uniform pressure and velocity.
 Set `compression_speed` in velocity units, or use zero to disable
 regularization. The time step includes its advective and diffusive limits.
 
-The spatial discretization is first order. It uses piecewise-constant states
-with HLLC, Roe wave estimates and no low-Mach correction. SSPRK3 advances
-the solution in time.
+Regularization uses differences between adjacent cell averages. This keeps
+the diffusive flux active when the two reconstructed traces agree. The
+selected reconstruction order applies to convective face states. Interface
+geometry, regularization and AMR transfers retain their own discretizations.
 
 ## Material properties
 
@@ -102,6 +135,46 @@ for both phases. Phase settings take precedence over global plasma settings.
 | `neutral` | None | No free electrons or inverse-bremsstrahlung absorption |
 | `fixed` | `ionization_Z` | Prescribed charge for reference cases |
 
+### Pressure admissibility
+
+With `compressible_volume_fraction: false` (Allaire, the default), write the
+internal energy density as `rho*e = A*p + B`. The frozen sound speed and
+pressure test use the same mixture offset.
+
+```text
+A = alpha/(gamma_liquid-1) + (1-alpha)/(gamma_gas-1)
+B = alpha*gamma_liquid*pinf_liquid/(gamma_liquid-1)
+  + (1-alpha)*gamma_gas*pinf_gas/(gamma_gas-1)
+pinf_mix = B/(A+1)
+rho*c^2 = (1+1/A)*(p+pinf_mix)
+p+pinf_mix > 1e-13
+```
+
+A pure liquid with a 600 MPa offset can sustain negative pressure above
+−600 MPa. A pure ideal gas has zero offset and requires positive pressure.
+The saved field `p` is the physical pressure. With
+`compressible_volume_fraction: true` (Kapila), the solver retains
+`p > 1e-13` because the volume response and Wood sound speed use the
+individual phase bulk moduli.
+
+The same test applies to fixed boundary states, AMR prolongation, capillary
+pressure corrections, flux contributions and SSPRK3 stages. The face limiter
+evaluates pressure and volume fraction at the same point along the segment
+towards the cell average. It recomputes the offset at each trial composition.
+No pressure clipping or time-step retries are used.
+
+The shared flux limiter reserves 64 machine epsilons inside the mass and
+volume fraction tolerances for roundoff when summing the face contributions.
+A fraction already in that margin may stay unchanged or move inward.
+The final cell checks retain the original tolerances of `1e-10` for relative
+partial mass and `1e-12` for volume fraction.
+
+The frozen criterion checks mixture acoustics. Laser ionization also requires
+`p+pinf_i > 0` for every phase with positive mass and volume, since those
+phases supply individual temperatures. A mixed cell can therefore be valid
+for hydrodynamics and fail the laser temperature check. This model does not
+describe cavitation.
+
 ## Surface tension in 2D
 
 On Cartesian meshes, `multiphase.surface_tension` sets a constant coefficient
@@ -118,10 +191,12 @@ so a circle has positive curvature `1/R`.
 
 Momentum receives the continuum surface force
 `sigma*kappa_interface*grad(alpha)`. Its dot product with velocity enters
-the energy equation. The HLLC reconstruction subtracts the capillary
-pressure difference using the same curvature and indicator jump. If this
-would produce nonpositive pressure, the solver retains the original face
-states. At coarse/fine boundaries it area-averages capillary face pressure
+the energy equation. Before interpolation, the solver shifts each stencil
+pressure by `sigma*kappa_face*(alpha_mid-alpha)`, where `alpha_mid` is the
+mean of the two adjacent indicators. This cancels the Laplace jump for
+constant curvature. If either adjacent pressure would fall below the
+admissibility threshold, the stencil keeps its original pressures.
+At coarse/fine boundaries the solver area-averages capillary face pressure
 and `sigma*kappa` alongside the hydrodynamic fluxes. The discrete force uses
 `div(sigma*kappa*alpha_face) - alpha*div(sigma*kappa)` with those synchronized
 faces. Curvature errors can still drive parasitic currents.
@@ -230,7 +305,7 @@ beam and diffraction is neglected.
 The 64 × 64 root grid uses 8 × 8 blocks with `amr.enable: true`,
 `max_level: 1` and `regrid_interval: 20`. Refinement reduces the cell width
 from 0.25 µm to 0.125 µm. When surface tension or metal optics is active,
-blocks intersecting the 0.05–0.95 indicator band, including two ghost layers,
+blocks intersecting the 0.05–0.95 indicator band, including their full halo,
 remain at maximum refinement. Elsewhere, density, pressure and indicator
 estimates drive refinement. Initial refinement resamples the initial data.
 Subsequent regrids transfer conserved states and deposited power.

@@ -397,16 +397,21 @@ SimulationInput parseNode( const YAML::Node& root )
                                 " entries must be finite" );
                         }
                     }
-                    if constexpr ( requires { ModelType::PIdx::rho; } )
-                    {
-                        if ( prim[ModelType::PIdx::rho] <= Scalar( 0.0 ) ||
-                             prim[ModelType::PIdx::p] <= Scalar( 0.0 ) )
-                        {
-                            throw std::runtime_error(
-                                "boundary." + prim_key +
-                                " requires positive density and pressure" );
-                        }
-                    }
+                    // A kinetic-energy round trip can move a marginal
+                    // pressure across the bound. Check both representations.
+                    using P = ModelType::PIdx;
+#ifdef HELIOSK_MODEL_TWO_PHASE
+                    const bool valid_pressure = EOSType::admissiblePressure(
+                        prim[P::alpha], prim[P::p], cfg.eos_params,
+                        hydro::pressure_min );
+#else
+                    const bool valid_pressure =
+                        prim[P::p] > hydro::pressure_min;
+#endif
+                    if ( prim[P::rho] <= hydro::density_min || !valid_pressure )
+                        throw std::runtime_error(
+                            "inadmissible primitive boundary state at " +
+                            prim_key );
                     std::array<Scalar, ModelType::CIdx::ncons> cons{};
                     ModelType::primToCons( prim.data(), cons.data(),
                                            cfg.eos_params );
@@ -699,9 +704,14 @@ SimulationInput parseNode( const YAML::Node& root )
         {
             throw std::runtime_error( "amr.lohner_eps must be positive" );
         }
+#ifdef HELIOSK_MODEL_TWO_PHASE
+        constexpr int halo = two_phase_halo_width;
+#else
+        constexpr int halo = ReconstructorType::requiredNumGhost();
+#endif
         (void)Cabana::Grid::resolveAdaptiveBlockShape<Dim>(
-            cfg.num_cells, ReconstructorType::requiredNumGhost(),
-            cfg.amr.max_level, cfg.amr.block_cells, cfg.amr.refine_dim );
+            cfg.num_cells, halo, cfg.amr.max_level, cfg.amr.block_cells,
+            cfg.amr.refine_dim );
     }
 
     // 8. Optional cut-cell immersed boundary geometry & solver settings.

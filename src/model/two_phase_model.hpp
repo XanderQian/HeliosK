@@ -110,6 +110,31 @@ struct TwoPhaseEOS
     {
         return coefficient( alpha, p ) * pressure + offset( alpha, p );
     }
+
+    //! With rho*e = A*p + B, the frozen mixture has gamma = 1 + 1/A
+    //! and p_inf = B/(A+1). Use the pure-phase limit for roundoff at
+    //! the endpoints, consistent with the bounded face fractions.
+    KOKKOS_INLINE_FUNCTION static Scalar frozenPressureOffset( Scalar alpha,
+                                                               const Params& p )
+    {
+        if ( alpha <= 0 )
+            return p.gas.pressure_offset;
+        if ( alpha >= 1 )
+            return p.liquid.pressure_offset;
+        return offset( alpha, p ) / ( 1.0 + coefficient( alpha, p ) );
+    }
+
+    //! Kapila uses the individual phase bulk moduli in Wood's relation.
+    //! Only the frozen volume model admits tension on the mixture alone.
+    KOKKOS_INLINE_FUNCTION static bool admissiblePressure( Scalar alpha,
+                                                           Scalar pressure,
+                                                           const Params& p,
+                                                           Scalar minimum )
+    {
+        if ( !p.compressible_volume_fraction )
+            pressure += frozenPressureOffset( alpha, p );
+        return Kokkos::isfinite( pressure ) && pressure > minimum;
+    }
 };
 
 class TwoPhaseModel : public Model<TwoPhaseModel, TwoPhaseEOS::Params>
@@ -210,10 +235,11 @@ class TwoPhaseModel : public Model<TwoPhaseModel, TwoPhaseEOS::Params>
     KOKKOS_INLINE_FUNCTION static Scalar
     frozenSoundSpeedSquared( const Scalar* p, const Params& params )
     {
-        const Scalar a = EOSType::coefficient( p[PIdx::alpha], params );
-        return ( ( a + 1.0 ) * p[PIdx::p] +
-                 EOSType::offset( p[PIdx::alpha], params ) ) /
-               ( a * p[PIdx::rho] );
+        const Scalar alpha = p[PIdx::alpha];
+        const Scalar a = EOSType::coefficient( alpha, params );
+        const Scalar shifted =
+            p[PIdx::p] + EOSType::frozenPressureOffset( alpha, params );
+        return ( a + 1.0 ) * shifted / ( a * p[PIdx::rho] );
     }
 
     //! Equilibrium acoustic speed (Wood) when phase volumes can respond to
@@ -237,20 +263,28 @@ class TwoPhaseModel : public Model<TwoPhaseModel, TwoPhaseEOS::Params>
     //! Evaluating this ratio directly avoids subtracting nearly equal alpha
     //! and -K for a stiff liquid mixed with a compressible ambient gas.
     KOKKOS_INLINE_FUNCTION static Scalar
-    volumeDilatationCoefficient( const Scalar* u, const Params& params )
+    volumeDilatationCoefficient( Scalar alpha, Scalar pressure,
+                                 const Params& params )
     {
-        const Scalar alpha = u[CIdx::alpha];
         if ( !params.compressible_volume_fraction )
             return alpha;
-        Scalar p[PIdx::nprim];
-        consToPrim_impl( u, p, params );
         const Scalar liquid_bulk =
-            params.liquid.gamma *
-            ( p[PIdx::p] + params.liquid.pressure_offset );
+            params.liquid.gamma * ( pressure + params.liquid.pressure_offset );
         const Scalar gas_bulk =
-            params.gas.gamma * ( p[PIdx::p] + params.gas.pressure_offset );
+            params.gas.gamma * ( pressure + params.gas.pressure_offset );
         return alpha * gas_bulk /
                ( alpha * gas_bulk + ( 1.0 - alpha ) * liquid_bulk );
+    }
+
+    KOKKOS_INLINE_FUNCTION static Scalar
+    volumeDilatationCoefficient( const Scalar* u, const Params& params )
+    {
+        if ( !params.compressible_volume_fraction )
+            return u[CIdx::alpha];
+        Scalar p[PIdx::nprim];
+        consToPrim_impl( u, p, params );
+        return volumeDilatationCoefficient( p[PIdx::alpha], p[PIdx::p],
+                                            params );
     }
 
     KOKKOS_INLINE_FUNCTION static void fluxFromPrim_impl( const Scalar* p,
@@ -311,6 +345,9 @@ class TwoPhaseModel : public Model<TwoPhaseModel, TwoPhaseEOS::Params>
         z = ne > 0.0 ? charge / ne : 0.0;
     }
 
+    static constexpr Scalar mass_fraction_tolerance = 1.0e-10;
+    static constexpr Scalar volume_fraction_tolerance = 1.0e-12;
+
     KOKKOS_INLINE_FUNCTION static bool validComposition( const Scalar* u )
     {
         const Scalar rho = u[CIdx::rho], mass = u[CIdx::liquid_mass];
@@ -319,10 +356,34 @@ class TwoPhaseModel : public Model<TwoPhaseModel, TwoPhaseEOS::Params>
         // components. Long double-precision integrations accumulate a tiny
         // difference in pure liquid; allow relative roundoff without clipping
         // either conserved quantity or accepting resolved negative phases.
-        const Scalar mass_roundoff = 1.0e-10 * rho;
-        return Kokkos::isfinite( alpha ) && alpha >= -1.0e-12 &&
-               alpha <= 1.0 + 1.0e-12 && Kokkos::isfinite( mass ) &&
+        const Scalar mass_roundoff = mass_fraction_tolerance * rho;
+        constexpr Scalar volume_roundoff = volume_fraction_tolerance;
+        return Kokkos::isfinite( alpha ) && alpha >= -volume_roundoff &&
+               alpha <= 1.0 + volume_roundoff && Kokkos::isfinite( mass ) &&
                mass >= -mass_roundoff && mass - rho <= mass_roundoff;
+    }
+
+    //! Summing the face contributions and subtracting liquid from total
+    //! mass costs a few ulps. Keep a margin inside the cell tolerances.
+    //! A marginal initial fraction may remain unchanged or move inward.
+    KOKKOS_INLINE_FUNCTION static bool
+    validFluxComposition( const Scalar* u, const Scalar* trial )
+    {
+        constexpr Scalar margin = 64 * Kokkos::epsilon_v<Scalar>;
+        constexpr Scalar da = volume_fraction_tolerance - margin;
+        const Scalar a = trial[CIdx::alpha];
+        if ( ( a < -da && a < u[CIdx::alpha] ) ||
+             ( a > 1 + da && a > u[CIdx::alpha] ) )
+            return false;
+
+        const Scalar rho = trial[CIdx::rho], mass = trial[CIdx::liquid_mass];
+        const Scalar dm = ( mass_fraction_tolerance - margin ) * rho;
+        if ( mass < -dm )
+            return mass / rho >= u[CIdx::liquid_mass] / u[CIdx::rho];
+        if ( mass - rho > dm )
+            return ( mass - rho ) / rho <=
+                   ( u[CIdx::liquid_mass] - u[CIdx::rho] ) / u[CIdx::rho];
+        return true;
     }
 
     static std::vector<std::string> primitiveVarNames()

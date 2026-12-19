@@ -12,6 +12,8 @@
 #ifndef HELIOSK_CONFIG_POLICIES_HPP
 #define HELIOSK_CONFIG_POLICIES_HPP
 
+#include <algorithm>
+
 #include <Kokkos_Core.hpp>
 
 #include "types.hpp"
@@ -96,7 +98,10 @@ using RiemannType =
 //! Cell-to-face spatial reconstruction scheme.
 // using ReconstructorType = hydro::Weno5JS;
 // using ReconstructorType = hydro::Weno5Z;
-#if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
+#if defined( HELIOSK_MODEL_TWO_PHASE ) &&                                      \
+    defined( HELIOSK_TWO_PHASE_RECONSTRUCTION )
+using ReconstructorType = hydro::HELIOSK_TWO_PHASE_RECONSTRUCTION;
+#elif defined( HELIOSK_MODEL_TWO_PHASE ) ||                                    \
     defined( HELIOSK_MODEL_SHARP_INTERFACE )
 using ReconstructorType = hydro::Weno1;
 #else
@@ -119,6 +124,12 @@ using ReconstructorType = hydro::Weno7JS;
 // using ReconstructorType = hydro::UpwindLinear<5>;
 // using ReconstructorType = hydro::UpwindLinear<3>;
 // using ReconstructorType = hydro::Linear;
+
+#ifdef HELIOSK_MODEL_TWO_PHASE
+//! Curvature at both cells adjacent to a face requires two ghost layers.
+inline constexpr int two_phase_halo_width =
+    std::max( 2, ReconstructorType::requiredNumGhost() );
+#endif
 
 //! Explicit ODE time integrator.
 using IntegratorType = time_integrator::SSPRK3;
