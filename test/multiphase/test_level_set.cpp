@@ -532,6 +532,19 @@ TEST_CASE( "Two-phase input validates independent materials and rejects "
     prim[P::alpha] = prim[P::liquid_mass_fraction] = 0;
     fixed["boundary"]["x_lo_prim"] = prim;
     CHECK_THROWS( io::parseInputString( YAML::Dump( fixed ) ) );
+    // At this velocity roundoff in E - rho*u^2/2 can hide zero gas pressure.
+    prim[P::rho] = 1.225;
+    prim[P::u] = 105;
+    prim[P::p] = 0;
+    fixed["boundary"]["x_lo_prim"] = prim;
+    CHECK_THROWS( io::parseInputString( YAML::Dump( fixed ) ) );
+    prim[P::alpha] = prim[P::liquid_mass_fraction] = 1;
+    prim[P::rho] = 1000;
+    prim[P::u] = 974;
+    prim[P::p] = -6.e8;
+    fixed["multiphase"]["liquid"]["pressure_offset"] = 6.e8;
+    fixed["boundary"]["x_lo_prim"] = prim;
+    CHECK_THROWS( io::parseInputString( YAML::Dump( fixed ) ) );
     CHECK_THROWS( io::parseInputString( text + "  phase_change: true\n" ) );
     if constexpr ( Dim == 2 )
     {

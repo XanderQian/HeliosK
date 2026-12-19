@@ -397,6 +397,21 @@ SimulationInput parseNode( const YAML::Node& root )
                                 " entries must be finite" );
                         }
                     }
+                    // A kinetic-energy round trip can move a marginal
+                    // pressure across the bound. Check both representations.
+                    using P = ModelType::PIdx;
+#ifdef HELIOSK_MODEL_TWO_PHASE
+                    const bool valid_pressure = EOSType::admissiblePressure(
+                        prim[P::alpha], prim[P::p], cfg.eos_params,
+                        hydro::pressure_min );
+#else
+                    const bool valid_pressure =
+                        prim[P::p] > hydro::pressure_min;
+#endif
+                    if ( prim[P::rho] <= hydro::density_min || !valid_pressure )
+                        throw std::runtime_error(
+                            "inadmissible primitive boundary state at " +
+                            prim_key );
                     std::array<Scalar, ModelType::CIdx::ncons> cons{};
                     ModelType::primToCons( prim.data(), cons.data(),
                                            cfg.eos_params );
