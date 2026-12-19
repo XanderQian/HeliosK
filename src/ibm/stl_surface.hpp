@@ -558,7 +558,7 @@ class StlSurface
                     box.low[d] = boxes_min_max( q, d );
                     box.high[d] = boxes_min_max( q, d + NSD );
                 }
-                if constexpr ( NSD == 2 )
+                if ( NSD == 2 )
                 {
                     box.low[2] = z0 - slab_eps;
                     box.high[2] = z0 + slab_eps;

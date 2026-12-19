@@ -2,6 +2,7 @@
 #define HELIOSK_EQUATION_EULER_FLUX_HPP
 
 #include <stdexcept>
+#include <utility>
 
 #include <Cabana_Grid.hpp>
 #include <Kokkos_Core.hpp>
@@ -30,6 +31,82 @@ namespace equation
 */
 
 //---------------------------------------------------------------------------//
+//! Interior faces use only owned cells along the reconstruction axis.
+enum class FaceRegion
+{
+    All,
+    Interior,
+    Boundary
+};
+
+//! Reuse primitive states shared by the left and right reconstruction.
+//! The offsets still define the order of each side, including asymmetric
+//! schemes. WENO7 needs eight distinct cells for its two seven-point stencils.
+template <int Dir, class Model, class Reconstruction, class Riemann,
+          class State, class Flux, class Counts>
+struct EulerFace
+{
+    State u;
+    Flux f;
+    typename Model::Params params;
+    Counts counts;
+
+    // Resolve the offsets at compile time so device code never indexes
+    // std::array and the shared stencil can stay in registers.
+    template <std::size_t... S>
+    static constexpr auto stencil( std::index_sequence<S...> )
+    {
+        constexpr int g = Reconstruction::requiredNumGhost();
+        return Kokkos::Array<int, 2 * sizeof...( S )>{
+            ( g + Reconstruction::offsetsL()[S] )...,
+            ( g + Reconstruction::offsetsR()[S] )... };
+    }
+
+    static constexpr auto stencil_offsets =
+        stencil( std::make_index_sequence<Reconstruction::stencilSize()>{} );
+
+    KOKKOS_INLINE_FUNCTION void operator()( int b, int i, int j,
+                                            int k = 0 ) const
+    {
+        constexpr int ncons = Model::ncons();
+        constexpr int nprim = Model::nprim();
+        constexpr int radius = Reconstruction::requiredNumGhost();
+        constexpr int size = Reconstruction::stencilSize();
+        constexpr auto offsets = stencil_offsets;
+        Scalar primitive[2 * radius][nprim];
+        for ( int s = 0; s < 2 * radius; ++s )
+        {
+            Scalar q[ncons];
+            for ( int c = 0; c < ncons; ++c )
+                q[c] =
+                    field::component( u, b, i + ( Dir == 0 ? s - radius : 0 ),
+                                      j + ( Dir == 1 ? s - radius : 0 ),
+                                      k + ( Dir == 2 ? s - radius : 0 ), c );
+            Model::consToPrim( q, primitive[s], params );
+        }
+        Scalar pl[nprim], pr[nprim], flux[ncons];
+        for ( int c = 0; c < nprim; ++c )
+        {
+            Scalar sl[size], sr[size];
+            for ( int s = 0; s < size; ++s )
+            {
+                sl[s] = primitive[offsets[s]][c];
+                sr[s] = primitive[offsets[size + s]][c];
+            }
+            Reconstruction::reconstructFace( sl, sr, pl[c], pr[c] );
+        }
+        const Scalar theta_l =
+            hydro::limitFaceState<Model>( primitive[radius - 1], pl );
+        const Scalar theta_r =
+            hydro::limitFaceState<Model>( primitive[radius], pr );
+        if ( ( theta_l < 1 || theta_r < 1 ) && counts.data() )
+            Kokkos::atomic_add( &counts( 0 ), 1ULL );
+        Riemann::solve( params, pl, pr, Dir, flux );
+        for ( int c = 0; c < ncons; ++c )
+            field::component( f, b, i, j, k, c ) = flux[c];
+    }
+};
+
 //! Evaluate numerical fluxes on all faces bounding owned cells along Dir.
 template <int Dir, class ModelType, class ReconstructorType, class RiemannType,
           class CellFieldType, class FaceFieldType>
@@ -39,13 +116,10 @@ void computeEulerFluxDir(
     FaceFieldType& flux_field, const CellFieldType& state,
     const typename ModelType::Params& params,
     Kokkos::View<unsigned long long*, typename CellFieldType::memory_space>
-        counts = {} )
+        counts = {},
+    FaceRegion region = FaceRegion::All )
 {
     constexpr std::size_t NSD = CellFieldType::num_space_dim;
-    constexpr int ncons = ModelType::ncons();
-    constexpr int nprim = ModelType::nprim();
-    constexpr int S = ReconstructorType::stencilSize();
-
     if ( state.layout()->localGrid()->haloCellWidth() <
          ReconstructorType::requiredNumGhost() )
     {
@@ -59,25 +133,6 @@ void computeEulerFluxDir(
     if ( owned_faces.size() == 0 )
         return;
 
-    constexpr auto center = []( auto offsets, int offset )
-    {
-        for ( int s = 0; s < ReconstructorType::stencilSize(); ++s )
-            if ( offsets[s] == offset )
-                return s;
-        return -1;
-    };
-    constexpr int left = center( ReconstructorType::offsetsL(), -1 );
-    constexpr int right = center( ReconstructorType::offsetsR(), 0 );
-    static_assert( left >= 0 && right >= 0 );
-    const auto offL_host = ReconstructorType::offsetsL();
-    const auto offR_host = ReconstructorType::offsetsR();
-    Kokkos::Array<int, S> offL, offR;
-    for ( int s = 0; s < S; ++s )
-    {
-        offL[s] = offL_host[s];
-        offR[s] = offR_host[s];
-    }
-
     Kokkos::Array<long, NSD + 1> fmin, fmax;
     for ( std::size_t d = 0; d < NSD + 1; ++d )
     {
@@ -85,128 +140,37 @@ void computeEulerFluxDir(
         fmax[d] = owned_faces.max( d );
     }
 
-    auto u_view = state.view();
-    auto f_view = flux_field.view();
-
     using exec_space = typename CellFieldType::execution_space;
     using policy_t = Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<NSD + 1>,
                                            Kokkos::IndexType<long>>;
+    const EulerFace<Dir, ModelType, ReconstructorType, RiemannType,
+                    typename CellFieldType::view_type,
+                    typename FaceFieldType::view_type, decltype( counts )>
+        evaluate{ state.view(), flux_field.view(), params, counts };
 
-    if constexpr ( NSD == 3 )
+    // A face at index i reads [i-radius, i+radius). No transverse
+    // ghost cells participate. Narrow blocks may have no interior faces.
+    constexpr int axis = Dir + 1;
+    constexpr int radius = ReconstructorType::requiredNumGhost();
+    const auto lo = fmin[axis], hi = fmax[axis];
+    const auto launch = [&]( long begin, long end )
     {
-        Kokkos::parallel_for(
-            "euler_flux_dir", policy_t( fmin, fmax ),
-            KOKKOS_LAMBDA( const long b, const long i, const long j,
-                           const long k ) {
-                Scalar ctmp[ncons];
-                Scalar ptmp[nprim];
-                Scalar pL_sten[S][nprim];
-                Scalar pR_sten[S][nprim];
-                Scalar sL[S], sR[S];
-                Scalar PL[nprim], PR[nprim];
-                Scalar flux[ncons];
-
-                for ( int s = 0; s < S; ++s )
-                {
-                    const long ic = i + ( Dir == 0 ? offL[s] : 0 );
-                    const long jc = j + ( Dir == 1 ? offL[s] : 0 );
-                    const long kc = k + ( Dir == 2 ? offL[s] : 0 );
-                    for ( int m = 0; m < ncons; ++m )
-                        ctmp[m] = u_view( b, ic, jc, kc, m );
-                    ModelType::consToPrim( ctmp, ptmp, params );
-                    for ( int m = 0; m < nprim; ++m )
-                        pL_sten[s][m] = ptmp[m];
-                }
-
-                for ( int s = 0; s < S; ++s )
-                {
-                    const long ic = i + ( Dir == 0 ? offR[s] : 0 );
-                    const long jc = j + ( Dir == 1 ? offR[s] : 0 );
-                    const long kc = k + ( Dir == 2 ? offR[s] : 0 );
-                    for ( int m = 0; m < ncons; ++m )
-                        ctmp[m] = u_view( b, ic, jc, kc, m );
-                    ModelType::consToPrim( ctmp, ptmp, params );
-                    for ( int m = 0; m < nprim; ++m )
-                        pR_sten[s][m] = ptmp[m];
-                }
-
-                for ( int m = 0; m < nprim; ++m )
-                {
-                    for ( int s = 0; s < S; ++s )
-                    {
-                        sL[s] = pL_sten[s][m];
-                        sR[s] = pR_sten[s][m];
-                    }
-                    ReconstructorType::reconstructFace( sL, sR, PL[m], PR[m] );
-                }
-
-                const Scalar theta_l =
-                    hydro::limitFaceState<ModelType>( pL_sten[left], PL );
-                const Scalar theta_r =
-                    hydro::limitFaceState<ModelType>( pR_sten[right], PR );
-                if ( ( theta_l < 1 || theta_r < 1 ) && counts.data() )
-                    Kokkos::atomic_add( &counts( 0 ), 1ULL );
-                RiemannType::solve( params, PL, PR, Dir, flux );
-                for ( int m = 0; m < ncons; ++m )
-                    f_view( b, i, j, k, m ) = flux[m];
-            } );
+        if ( end <= begin )
+            return;
+        fmin[axis] = begin;
+        fmax[axis] = end;
+        Kokkos::parallel_for( "euler_flux_dir", policy_t( fmin, fmax ),
+                              evaluate );
+    };
+    if ( region == FaceRegion::Interior )
+        launch( lo + radius, hi - radius );
+    else if ( region == FaceRegion::Boundary && hi - lo > 2 * radius )
+    {
+        launch( lo, lo + radius );
+        launch( hi - radius, hi );
     }
     else
-    {
-        Kokkos::parallel_for(
-            "euler_flux_dir", policy_t( fmin, fmax ),
-            KOKKOS_LAMBDA( const long b, const long i, const long j ) {
-                Scalar ctmp[ncons];
-                Scalar ptmp[nprim];
-                Scalar pL_sten[S][nprim];
-                Scalar pR_sten[S][nprim];
-                Scalar sL[S], sR[S];
-                Scalar PL[nprim], PR[nprim];
-                Scalar flux[ncons];
-
-                for ( int s = 0; s < S; ++s )
-                {
-                    const long ic = i + ( Dir == 0 ? offL[s] : 0 );
-                    const long jc = j + ( Dir == 1 ? offL[s] : 0 );
-                    for ( int m = 0; m < ncons; ++m )
-                        ctmp[m] = u_view( b, ic, jc, m );
-                    ModelType::consToPrim( ctmp, ptmp, params );
-                    for ( int m = 0; m < nprim; ++m )
-                        pL_sten[s][m] = ptmp[m];
-                }
-
-                for ( int s = 0; s < S; ++s )
-                {
-                    const long ic = i + ( Dir == 0 ? offR[s] : 0 );
-                    const long jc = j + ( Dir == 1 ? offR[s] : 0 );
-                    for ( int m = 0; m < ncons; ++m )
-                        ctmp[m] = u_view( b, ic, jc, m );
-                    ModelType::consToPrim( ctmp, ptmp, params );
-                    for ( int m = 0; m < nprim; ++m )
-                        pR_sten[s][m] = ptmp[m];
-                }
-
-                for ( int m = 0; m < nprim; ++m )
-                {
-                    for ( int s = 0; s < S; ++s )
-                    {
-                        sL[s] = pL_sten[s][m];
-                        sR[s] = pR_sten[s][m];
-                    }
-                    ReconstructorType::reconstructFace( sL, sR, PL[m], PR[m] );
-                }
-
-                const Scalar theta_l =
-                    hydro::limitFaceState<ModelType>( pL_sten[left], PL );
-                const Scalar theta_r =
-                    hydro::limitFaceState<ModelType>( pR_sten[right], PR );
-                if ( ( theta_l < 1 || theta_r < 1 ) && counts.data() )
-                    Kokkos::atomic_add( &counts( 0 ), 1ULL );
-                RiemannType::solve( params, PL, PR, Dir, flux );
-                for ( int m = 0; m < ncons; ++m )
-                    f_view( b, i, j, m ) = flux[m];
-            } );
-    }
+        launch( lo, hi );
 }
 
 //---------------------------------------------------------------------------//
@@ -217,19 +181,22 @@ template <class ModelType, class ReconstructorType, class RiemannType,
               riemann::RiemannSolver<RiemannType, ModelType> )
 void computeEulerFlux( FaceFlux<CellFieldType>& face_flux,
                        const CellFieldType& state,
-                       const typename ModelType::Params& params )
+                       const typename ModelType::Params& params,
+                       FaceRegion region = FaceRegion::All )
 {
     constexpr std::size_t NSD = CellFieldType::num_space_dim;
 
     computeEulerFluxDir<0, ModelType, ReconstructorType, RiemannType>(
-        face_flux.template flux<0>(), state, params, face_flux.limitCounts() );
+        face_flux.template flux<0>(), state, params, face_flux.limitCounts(),
+        region );
     computeEulerFluxDir<1, ModelType, ReconstructorType, RiemannType>(
-        face_flux.template flux<1>(), state, params, face_flux.limitCounts() );
+        face_flux.template flux<1>(), state, params, face_flux.limitCounts(),
+        region );
     if constexpr ( NSD == 3 )
     {
         computeEulerFluxDir<2, ModelType, ReconstructorType, RiemannType>(
             face_flux.template flux<2>(), state, params,
-            face_flux.limitCounts() );
+            face_flux.limitCounts(), region );
     }
 }
 
@@ -258,6 +225,10 @@ void limitFluxDir( const Field& state, Faces& faces, const Mesh& mesh,
         "limit_compressible_flux",
         Kokkos::RangePolicy<exec>( 0, mesh.numLocalBlocks() * count ),
         KOKKOS_LAMBDA( int index ) {
+            // NVCC requires capture before the first if constexpr.
+            (void)u;
+            (void)f;
+            (void)params;
             const int b = index / count, offset = index % count;
             const int i = ng + offset % nx, j = ng + offset / nx % ny,
                       k = ng + offset / ( nx * ny );

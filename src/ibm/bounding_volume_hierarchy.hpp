@@ -163,13 +163,14 @@ class BoundingVolumeHierarchy
         }
     }
 
-  private:
     struct Node
     {
         box_type box;
         int primitive;
         int end; //!< One past the last node in this subtree.
     };
+
+  private:
     using node_view = Kokkos::View<Node*, MemorySpace>;
     node_view _nodes;
 

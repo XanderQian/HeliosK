@@ -28,6 +28,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -100,27 +101,33 @@ struct DeviceHaloCtx
     int level_nb[17 * 3] = {};
 };
 
+//! A sparse index into the flat cell range. Adjacent lanes read the same
+//! starting patch. Only groups crossing patch boundaries need to advance.
+template <class Space>
+struct DevicePatches
+{
+    static constexpr int group_size = 32;
+    Kokkos::View<DevicePatchTask*, Space> tasks;
+    Kokkos::View<int*, Space> first;
+    long cells = 0;
+
+    KOKKOS_INLINE_FUNCTION const DevicePatchTask& patch( long cell ) const
+    {
+        int i = first( cell / group_size );
+        while ( cell >= tasks( i ).cell_offset + tasks( i ).ncells )
+            ++i;
+        return tasks( i );
+    }
+};
+
 //! Device-resident mirror of one RankExchangePlan plus persistent buffers.
 template <class Scalar, class MemorySpace>
 struct DevicePlan
 {
-    using memory_space = MemorySpace;
-    template <class T>
-    using view_t = Kokkos::View<T*, MemorySpace>;
-
-    view_t<DevicePatchTask> pack_tasks;   //!< local then send, concatenated
-    view_t<DevicePatchTask> unpack_local; //!< local tasks (scratch sourced)
-    view_t<DevicePatchTask> unpack_recv;  //!< recv tasks (recv_buf sourced)
-    view_t<Scalar> local_scratch;
-    view_t<Scalar> send_buf;
-    view_t<Scalar> recv_buf;
-    int num_send_tasks = 0;    //!< send tasks tail count in pack_tasks
-    long total_pack_cells = 0; //!< work items over all pack tasks
-    long total_unpack_local = 0;
-    long total_unpack_recv = 0;
+    DevicePatches<MemorySpace> local, send, recv;
+    Kokkos::View<Scalar*, MemorySpace> send_buf, recv_buf;
     std::size_t send_scalars = 0;
     std::size_t recv_scalars = 0;
-    bool valid = false;
 };
 
 //! Trivially-true admissibility predicate, device-callable by construction.
@@ -171,13 +178,6 @@ devicePackCell( const Impl::DevicePatchTask& t, const int i, const int j,
     const int ncomp = ctx.ncomp;
     const int sb = t.src_gid;
     const int src_lvl = levels( sb );
-    const long base =
-        t.buf_offset +
-        ( ( ( (long)( k - t.dst_lo[2] ) * ( t.dst_hi[1] - t.dst_lo[1] ) +
-              ( j - t.dst_lo[1] ) ) *
-                ( t.dst_hi[0] - t.dst_lo[0] ) +
-            ( i - t.dst_lo[0] ) ) *
-          ncomp );
 
     if ( t.op == 0 ) // SameCopy
     {
@@ -199,12 +199,12 @@ devicePackCell( const Impl::DevicePatchTask& t, const int i, const int j,
         if constexpr ( NSD == 3 )
         {
             for ( int m = 0; m < ncomp; ++m )
-                out[base + m] = u( sb, s[0], s[1], s[2], m );
+                out[m] = u( sb, s[0], s[1], s[2], m );
         }
         else
         {
             for ( int m = 0; m < ncomp; ++m )
-                out[base + m] = u( sb, s[0], s[1], m );
+                out[m] = u( sb, s[0], s[1], m );
         }
         return;
     }
@@ -257,7 +257,7 @@ devicePackCell( const Impl::DevicePatchTask& t, const int i, const int j,
                         acc[m] += u( sb, f0[0] + ox, f0[1] + oy, m );
         }
         for ( int m = 0; m < ncomp; ++m )
-            out[base + m] = acc[m] * inv_nchild;
+            out[m] = acc[m] * inv_nchild;
         return;
     }
 
@@ -294,11 +294,9 @@ devicePackCell( const Impl::DevicePatchTask& t, const int i, const int j,
     // source level (including corners and physical ghosts) has already been
     // filled before this coarse-to-fine pass. Output is relative to the
     // destination cell, not the start of the exchange.
-    if constexpr ( requires {
-                       is_admissible.prolong( u, sb, c, sign, out + base );
-                   } )
+    if constexpr ( requires { is_admissible.prolong( u, sb, c, sign, out ); } )
     {
-        if ( is_admissible.prolong( u, sb, c, sign, out + base ) )
+        if ( is_admissible.prolong( u, sb, c, sign, out ) )
             return;
     }
 
@@ -345,11 +343,10 @@ devicePackCell( const Impl::DevicePatchTask& t, const int i, const int j,
                 }
 
         for ( int m = 0; m < ncomp; ++m )
-            out[base + m] =
-                ok ? ( uc[m] +
-                       Scalar( 0.25 ) * ( sign[0] * gx[m] + sign[1] * gy[m] +
+            out[m] = ok ? ( uc[m] + Scalar( 0.25 ) *
+                                        ( sign[0] * gx[m] + sign[1] * gy[m] +
                                           sign[2] * gz[m] ) )
-                   : uc[m];
+                        : uc[m];
     }
     else
     {
@@ -382,78 +379,81 @@ devicePackCell( const Impl::DevicePatchTask& t, const int i, const int j,
             }
 
         for ( int m = 0; m < ncomp; ++m )
-            out[base + m] =
-                ok ? ( uc[m] +
-                       Scalar( 0.25 ) * ( sign[0] * gx[m] + sign[1] * gy[m] ) )
-                   : uc[m];
+            out[m] = ok ? ( uc[m] + Scalar( 0.25 ) *
+                                        ( sign[0] * gx[m] + sign[1] * gy[m] ) )
+                        : uc[m];
     }
 }
 
 //---------------------------------------------------------------------------//
 //! Flattened pack kernel: one thread per (task, cell), comp loop inside.
-template <std::size_t NSD, class Scalar, class TaskView, class UView,
+//! Pack for a remote rank or write the local ghost cell directly. The
+//! first pass reads only owned cells. Prolongation reads a completed coarser
+//! level, so no two tasks in a pass depend on one another's output.
+template <bool Local, std::size_t NSD, class Scalar, class UView,
           class LevelsView, class Pred>
 struct DevicePackFunctor
 {
-    TaskView tasks;
-    int ntasks = 0;
+    DevicePatches<typename UView::memory_space> patches;
     DeviceHaloCtx ctx;
     LevelsView levels;
     UView u;
-    Scalar* scratch;   //!< local destination buffer
-    Scalar* send;      //!< send destination buffer
-    int num_local = 0; //!< tasks below this index pack into scratch
+    Scalar* send;
     Pred is_admissible;
 
     KOKKOS_INLINE_FUNCTION void operator()( const long w ) const
     {
-        const int ti = deviceFindTask( tasks, ntasks, w );
-        const DevicePatchTask& t = tasks( ti );
-        long c = w - t.cell_offset;
+        const auto& t = patches.patch( w );
+        const int cell = static_cast<int>( w - t.cell_offset );
         const int nx = t.dst_hi[0] - t.dst_lo[0];
         const int ny = t.dst_hi[1] - t.dst_lo[1];
-        const int i = t.dst_lo[0] + static_cast<int>( c % nx );
-        c /= nx;
-        const int j = t.dst_lo[1] + static_cast<int>( c % ny );
-        c /= ny;
-        const int k = ( NSD == 3 ) ? t.dst_lo[2] + static_cast<int>( c ) : 0;
-        Scalar* out = ( ti < num_local ) ? scratch : send;
-        devicePackCell<NSD, Scalar>( t, i, j, k, ctx, levels, u, out,
-                                     is_admissible );
+        const int i = t.dst_lo[0] + cell % nx;
+        const int j = t.dst_lo[1] + cell / nx % ny;
+        const int k = NSD == 3 ? t.dst_lo[2] + cell / nx / ny : 0;
+        if constexpr ( Local )
+        {
+            Scalar value[device_halo_max_comp];
+            devicePackCell<NSD, Scalar>( t, i, j, k, ctx, levels, u, value,
+                                         is_admissible );
+            for ( int m = 0; m < ctx.ncomp; ++m )
+            {
+                if constexpr ( NSD == 3 )
+                    u( t.dst_gid, i, j, k, m ) = value[m];
+                else
+                    u( t.dst_gid, i, j, m ) = value[m];
+            }
+        }
+        else
+            devicePackCell<NSD, Scalar>(
+                t, i, j, k, ctx, levels, u,
+                send + t.buf_offset + static_cast<long>( cell ) * ctx.ncomp,
+                is_admissible );
     }
 };
 
-//! Flattened unpack kernel: writes packed cell data into destination ghosts.
-template <std::size_t NSD, class Scalar, class TaskView, class UView>
+template <std::size_t NSD, class Scalar, class UView>
 struct DeviceUnpackFunctor
 {
-    TaskView tasks;
-    int ntasks = 0;
-    int ncomp = 0;
+    DevicePatches<typename UView::memory_space> patches;
+    int ncomp;
     UView u;
     const Scalar* in;
 
     KOKKOS_INLINE_FUNCTION void operator()( const long w ) const
     {
-        const int ti = deviceFindTask( tasks, ntasks, w );
-        const DevicePatchTask& t = tasks( ti );
-        long c = w - t.cell_offset;
+        const auto& t = patches.patch( w );
+        const int cell = static_cast<int>( w - t.cell_offset );
         const int nx = t.dst_hi[0] - t.dst_lo[0];
         const int ny = t.dst_hi[1] - t.dst_lo[1];
-        const int i = t.dst_lo[0] + static_cast<int>( c % nx );
-        c /= nx;
-        const int j = t.dst_lo[1] + static_cast<int>( c % ny );
-        c /= ny;
-        const int k = ( NSD == 3 ) ? t.dst_lo[2] + static_cast<int>( c ) : 0;
-        const long base = t.buf_offset + ( w - t.cell_offset ) * ncomp;
-        if constexpr ( NSD == 3 )
+        const int i = t.dst_lo[0] + cell % nx;
+        const int j = t.dst_lo[1] + cell / nx % ny;
+        const int k = NSD == 3 ? t.dst_lo[2] + cell / nx / ny : 0;
+        const long base = t.buf_offset + static_cast<long>( cell ) * ncomp;
+        for ( int m = 0; m < ncomp; ++m )
         {
-            for ( int m = 0; m < ncomp; ++m )
+            if constexpr ( NSD == 3 )
                 u( t.dst_gid, i, j, k, m ) = in[base + m];
-        }
-        else
-        {
-            for ( int m = 0; m < ncomp; ++m )
+            else
                 u( t.dst_gid, i, j, m ) = in[base + m];
         }
     }
@@ -1130,11 +1130,15 @@ class AdaptiveHalo
                             default coarse-to-fine interpolation.
       \param fill_level_bc  Callback (int level) invoked right after interior
                             ghosts at that level are ready.
+      \param interior       Optional owned-only computation, called once
+                            while first-phase messages are pending, or never
+                            if this rank has no such messages.
     */
     template <class AdmissiblePred, class LevelBcFn>
-    void exchangeWithBoundaries( ArrayType& array,
-                                 AdmissiblePred&& is_admissible,
-                                 LevelBcFn&& fill_level_bc ) const
+    void
+    exchangeWithBoundaries( ArrayType& array, AdmissiblePred&& is_admissible,
+                            LevelBcFn&& fill_level_bc,
+                            const std::function<void()>& interior = {} ) const
     {
         // Device-resident execution: the full exchange runs as kernel
         // sequences on the array's own memory space with zero bulk
@@ -1144,15 +1148,13 @@ class AdaptiveHalo
         auto dev_view = array.view();
 
         executePlanDevice( _dev_phase1, _phase1_plan, dev_view, is_admissible,
-                           3100 );
-        Kokkos::fence();
+                           3100, interior );
         fill_level_bc( 0 );
 
         for ( int lvl = 1; lvl <= _max_level; ++lvl )
         {
             executePlanDevice( _dev_c2f[lvl], _coarse_to_fine_plans[lvl],
                                dev_view, is_admissible, 3200 + lvl );
-            Kokkos::fence();
             fill_level_bc( lvl );
         }
     }
@@ -1184,138 +1186,73 @@ class AdaptiveHalo
     device_plan_type _dev_phase1;
     std::vector<device_plan_type> _dev_c2f;
 
-    //! Upload one host plan into device-resident tables and buffers.
-    static device_plan_type uploadDevicePlan( const RankExchangePlan& plan,
-                                              const int num_comp )
+    //! Build once per mesh topology. Wire offsets follow the original
+    //! per-peer order, independently of the device work index.
+    static Impl::DevicePatches<device_memory_space>
+    uploadPatches( const std::vector<PatchTask>& tasks )
+    {
+        Impl::DevicePatches<device_memory_space> result;
+        if ( tasks.empty() )
+            return result;
+        result.tasks = device_view<Impl::DevicePatchTask>(
+            Kokkos::view_alloc( Kokkos::WithoutInitializing, "halo_patches" ),
+            tasks.size() );
+        auto host = Kokkos::create_mirror_view( result.tasks );
+        for ( std::size_t i = 0; i < tasks.size(); ++i )
+        {
+            const auto& t = tasks[i];
+            auto& patch = host( i );
+            patch = Impl::DevicePatchTask{};
+            patch.op = static_cast<int>( t.op );
+            patch.src_gid = t.src_gid;
+            patch.dst_gid = t.dst_gid;
+            patch.cell_offset = result.cells;
+            patch.buf_offset = static_cast<long>( t.buf_offset );
+            patch.ncells = 1;
+            for ( std::size_t d = 0; d < num_space_dim; ++d )
+            {
+                patch.delta[d] = t.delta[d];
+                patch.dst_lo[d] = t.dst_lo[d];
+                patch.dst_hi[d] = t.dst_hi[d];
+                patch.coarse_pos[d] = t.coarse_pos[d];
+                patch.ncells *= t.dst_hi[d] - t.dst_lo[d];
+            }
+            result.cells += patch.ncells;
+        }
+        constexpr int span = decltype( result )::group_size;
+        result.first =
+            device_view<int>( Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                                  "halo_first_patch" ),
+                              ( result.cells + span - 1 ) / span );
+        auto first = Kokkos::create_mirror_view( result.first );
+        int index = 0;
+        for ( long cell = 0; cell < result.cells; cell += span )
+        {
+            while ( cell >= host( index ).cell_offset + host( index ).ncells )
+                ++index;
+            first( cell / span ) = index;
+        }
+        Kokkos::deep_copy( result.tasks, host );
+        Kokkos::deep_copy( result.first, first );
+        return result;
+    }
+
+    static device_plan_type uploadDevicePlan( const RankExchangePlan& plan )
     {
         device_plan_type dp;
-        const std::size_t nlocal = plan.local_tasks.size();
-        const std::size_t nsend = plan.send_tasks.size();
-        const std::size_t nrecv = plan.recv_tasks.size();
-
-        // Concatenate local then send into one pack task table.
-        Kokkos::View<Impl::DevicePatchTask*, Kokkos::HostSpace> h_pack(
-            "halo_pack_tasks_host", nlocal + nsend );
-        Kokkos::View<Impl::DevicePatchTask*, Kokkos::HostSpace> h_uloc(
-            "halo_unpack_local_host", nlocal );
-        Kokkos::View<Impl::DevicePatchTask*, Kokkos::HostSpace> h_urecv(
-            "halo_unpack_recv_host", nrecv );
-
-        long cell_prefix = 0;
-        long scratch_scalars = 0;
-        for ( std::size_t idx = 0; idx < nlocal; ++idx )
-        {
-            const auto& t = plan.local_tasks[idx];
-            Impl::DevicePatchTask dt;
-            dt.op = static_cast<int>( t.op );
-            dt.src_gid = t.src_gid;
-            dt.dst_gid = t.dst_gid;
-            int ncells = 1;
-            for ( std::size_t d = 0; d < num_space_dim; ++d )
-            {
-                dt.delta[d] = t.delta[d];
-                dt.dst_lo[d] = t.dst_lo[d];
-                dt.dst_hi[d] = t.dst_hi[d];
-                dt.coarse_pos[d] = t.coarse_pos[d];
-                ncells *= t.dst_hi[d] - t.dst_lo[d];
-            }
-            dt.ncells = ncells;
-            dt.cell_offset = cell_prefix;
-            // Local tasks pack densely into the scratch buffer.
-            dt.buf_offset = scratch_scalars;
-            scratch_scalars += static_cast<long>( t.scalar_count );
-            cell_prefix += ncells;
-            h_pack( idx ) = dt;
-            h_uloc( idx ) = dt;
-        }
-        dp.total_unpack_local = cell_prefix;
-        const long local_cells_end = cell_prefix;
-
-        for ( std::size_t idx = 0; idx < nsend; ++idx )
-        {
-            const auto& t = plan.send_tasks[idx];
-            Impl::DevicePatchTask dt;
-            dt.op = static_cast<int>( t.op );
-            dt.src_gid = t.src_gid;
-            dt.dst_gid = t.dst_gid;
-            int ncells = 1;
-            for ( std::size_t d = 0; d < num_space_dim; ++d )
-            {
-                dt.delta[d] = t.delta[d];
-                dt.dst_lo[d] = t.dst_lo[d];
-                dt.dst_hi[d] = t.dst_hi[d];
-                dt.coarse_pos[d] = t.coarse_pos[d];
-                ncells *= t.dst_hi[d] - t.dst_lo[d];
-            }
-            dt.ncells = ncells;
-            dt.cell_offset = cell_prefix;
-            dt.buf_offset = static_cast<long>( t.buf_offset );
-            cell_prefix += ncells;
-            h_pack( nlocal + idx ) = dt;
-        }
-        dp.total_pack_cells = cell_prefix;
-        dp.num_send_tasks = static_cast<int>( nsend );
-        (void)local_cells_end;
-
-        long recv_cells = 0;
-        for ( std::size_t idx = 0; idx < nrecv; ++idx )
-        {
-            const auto& t = plan.recv_tasks[idx];
-            Impl::DevicePatchTask dt;
-            dt.op = static_cast<int>( t.op );
-            dt.src_gid = t.src_gid;
-            dt.dst_gid = t.dst_gid;
-            int ncells = 1;
-            for ( std::size_t d = 0; d < num_space_dim; ++d )
-            {
-                dt.delta[d] = t.delta[d];
-                dt.dst_lo[d] = t.dst_lo[d];
-                dt.dst_hi[d] = t.dst_hi[d];
-                dt.coarse_pos[d] = t.coarse_pos[d];
-                ncells *= t.dst_hi[d] - t.dst_lo[d];
-            }
-            dt.ncells = ncells;
-            dt.cell_offset = recv_cells;
-            dt.buf_offset = static_cast<long>( t.buf_offset );
-            recv_cells += ncells;
-            h_urecv( idx ) = dt;
-        }
-        dp.total_unpack_recv = recv_cells;
-
+        dp.local = uploadPatches( plan.local_tasks );
+        dp.send = uploadPatches( plan.send_tasks );
+        dp.recv = uploadPatches( plan.recv_tasks );
         dp.send_scalars =
             plan.send_offsets.empty() ? 0 : plan.send_offsets.back();
         dp.recv_scalars =
             plan.recv_offsets.empty() ? 0 : plan.recv_offsets.back();
-
-        if ( nlocal + nsend > 0 )
-        {
-            dp.pack_tasks = device_view<Impl::DevicePatchTask>(
-                "halo_pack_tasks", nlocal + nsend );
-            Kokkos::deep_copy( dp.pack_tasks, h_pack );
-        }
-        if ( nlocal > 0 )
-        {
-            dp.unpack_local = device_view<Impl::DevicePatchTask>(
-                "halo_unpack_local", nlocal );
-            Kokkos::deep_copy( dp.unpack_local, h_uloc );
-        }
-        if ( nrecv > 0 )
-        {
-            dp.unpack_recv =
-                device_view<Impl::DevicePatchTask>( "halo_unpack_recv", nrecv );
-            Kokkos::deep_copy( dp.unpack_recv, h_urecv );
-        }
-        if ( scratch_scalars > 0 )
-            dp.local_scratch =
-                device_view<value_type>( "halo_scratch", scratch_scalars );
-        if ( dp.send_scalars > 0 )
+        if ( dp.send_scalars )
             dp.send_buf =
                 device_view<value_type>( "halo_send", dp.send_scalars );
-        if ( dp.recv_scalars > 0 )
+        if ( dp.recv_scalars )
             dp.recv_buf =
                 device_view<value_type>( "halo_recv", dp.recv_scalars );
-        dp.valid = true;
-        (void)num_comp;
         return dp;
     }
 
@@ -1348,33 +1285,35 @@ class AdaptiveHalo
                 "Cabana::Grid::AdaptiveHalo: num_comp exceeds device "
                 "register cap" );
 
-        _dev_phase1 = uploadDevicePlan( _phase1_plan, _num_comp );
+        _dev_phase1 = uploadDevicePlan( _phase1_plan );
         _dev_c2f.clear();
         for ( int lvl = 0; lvl <= _max_level; ++lvl )
             _dev_c2f.push_back(
-                uploadDevicePlan( _coarse_to_fine_plans[lvl], _num_comp ) );
+                uploadDevicePlan( _coarse_to_fine_plans[lvl] ) );
     }
 
     /*!
       \brief Device execution of one exchange plan: no host roundtrips.
-      Order: post Irecv, pack (local+send) on device, Isend, unpack local
+      Order: post Irecv, pack remote cells on device, Isend, fill local ghosts
       while MPI flies, wait, unpack recv.
     */
     template <class DeviceViewType, class AdmissiblePred>
     void executePlanDevice( const device_plan_type& dp,
                             const RankExchangePlan& plan, DeviceViewType& u,
-                            AdmissiblePred&& is_admissible,
-                            const int mpi_tag ) const
+                            AdmissiblePred&& is_admissible, const int mpi_tag,
+                            const std::function<void()>& interior = {} ) const
     {
         using exec_space = typename device_memory_space::execution_space;
         constexpr std::size_t NSD = num_space_dim;
-        using pack_f = Impl::DevicePackFunctor<
-            NSD, value_type, device_view<Impl::DevicePatchTask>, DeviceViewType,
-            device_view<int>, std::decay_t<AdmissiblePred>>;
+        using send_f = Impl::DevicePackFunctor<false, NSD, value_type,
+                                               DeviceViewType, device_view<int>,
+                                               std::decay_t<AdmissiblePred>>;
+        using local_f =
+            Impl::DevicePackFunctor<true, NSD, value_type, DeviceViewType,
+                                    device_view<int>,
+                                    std::decay_t<AdmissiblePred>>;
         using unpack_f =
-            Impl::DeviceUnpackFunctor<NSD, value_type,
-                                      device_view<Impl::DevicePatchTask>,
-                                      DeviceViewType>;
+            Impl::DeviceUnpackFunctor<NSD, value_type, DeviceViewType>;
 
         const bool direct = Impl::mpiDeviceDirect<device_memory_space>();
         const MPI_Datatype mpi_type = MpiTraits<value_type>::type();
@@ -1405,22 +1344,13 @@ class AdaptiveHalo
             reqs.push_back( req );
         }
 
-        if ( dp.total_pack_cells > 0 )
+        if ( dp.send.cells > 0 )
         {
-            pack_f pf{ dp.pack_tasks,
-                       static_cast<int>( dp.pack_tasks.extent( 0 ) ),
-                       _dev_ctx,
-                       _dev_levels,
-                       u,
-                       dp.local_scratch.data(),
-                       dp.send_buf.data(),
-                       static_cast<int>( dp.pack_tasks.extent( 0 ) ) -
-                           dp.num_send_tasks,
-                       is_admissible };
+            send_f pf{ dp.send, _dev_ctx,           _dev_levels,
+                       u,       dp.send_buf.data(), is_admissible };
             Kokkos::parallel_for(
                 "halo_dev_pack",
-                Kokkos::RangePolicy<exec_space, long>( 0, dp.total_pack_cells ),
-                pf );
+                Kokkos::RangePolicy<exec_space, long>( 0, dp.send.cells ), pf );
             Kokkos::fence();
         }
 
@@ -1445,21 +1375,26 @@ class AdaptiveHalo
             reqs.push_back( req );
         }
 
-        // Unpack local tasks while MPI is in flight.
-        if ( dp.total_unpack_local > 0 )
+        // Local work can proceed while MPI owns the remote buffers.
+        if ( dp.local.cells > 0 )
         {
-            unpack_f uf{ dp.unpack_local,
-                         static_cast<int>( dp.unpack_local.extent( 0 ) ),
-                         _num_comp, u, dp.local_scratch.data() };
-            Kokkos::parallel_for( "halo_dev_unpack_local",
-                                  Kokkos::RangePolicy<exec_space, long>(
-                                      0, dp.total_unpack_local ),
-                                  uf );
+            local_f local{ dp.local, _dev_ctx, _dev_levels,
+                           u,        nullptr,  is_admissible };
+            Kokkos::parallel_for(
+                "halo_local",
+                Kokkos::RangePolicy<exec_space, long>( 0, dp.local.cells ),
+                local );
         }
 
         if ( !reqs.empty() )
+        {
+            // Launch independent work before the host enters MPI progress.
+            // No callback is supplied for the dependent prolongation passes.
+            if ( interior )
+                interior();
             MPI_Waitall( static_cast<int>( reqs.size() ), reqs.data(),
                          MPI_STATUSES_IGNORE );
+        }
 
         // Move received data back to device in the staged case.
         if ( !direct && dp.recv_scalars > 0 )
@@ -1471,15 +1406,12 @@ class AdaptiveHalo
                     h_recv.data(), dp.recv_scalars ) );
         }
 
-        if ( dp.total_unpack_recv > 0 )
+        if ( dp.recv.cells > 0 )
         {
-            unpack_f uf{ dp.unpack_recv,
-                         static_cast<int>( dp.unpack_recv.extent( 0 ) ),
-                         _num_comp, u, dp.recv_buf.data() };
-            Kokkos::parallel_for( "halo_dev_unpack_recv",
-                                  Kokkos::RangePolicy<exec_space, long>(
-                                      0, dp.total_unpack_recv ),
-                                  uf );
+            unpack_f uf{ dp.recv, _num_comp, u, dp.recv_buf.data() };
+            Kokkos::parallel_for(
+                "halo_dev_unpack_recv",
+                Kokkos::RangePolicy<exec_space, long>( 0, dp.recv.cells ), uf );
         }
         Kokkos::fence();
     }

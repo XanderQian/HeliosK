@@ -1,6 +1,7 @@
 #ifndef HELIOSK_RUN_SOLVER_HPP
 #define HELIOSK_RUN_SOLVER_HPP
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -95,7 +96,8 @@ class Solver
     PositivityCounts positivityCounts() const;
 
     //! Synchronize sibling/cross-rank ghosts and physical boundaries on u.
-    void prepareGhosts( field_type& u ) const;
+    void prepareGhosts( field_type& u,
+                        const std::function<void()>& interior = {} ) const;
 
     //! Prepare ghosts and extrapolate solid-wall ghost layers for RHS.
     void prepareStateForRhs( field_type& u ) const;
@@ -124,6 +126,11 @@ class Solver
     //! Execute the full simulation configured by YAML / SimulationInput.
     void run();
 
+    //! Collectively check the physical state or a forward Euler trial.
+    void validateState( const field_type& state, const char* operation,
+                        int stage = 0, const field_type* rhs = nullptr,
+                        Scalar dt = 0 ) const;
+
   private:
     bool useIbm() const noexcept
     {
@@ -131,9 +138,6 @@ class Solver
     }
     void allocateFieldsForMesh( bool allocate_state );
     void rebuildCutCells();
-    void validateState( const field_type& state, const char* operation,
-                        int stage = 0, const field_type* rhs = nullptr,
-                        Scalar dt = 0 ) const;
     void sanitizeSolidCells( field_type& u ) const;
     bool
     applyAdaptation( const std::vector<Cabana::Grid::RefineFlag>& local_flags );

@@ -30,7 +30,7 @@ template <class ModelType, class ReconstructorType, class RiemannType,
 void computeRHS( CellFieldType& rhs, const CellFieldType& state,
                  FaceFlux<CellFieldType, NumExtra>& face_flux,
                  const MeshType& mesh, const typename ModelType::Params& params,
-                 Scalar dt = 0 )
+                 Scalar dt = 0, FaceRegion remaining = FaceRegion::All )
 {
     static_assert( model::UsesEulerFlux<ModelType>::value,
                    "computeRHS: no RHS implementation for ModelType" );
@@ -58,7 +58,7 @@ void computeRHS( CellFieldType& rhs, const CellFieldType& state,
         }
         else
             computeEulerFlux<ModelType, ReconstructorType, RiemannType>(
-                face_flux, state, params );
+                face_flux, state, params, remaining );
 
         // Diffusive fluxes share the hyperbolic face storage and must therefore
         // be computed before coarse-fine flux synchronization. That makes the
@@ -102,6 +102,9 @@ void computeRHS( CellFieldType& rhs, const CellFieldType& state,
                 Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
                 KOKKOS_LAMBDA( const int b, const int i, const int j,
                                const int k, const int c ) {
+                    // NVCC requires capture before the first if constexpr.
+                    (void)u_view;
+                    (void)params;
                     r_view( b, i, j, k, c ) =
                         -( ( fx( b, i + 1, j, k, c ) - fx( b, i, j, k, c ) ) *
                                inv_dx( b, 0 ) +
@@ -142,6 +145,9 @@ void computeRHS( CellFieldType& rhs, const CellFieldType& state,
                 Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
                 KOKKOS_LAMBDA( const int b, const int i, const int j,
                                const int c ) {
+                    // NVCC requires capture before the first if constexpr.
+                    (void)u_view;
+                    (void)params;
                     r_view( b, i, j, c ) =
                         -( ( fx( b, i + 1, j, c ) - fx( b, i, j, c ) ) *
                                inv_dx( b, 0 ) +

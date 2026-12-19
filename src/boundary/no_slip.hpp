@@ -79,6 +79,8 @@ void fillNoSlip(
             "boundary_no_slip", policy_t( lo, hi ),
             KOKKOS_LAMBDA( const long b, const long i, const long j,
                            const long k ) {
+                // NVCC requires capture before the first if constexpr.
+                (void)wall_temperature;
                 if ( phys_bc_masks( b, face_idx ) == 0 ||
                      ( target_level >= 0 &&
                        block_levels( b ) != target_level ) )
@@ -124,6 +126,8 @@ void fillNoSlip(
         Kokkos::parallel_for(
             "boundary_no_slip", policy_t( lo, hi ),
             KOKKOS_LAMBDA( const long b, const long i, const long j ) {
+                // NVCC requires capture before the first if constexpr.
+                (void)wall_temperature;
                 if ( phys_bc_masks( b, face_idx ) == 0 ||
                      ( target_level >= 0 &&
                        block_levels( b ) != target_level ) )

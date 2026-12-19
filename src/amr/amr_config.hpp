@@ -1,7 +1,10 @@
 #ifndef HELIOSK_AMR_AMR_CONFIG_HPP
 #define HELIOSK_AMR_AMR_CONFIG_HPP
 
+#include <Cabana_Grid_AdaptiveMesh.hpp>
 #include <array>
+#include <stdexcept>
+#include <string>
 
 #include "types.hpp"
 
@@ -17,6 +20,8 @@ namespace amr
 */
 struct AmrConfig
 {
+    Cabana::Grid::AdaptiveBlockOrder order =
+        Cabana::Grid::AdaptiveBlockOrder::Morton;
     //! Master switch: false runs single-level multi-block mode (max_level = 0).
     bool enabled = false;
     //! Finest refinement level above the root grid (0 = uniform multi-block).
@@ -44,6 +49,17 @@ struct AmrConfig
 
     int effectiveMaxLevel() const noexcept { return enabled ? max_level : 0; }
 };
+
+//! Parse the leaf order shared by uniform and adaptive meshes.
+inline Cabana::Grid::AdaptiveBlockOrder blockOrder( const std::string& name )
+{
+    using Order = Cabana::Grid::AdaptiveBlockOrder;
+    if ( name == "morton" )
+        return Order::Morton;
+    if ( name == "hilbert" )
+        return Order::Hilbert;
+    throw std::invalid_argument( "amr.order must be morton or hilbert" );
+}
 
 } // namespace amr
 } // namespace heliosk

@@ -4,9 +4,12 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "../test_index.hpp"
+#include "amr/refinement_indicator.hpp"
+#include "case/riemann2d.hpp"
 #include "equation/rhs.hpp"
 #include "field/field.hpp"
 #include "hydro/reconstruction/weno5.hpp"
+#include "hydro/reconstruction/weno7.hpp"
 #include "hydro/riemann/hllc.hpp"
 #include "hydro/riemann/wavespeed/pvrs.hpp"
 #include "hydro/soundspeed/adiabatic.hpp"
@@ -176,4 +179,81 @@ TEST_CASE( "Euler RHS flux divergence telescopes to zero on periodic mesh",
                    MPI_SUM, MPI_COMM_WORLD );
     for ( int m = 0; m < Euler::CIdx::ncons; ++m )
         REQUIRE( global_sum[m] == Catch::Approx( 0.0 ).margin( 1e-11 ) );
+}
+
+TEST_CASE(
+    "Overlapped WENO faces match a complete halo followed by one flux pass",
+    "[amr][equation][overlap]" )
+{
+    using FieldT = Field<Scalar, Dim, Euler::CIdx::ncons>;
+    using Region = heliosk::equation::FaceRegion;
+    using Recon = heliosk::hydro::Weno7JS;
+    using Order = Cabana::Grid::AdaptiveBlockOrder;
+    constexpr Euler::Params params{ 1.4 };
+    std::array<Scalar, Dim> low{}, high{};
+    std::array<int, Dim> cells{}, blocks{};
+    std::array<bool, Dim> periodic{};
+    high.fill( 1 );
+    periodic.fill( true );
+    cells.fill( 16 );
+    blocks.fill( 8 );
+    cells[0] = 32;
+    blocks[0] = 16;
+    if constexpr ( Dim == 3 )
+    {
+        cells[2] = 1;
+        blocks[2] = 1;
+    }
+    Mesh<Scalar, Dim> mesh( MPI_COMM_WORLD, low, high, cells, periodic, 4, 0,
+                            blocks, Mesh<Scalar, Dim>::defaultRefineDim(),
+                            Order::Hilbert );
+    FieldT state( "state", mesh.localGrid() );
+    heliosk::cases::initializeCase( mesh, state, params,
+                                    heliosk::cases::Riemann2D<Euler>{} );
+    FaceFlux<FieldT> split( mesh.localGrid() ), complete( mesh.localGrid() );
+    using heliosk::equation::computeEulerFlux;
+    int launched = 0;
+    const auto interior = [&]
+    {
+        ++launched;
+        computeEulerFlux<Euler, Recon, Riemann>( split, state, params,
+                                                 Region::Interior );
+    };
+    state.fillGhosts(
+        heliosk::amr::AdmissibleStatePred<Euler>{ params }, []( int ) {},
+        interior );
+    int ranks = 0;
+    MPI_Comm_size( MPI_COMM_WORLD, &ranks );
+    REQUIRE( launched == int( ranks > 1 && mesh.numLocalBlocks() > 0 ) );
+    if ( !launched )
+        interior();
+    computeEulerFlux<Euler, Recon, Riemann>( split, state, params,
+                                             Region::Boundary );
+    computeEulerFlux<Euler, Recon, Riemann>( complete, state, params );
+    auto check = [&]( const auto& actual, const auto& expected )
+    {
+        auto a = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                      actual.view() );
+        auto e = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                      expected.view() );
+        auto own =
+            actual.indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
+        for ( long b = own.min( 0 ); b < own.max( 0 ); ++b )
+            for ( long i = own.min( 1 ); i < own.max( 1 ); ++i )
+                for ( long j = own.min( 2 ); j < own.max( 2 ); ++j )
+                    for ( long k = kminBlock3( own ); k < kmaxBlock3( own );
+                          ++k )
+                        for ( int m = 0; m < Euler::ncons(); ++m )
+                            CHECK( blockAt3( a, b, i, j, k, m ) ==
+                                   blockAt3( e, b, i, j, k, m ) );
+    };
+    check( split.flux<0>(), complete.flux<0>() );
+    check( split.flux<1>(), complete.flux<1>() );
+    // Keep the third direction dependent on the field type in 2D builds.
+    auto checkZ = [&]( const auto& a, const auto& b )
+    {
+        if constexpr ( Dim == 3 )
+            check( a.template flux<2>(), b.template flux<2>() );
+    };
+    checkZ( split, complete );
 }

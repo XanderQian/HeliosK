@@ -238,3 +238,62 @@ TEST_CASE(
               { 0, { 1 } },
               { 0, { 2 } } } );
 }
+
+namespace hilbert
+{
+template <std::size_t D>
+void checkForest()
+{
+    std::array<int, D> cells{}, blocks{};
+    std::array<double, D> low{}, high{};
+    std::array<bool, D> periodic{};
+    high.fill( 1 );
+    cells.fill( 32 );
+    blocks.fill( 8 );
+    auto shape = resolveAdaptiveBlockShape<D>( cells, 4, 2, blocks );
+    REQUIRE( shape.order == Cabana::Grid::AdaptiveBlockOrder::Morton );
+    shape.order = Cabana::Grid::AdaptiveBlockOrder::Hilbert;
+    auto mesh = createAdaptiveGlobalMesh( low, high, shape, 2 );
+    auto grid = createAdaptiveGlobalGrid( MPI_COMM_WORLD, mesh, periodic );
+    for ( int g = 1; g < grid->numGlobalLeaves(); ++g )
+    {
+        int distance = 0;
+        for ( std::size_t d = 0; d < D; ++d )
+            distance += std::abs(
+                static_cast<int>( grid->globalLeaf( g - 1 ).coord[d] ) -
+                static_cast<int>( grid->globalLeaf( g ).coord[d] ) );
+        REQUIRE( distance == 1 );
+    }
+    std::vector<RefineFlag> flags( grid->numLocalLeaves(), RefineFlag::Keep );
+    if ( grid->localBeginGid() == 0 && !flags.empty() )
+        flags[0] = RefineFlag::Refine;
+    REQUIRE( grid->adapt( flags, 0 ) );
+    REQUIRE( grid->checkBalanceInvariant() );
+    std::vector<AdaptiveBlockId<D>> leaves;
+    for ( int g = 0; g < grid->numGlobalLeaves(); ++g )
+    {
+        const auto id = grid->globalLeaf( g );
+        REQUIRE( grid->findLeafGid( id ) == g );
+        leaves.push_back( id );
+    }
+    using Grid = Cabana::Grid::GlobalGrid<AdaptiveMesh<double, D>>;
+    Grid restored( MPI_COMM_WORLD, mesh, periodic, leaves );
+    REQUIRE( restored.rankOffsets() == grid->rankOffsets() );
+    for ( int g = 0; g < grid->numGlobalLeaves(); ++g )
+        REQUIRE( restored.globalLeaf( g ) == grid->globalLeaf( g ) );
+    std::swap( leaves.front(), leaves.back() );
+    REQUIRE_THROWS_AS( Grid( MPI_COMM_WORLD, mesh, periodic, leaves ),
+                       std::runtime_error );
+    flags.assign( grid->numLocalLeaves(), RefineFlag::Derefine );
+    REQUIRE( grid->adapt( flags, 0 ) );
+    REQUIRE( grid->numGlobalLeaves() == ( 1 << ( 2 * D ) ) );
+}
+} // namespace hilbert
+
+TEST_CASE(
+    "Hilbert block order is continuous and survives adaptation and restart",
+    "[amr][hilbert]" )
+{
+    hilbert::checkForest<2>();
+    hilbert::checkForest<3>();
+}

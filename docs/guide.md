@@ -81,6 +81,29 @@ and [plot the exact solution](../tools/plot_sod.py) with NumPy and Matplotlib.
 
 If Open MPI buffers the progress display, add `--output :raw` to `mpiexec`.
 
+## Adaptive block ordering
+
+HeliosK assigns contiguous ranges of leaf blocks to MPI ranks. The default
+order is `morton`. To try Hilbert ordering on a 2D grid, set
+
+```yaml
+amr:
+  enable: true
+  max_level: 2
+  block_cells: [32, 32]
+  order: hilbert
+```
+
+The same order applies at startup and after each regrid. Keep it unchanged
+when restarting a checkpoint. Both curves balance the number of blocks.
+Compare wall time on the intended mesh and rank count, since the shape of
+the refined region determines how many block boundaries cross ranks.
+
+On GPUs, regular Euler and Navier–Stokes stages can compute interior Euler
+fluxes while first-phase MPI halo messages are in flight. Boundary stencils
+wait for all ghost levels. Cut cells, material extensions and the laser
+`pcm_hlle` option keep their original stage ordering.
+
 ## Compressible flow
 
 The [compile-time policies](../src/config.hpp) select reconstruction, Riemann
