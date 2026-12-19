@@ -1,0 +1,194 @@
+# Building and running HeliosK
+
+[Quick start](../README.md#quick-start) · [Models](../README.md#flow-models) · [Gallery](gallery.md)
+
+## CPU build
+
+The [Conda environment](../environment.yml) provides a C++20 toolchain,
+CMake 3.28 or newer, Ninja, Open MPI and Catch2 3. CMake looks for Catch2
+during configuration, even when building only the solver. The dependency
+script also uses Git, curl, tar and `sha256sum`.
+
+From the project root, create the environment once and build the libraries.
+
+```bash
+conda env create -f environment.yml
+conda activate hpc
+JOBS=2 ./scripts/build_extern_libs.sh
+```
+
+The [build script](../scripts/build_extern_libs.sh) installs the following
+libraries under `extern_libs/install/`. It enables the Serial and OpenMP
+Kokkos backends. Set `KOKKOS_ARCH=NONE` to disable host-specific compilation
+when building for another CPU.
+
+| Library | Source | Role |
+| --- | --- | --- |
+| [Kokkos](https://github.com/kokkos/kokkos) | `develop` | Parallel kernels and memory spaces |
+| [Cabana](../extern_libs/src/Cabana/) | In-tree fork of `2e52143b6c06` | Block meshes, halo exchange and flux synchronization |
+| [Silo](https://github.com/LLNL/Silo) | 4.12.1 | Multiblock PDB output with PMPIO |
+| [yaml-cpp](https://github.com/jbeder/yaml-cpp) | 0.9.0 | Case input |
+| [indicators](https://github.com/p-ranav/indicators) | `master` | Terminal progress display |
+
+## Selecting a model
+
+Each executable supports one model and dimension. The release preset defaults
+to 3D Euler in `build/release/`. For the 2D cylinder example, configure a
+separate build directory and point CMake to the Kokkos installation used by
+Cabana. This avoids mixing headers and libraries if Conda also supplies Kokkos.
+
+```bash
+conda activate hpc
+cmake --preset release -B build/euler2d \
+  -DKokkos_DIR="$PWD/extern_libs/install/kokkos/lib/cmake/Kokkos" \
+  -DHELIOSK_MODEL=euler -DHELIOSK_DIM=2
+cmake --build build/euler2d --target heliosk --parallel 2
+OMP_NUM_THREADS=1 mpiexec -np 2 ./build/euler2d/heliosk examples/cylinder_mach3.yaml
+```
+
+Choose an [input file](../examples/) with the same dimension as the executable.
+YAML controls mesh size, boundary conditions, refinement, time limits and output.
+Use `amr.enable: true` with a positive `amr.max_level` for block refinement.
+HeliosK maintains 2:1 balance, synchronizes coarse and fine fluxes, and
+transfers conserved states when the mesh changes. The
+[adaptive Sod case](../examples/sod_amr.yaml) uses three refinement levels.
+
+## Testing
+
+After the [quick start](../README.md#quick-start), build the test executables
+before running CTest.
+
+```bash
+cmake --build --preset release --parallel 2
+OMP_NUM_THREADS=1 OMP_PROC_BIND=false ctest --preset release
+```
+
+For a focused MPI test, pass `--order decl` so all ranks execute collectives
+in the same order.
+
+```bash
+OMP_NUM_THREADS=1 OMP_PROC_BIND=false mpiexec -np 2 \
+  ./build/release/heliosk_tests '[positivity]' --order decl
+```
+
+## Output
+
+Open the `<prefix>.visit` file in the configured output directory with
+[VisIt](https://visit-dav.github.io/visit-website/). It indexes the Silo
+snapshots in time order. Plot `amr_level` to inspect the refinement pattern.
+For a one-dimensional comparison, [extract the Sod profile](../tools/extract_silo_1d.cpp)
+and [plot the exact solution](../tools/plot_sod.py) with NumPy and Matplotlib.
+
+If Open MPI buffers the progress display, add `--output :raw` to `mpiexec`.
+
+## Compressible flow
+
+The [compile-time policies](../src/config.hpp) select reconstruction, Riemann
+solver and time integrator. Options for Euler flow include WENO and TENO
+reconstruction, HLL, HLLE and HLLC fluxes, and explicit Euler or SSPRK3
+integration.
+
+The [Mach 3 cylinder](../examples/cylinder_mach3.yaml) uses a fixed immersed
+boundary. The cut-cell method accepts analytic shapes and STL surfaces. It
+extrapolates solid ghost states, solves a rigid-wall Riemann problem and mixes
+small cut cells with neighboring fluid cells. The spatial index is built into
+HeliosK.
+
+## Viscous flow
+
+Configure `-DHELIOSK_MODEL=navier_stokes -DHELIOSK_DIM=2` to run the
+[lid-driven cavity](../examples/cavity_re1000.yaml). The moving lid has unit
+speed and the Reynolds number is 1000. The relevant YAML settings are
+
+```yaml
+viscosity:
+  enable: true
+  shear: 0.001
+  bulk: 0.0
+  prandtl: 0.71
+boundary:
+  y_hi: noslip_adiabatic
+  y_hi_velocity: [1.0, 0.0]
+```
+
+The thermal conductivity is `mu * cp / Pr`. Set `prandtl: 0` to disable heat
+conduction. No-slip faces support `noslip_adiabatic` and `noslip_isothermal`.
+The solver applies both acoustic and diffusive time-step limits. Viscous
+fluxes at immersed cut-cell boundaries are unsupported.
+
+## Positivity in compressible runs
+
+The solver checks that fluid states are finite and that density and pressure
+both exceed `1e-13` in the simulation's units. Two-material runs also check
+composition and, for the sharp interface, both phase extensions. These bounds
+are acceptance criteria. The solver never adds mass or energy to meet them.
+
+The configured reconstruction runs from the first step. A troubled WENO face
+state moves toward its own cell average until it is admissible. The
+[Hu–Adams–Shu](https://arxiv.org/abs/1203.1540) type flux limiter then tests
+the contribution to both adjacent cells. It blends the high-order flux,
+including any viscous and heat fluxes, with a local Lax–Friedrichs flux using
+one coefficient for the shared face. In the diffuse two-material model, the
+contact velocity uses that same coefficient. Small cut cells distribute their
+fluid volume and conserved quantities together, then take a weighted average
+of the receiving cells' states.
+
+The solver checks the full forward Euler update at every SSPRK3 stage,
+including the effects of flux synchronization, cut-cell mixing and sources.
+An invalid initial state or stage stops the run on all MPI ranks. Use the
+reported rank, local block, cell, RK stage and time step to locate the first
+invalid state. The solver advances in place without rollback or automatic
+time-step retries. Laser diagnostics are written only after the coupled
+step passes validation.
+
+When a limiter triggers, the run summary reports limited face evaluations
+and inconclusive low-order splits. Counts include repeated evaluations at
+block boundaries. An inconclusive split means the one-face test could not
+establish positivity even for the low-order flux. The solver then checks
+the full stage update with that flux.
+
+## Two-phase flow
+
+| Model | Interface | Guide |
+| --- | --- | --- |
+| `two_phase` | A regularized liquid indicator with the interface at 0.5 | [Conservative level set](two_phase.md) |
+| `sharp_interface` | A signed-distance zero contour with separate liquid and gas states | [Ghost fluid method](sharp_interface.md) |
+| `ins_vof` | Piecewise linear interface reconstruction and a pressure projection | [Geometric VOF](ins_vof/README.md) |
+
+The [oscillating drop comparison](oscillating_drop.md) documents the
+diffuse-interface setup and the expected periods. The
+[sharp-interface case](../examples/oscillating_drop_sharp_2d.yaml) also
+supports one refinement level on top of its 128 × 128 mesh.
+
+The 3D incompressible model requires MPI and a CPU Kokkos backend. To run the
+[static tin droplet](../examples/tin_static_3d.yaml) on eight ranks, use
+
+```bash
+cmake --preset release -B build/ins-vof \
+  -DKokkos_DIR="$PWD/extern_libs/install/kokkos/lib/cmake/Kokkos" \
+  -DHELIOSK_MODEL=ins_vof -DHELIOSK_DIM=3
+cmake --build build/ins-vof --parallel 2
+OMP_NUM_THREADS=1 OMP_PROC_BIND=false mpiexec -np 8 \
+  ./build/ins-vof/heliosk_tests --order decl
+OMP_NUM_THREADS=1 mpiexec -np 8 ./build/ins-vof/heliosk examples/tin_static_3d.yaml
+```
+
+The [refinement example](../examples/tin_predictive_3d.yaml) tracks sheets,
+rims, ligaments and necks between regrids. See the
+[restart comparison](ins_vof/predictive.md) and [grid study](ins_vof/pbs_results.md)
+for the checkpoint format and resolution checks.
+
+## Laser coupling
+
+Compressible runs can use [plasma heating](laser.md) with ray tracing,
+inverse bremsstrahlung and source subcycling. Start with the
+[linear ramp](../examples/laser_linear_ramp_2d.yaml) or
+[AMR ablation case](../examples/laser_ablation_2d_amr.yaml).
+The [droplet guide](laser_droplet.md) covers geometry, units and the
+single-temperature approximation. The [validation record](laser_validation.md)
+reports energy balance and model limits.
+
+The incompressible solver uses the same incident light sampling to apply
+a [surface pressure impulse](ins_vof/laser.md) once before time integration.
+The [tin target case](../examples/tin_laser_3d.yaml) then follows deformation
+with geometric VOF and AMR. The sharp-interface solver has no laser coupling.
