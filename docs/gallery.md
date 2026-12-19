@@ -5,6 +5,18 @@
 The figures show individual simulation runs. Linked inputs provide starting
 points and may use smaller grids or different numerical settings.
 
+## Laser heating
+
+![Selected ray paths over electron density on the left and laser power deposition near the critical surface on the right](../assets/laser-droplet-2d.png)
+
+At 19.65 ps, the 351 nm beam deposits most of its power along the illuminated
+edge of the [2D plasma target](../examples/laser_droplet_2d.yaml). The dashed
+line marks the critical density contour. During step 10 the plasma absorbed
+74.83 GW per meter of depth, 98.36% of the incident power.
+
+The [README](../README.md) combines the two fields and selected ray paths
+from this run. The 96 × 64 base mesh has one level of adaptive refinement.
+
 ## Mach 3 flow past a cylinder
 
 ![Density, pressure, Mach number and numerical Schlieren around a cylinder](../assets/cylinder-mach3-ibm.png)
@@ -16,6 +28,8 @@ and *γ* = 1.4. The stagnation pressure reached 12.063, compared with the
 Rayleigh–Pitot value of 12.061. The corresponding densities were 6.026
 and 6.012. The WENO5-JS, HLLC and SSPRK3 run took 12,710 steps in 3.98
 minutes on 48 MPI ranks.
+
+The README shows density at *t* = 2 on a uniform 288 × 144 mesh.
 
 ## Adaptive mesh refinement
 
@@ -45,6 +59,9 @@ of refinement above the 512 × 512 root mesh. The active mesh grew from
 256 to 18,769 blocks of 32 × 32 cells, reaching 7.2% of the cells in a
 uniform 16,384 × 16,384 grid. The four-V100 run took 152,420 steps in
 34.1 minutes and produced 32 snapshots.
+
+The README shows density in the upper shear layer at the same time on a
+uniform 160 × 160 mesh.
 
 ## Oscillating drop
 
