@@ -62,6 +62,9 @@ struct EulerFace
             ( g + Reconstruction::offsetsR()[S] )... };
     }
 
+    static constexpr auto stencil_offsets =
+        stencil( std::make_index_sequence<Reconstruction::stencilSize()>{} );
+
     KOKKOS_INLINE_FUNCTION void operator()( int b, int i, int j,
                                             int k = 0 ) const
     {
@@ -69,7 +72,7 @@ struct EulerFace
         constexpr int nprim = Model::nprim();
         constexpr int radius = Reconstruction::requiredNumGhost();
         constexpr int size = Reconstruction::stencilSize();
-        constexpr auto offsets = stencil( std::make_index_sequence<size>{} );
+        constexpr auto offsets = stencil_offsets;
         Scalar primitive[2 * radius][nprim];
         for ( int s = 0; s < 2 * radius; ++s )
         {

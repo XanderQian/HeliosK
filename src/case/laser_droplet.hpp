@@ -17,8 +17,23 @@ template <class M>
 struct LaserDroplet
 {
     using ModelType = M;
-    laser::PlasmaConfig material;
-    laser::DropletConfig droplet;
+    Kokkos::Array<Scalar, Dim> center;
+    Scalar radius, interface_width, density, ambient_density, pressure;
+
+    //! Copy the host configuration into a device-callable initial condition.
+    LaserDroplet( const laser::PlasmaConfig& material,
+                  const laser::DropletConfig& droplet )
+        : radius( droplet.radius )
+        , interface_width( droplet.interface_width )
+        , density( droplet.density )
+        , ambient_density( droplet.ambient_density )
+        , pressure( ( 1.0 + material.ionization_Z ) * droplet.density /
+                    ( material.atomic_mass_A * physics::atomic_mass ) *
+                    physics::boltzmann * droplet.temperature )
+    {
+        for ( std::size_t d = 0; d < Dim; ++d )
+            center[d] = droplet.center[d];
+    }
 
     KOKKOS_INLINE_FUNCTION void
     operator()( const Kokkos::Array<Scalar, Dim>& x,
@@ -27,21 +42,16 @@ struct LaserDroplet
     {
         Scalar distance2 = 0.0;
         for ( std::size_t d = 0; d < Dim; ++d )
-            distance2 +=
-                ( x[d] - droplet.center[d] ) * ( x[d] - droplet.center[d] );
+            distance2 += ( x[d] - center[d] ) * ( x[d] - center[d] );
         const Scalar fraction =
-            0.5 * ( 1.0 - Kokkos::tanh(
-                              ( Kokkos::sqrt( distance2 ) - droplet.radius ) /
-                              droplet.interface_width ) );
+            0.5 * ( 1.0 - Kokkos::tanh( ( Kokkos::sqrt( distance2 ) - radius ) /
+                                        interface_width ) );
         Scalar P[M::PIdx::nprim]{};
         P[M::PIdx::rho] =
-            droplet.ambient_density +
-            ( droplet.density - droplet.ambient_density ) * fraction;
+            ambient_density + ( density - ambient_density ) * fraction;
         // Uniform pressure avoids launching a spurious initial blast wave.
         // Temperature varies inversely with density under the ideal-1T EOS.
-        P[M::PIdx::p] = ( 1.0 + material.ionization_Z ) * droplet.density /
-                        ( material.atomic_mass_A * physics::atomic_mass ) *
-                        physics::boltzmann * droplet.temperature;
+        P[M::PIdx::p] = pressure;
         M::primToCons( P, U, params );
     }
 };
