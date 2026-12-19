@@ -278,6 +278,8 @@ class CutCellMesh
         _ghost_layer_offsets.assign( _num_solid_ghost + 1, 0 );
     }
 
+  public:
+    // NVCC needs public enclosing functions for extended device lambdas.
     void resetEmpty()
     {
         _num_cut_blocks = 0;
@@ -296,10 +298,11 @@ class CutCellMesh
         Kokkos::deep_copy( _block_class,
                            static_cast<int>( BlockClass::PureFluid ) );
         Kokkos::deep_copy( _block_to_cut, -1 );
+        const auto fluid_ids = _pure_fluid_block_ids;
         Kokkos::parallel_for(
             "ibm_iota_fluid_blocks",
             Kokkos::RangePolicy<execution_space>( 0, _num_local_blocks ),
-            KOKKOS_LAMBDA( const int b ) { _pure_fluid_block_ids( b ) = b; } );
+            KOKKOS_LAMBDA( const int b ) { fluid_ids( b ) = b; } );
         clearCutBlockViews();
     }
 
@@ -1114,6 +1117,7 @@ class CutCellMesh
         }
     }
 
+  private:
     bool _active = false;
     int _num_local_blocks = 0;
     int _num_cut_blocks = 0;

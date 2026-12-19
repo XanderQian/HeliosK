@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -473,7 +474,8 @@ void Solver::prepareStateForRhs( field_type& u ) const
     prepareGhosts( u );
     if ( hasIbm() )
     {
-        auto sync_fn = [this]( field_type& fld ) { prepareGhosts( fld ); };
+        const std::function<void( field_type& )> sync_fn =
+            [this]( field_type& fld ) { prepareGhosts( fld ); };
         ibm::extrapolateSolidGhosts<ModelType>(
             u, *_cut_mesh, _params, _ibm_cfg.extrapolation_order, sync_fn );
     }

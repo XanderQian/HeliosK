@@ -371,6 +371,10 @@ void markMaterialInterface( const MeshType& mesh, const FieldType& state,
     Kokkos::parallel_for(
         "mark_material_interface", Kokkos::RangePolicy<exec_space>( 0, count ),
         KOKKOS_LAMBDA( int b ) {
+            // NVCC requires capture before the first if constexpr.
+            (void)u;
+            (void)spacing;
+            (void)band;
             Scalar low = sharp ? 1.0e100 : 1.0, high = sharp ? -1.0e100 : 0.0;
             for ( int i = ng - reach; i < ng + shape[0] + reach; ++i )
                 for ( int j = ng - reach; j < ng + shape[1] + reach; ++j )

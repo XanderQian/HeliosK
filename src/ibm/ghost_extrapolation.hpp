@@ -90,6 +90,10 @@ void extrapolateFluidPrimitives( FieldType& state, const CutMeshType& cut_mesh,
                 "ibm_extrapolate_fluid_layer",
                 Kokkos::RangePolicy<exec_space>( begin, end ),
                 KOKKOS_LAMBDA( const int idx ) {
+                    // NVCC requires capture before the first if constexpr.
+                    (void)wnorm_v;
+                    (void)layer_v;
+                    (void)u_view;
                     const int cb = coords_v( idx, 0 );
                     const int b = cut_ids( cb );
                     const int i = coords_v( idx, 1 );
@@ -353,6 +357,9 @@ void extrapolateSolidGhosts( FieldType& state, const CutMeshType& cut_mesh,
             "ibm_reflect_solid_ghosts",
             Kokkos::RangePolicy<exec_space>( 0, total ),
             KOKKOS_LAMBDA( const int idx ) {
+                // NVCC requires capture before the first if constexpr.
+                (void)wnorm_v;
+                (void)u_view;
                 const int cb = coords_v( idx, 0 );
                 const int b = cut_ids( cb );
                 const int i = coords_v( idx, 1 );

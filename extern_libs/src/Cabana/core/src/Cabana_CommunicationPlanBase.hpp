@@ -98,11 +98,11 @@ auto countSendsAndCreateSteering( ExecutionSpace,
                                   const int comm_size,
                                   CountSendsAndCreateSteeringAtomic )
     -> std::pair<Kokkos::View<int*, typename ExportRankView::memory_space>,
-                 Kokkos::View<typename ExportRankView::size_type*,
+                 Kokkos::View<typename ExportRankView::memory_space::size_type*,
                               typename ExportRankView::memory_space>>
 {
     using memory_space = typename ExportRankView::memory_space;
-    using size_type = typename ExportRankView::size_type;
+    using size_type = typename ExportRankView::memory_space::size_type;
 
     // Create views.
     Kokkos::View<int*, memory_space> neighbor_counts( "neighbor_counts",
@@ -231,11 +231,11 @@ auto countSendsAndCreateSteering( ExecutionSpace,
                                   const int comm_size,
                                   CountSendsAndCreateSteeringDuplicated )
     -> std::pair<Kokkos::View<int*, typename ExportRankView::memory_space>,
-                 Kokkos::View<typename ExportRankView::size_type*,
+                 Kokkos::View<typename ExportRankView::memory_space::size_type*,
                               typename ExportRankView::memory_space>>
 {
     using memory_space = typename ExportRankView::memory_space;
-    using size_type = typename ExportRankView::size_type;
+    using size_type = typename ExportRankView::memory_space::size_type;
 
     // Create a unique thread token.
     Kokkos::Experimental::UniqueToken<

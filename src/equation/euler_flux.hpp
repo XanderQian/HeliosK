@@ -258,6 +258,10 @@ void limitFluxDir( const Field& state, Faces& faces, const Mesh& mesh,
         "limit_compressible_flux",
         Kokkos::RangePolicy<exec>( 0, mesh.numLocalBlocks() * count ),
         KOKKOS_LAMBDA( int index ) {
+            // NVCC requires capture before the first if constexpr.
+            (void)u;
+            (void)f;
+            (void)params;
             const int b = index / count, offset = index % count;
             const int i = ng + offset % nx, j = ng + offset / nx % ny,
                       k = ng + offset / ( nx * ny );

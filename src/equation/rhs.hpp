@@ -102,6 +102,9 @@ void computeRHS( CellFieldType& rhs, const CellFieldType& state,
                 Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
                 KOKKOS_LAMBDA( const int b, const int i, const int j,
                                const int k, const int c ) {
+                    // NVCC requires capture before the first if constexpr.
+                    (void)u_view;
+                    (void)params;
                     r_view( b, i, j, k, c ) =
                         -( ( fx( b, i + 1, j, k, c ) - fx( b, i, j, k, c ) ) *
                                inv_dx( b, 0 ) +
@@ -142,6 +145,9 @@ void computeRHS( CellFieldType& rhs, const CellFieldType& state,
                 Cabana::Grid::createExecutionPolicy( owned, exec_space() ),
                 KOKKOS_LAMBDA( const int b, const int i, const int j,
                                const int c ) {
+                    // NVCC requires capture before the first if constexpr.
+                    (void)u_view;
+                    (void)params;
                     r_view( b, i, j, c ) =
                         -( ( fx( b, i + 1, j, c ) - fx( b, i, j, c ) ) *
                                inv_dx( b, 0 ) +

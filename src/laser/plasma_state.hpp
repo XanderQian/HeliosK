@@ -109,6 +109,9 @@ PlasmaField<typename State::memory_space> buildPlasmaField(
         "laser_plasma_state",
         Kokkos::RangePolicy<exec>( 0, mesh.numLocalBlocks() * count ),
         KOKKOS_LAMBDA( int q ) {
+            // NVCC requires capture before the first if constexpr.
+            (void)liquid;
+            (void)metal_optics;
             const int b = q / count, n = q % count;
             const int i = n % extent[0], j = ( n / extent[0] ) % extent[1];
             const int k = n / ( extent[0] * extent[1] );
@@ -223,6 +226,11 @@ PlasmaField<typename State::memory_space> buildPlasmaField(
         "laser_plasma_slopes",
         Kokkos::RangePolicy<exec>( 0, mesh.numLocalBlocks() * count ),
         KOKKOS_LAMBDA( int q ) {
+            // NVCC requires capture before the first if constexpr.
+            (void)metal_optics;
+            (void)liquid;
+            (void)eos;
+            (void)dx;
             const int b = q / count, n = q % count;
             const int coord[3] = { n % extent[0], ( n / extent[0] ) % extent[1],
                                    n / ( extent[0] * extent[1] ) };
