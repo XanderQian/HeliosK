@@ -163,6 +163,12 @@ evaluates pressure and volume fraction at the same point along the segment
 towards the cell average. It recomputes the offset at each trial composition.
 No pressure clipping or time-step retries are used.
 
+The shared flux limiter reserves 64 machine epsilons inside the mass and
+volume fraction tolerances for roundoff when summing the face contributions.
+A fraction already in that margin may stay unchanged or move inward.
+The final cell checks retain the original tolerances of `1e-10` for relative
+partial mass and `1e-12` for volume fraction.
+
 The frozen criterion checks mixture acoustics. Laser ionization also requires
 `p+pinf_i > 0` for every phase with positive mass and volume, since those
 phases supply individual temperatures. A mixed cell can therefore be valid

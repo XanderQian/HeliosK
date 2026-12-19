@@ -345,6 +345,9 @@ class TwoPhaseModel : public Model<TwoPhaseModel, TwoPhaseEOS::Params>
         z = ne > 0.0 ? charge / ne : 0.0;
     }
 
+    static constexpr Scalar mass_fraction_tolerance = 1.0e-10;
+    static constexpr Scalar volume_fraction_tolerance = 1.0e-12;
+
     KOKKOS_INLINE_FUNCTION static bool validComposition( const Scalar* u )
     {
         const Scalar rho = u[CIdx::rho], mass = u[CIdx::liquid_mass];
@@ -353,10 +356,34 @@ class TwoPhaseModel : public Model<TwoPhaseModel, TwoPhaseEOS::Params>
         // components. Long double-precision integrations accumulate a tiny
         // difference in pure liquid; allow relative roundoff without clipping
         // either conserved quantity or accepting resolved negative phases.
-        const Scalar mass_roundoff = 1.0e-10 * rho;
-        return Kokkos::isfinite( alpha ) && alpha >= -1.0e-12 &&
-               alpha <= 1.0 + 1.0e-12 && Kokkos::isfinite( mass ) &&
+        const Scalar mass_roundoff = mass_fraction_tolerance * rho;
+        constexpr Scalar volume_roundoff = volume_fraction_tolerance;
+        return Kokkos::isfinite( alpha ) && alpha >= -volume_roundoff &&
+               alpha <= 1.0 + volume_roundoff && Kokkos::isfinite( mass ) &&
                mass >= -mass_roundoff && mass - rho <= mass_roundoff;
+    }
+
+    //! Summing the face contributions and subtracting liquid from total
+    //! mass costs a few ulps. Keep a margin inside the cell tolerances.
+    //! A marginal initial fraction may remain unchanged or move inward.
+    KOKKOS_INLINE_FUNCTION static bool
+    validFluxComposition( const Scalar* u, const Scalar* trial )
+    {
+        constexpr Scalar margin = 64 * Kokkos::epsilon_v<Scalar>;
+        constexpr Scalar da = volume_fraction_tolerance - margin;
+        const Scalar a = trial[CIdx::alpha];
+        if ( ( a < -da && a < u[CIdx::alpha] ) ||
+             ( a > 1 + da && a > u[CIdx::alpha] ) )
+            return false;
+
+        const Scalar rho = trial[CIdx::rho], mass = trial[CIdx::liquid_mass];
+        const Scalar dm = ( mass_fraction_tolerance - margin ) * rho;
+        if ( mass < -dm )
+            return mass / rho >= u[CIdx::liquid_mass] / u[CIdx::rho];
+        if ( mass - rho > dm )
+            return ( mass - rho ) / rho <=
+                   ( u[CIdx::liquid_mass] - u[CIdx::rho] ) / u[CIdx::rho];
+        return true;
     }
 
     static std::vector<std::string> primitiveVarNames()

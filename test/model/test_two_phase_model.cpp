@@ -453,3 +453,46 @@ TEST_CASE( "Face restriction bounds partial mass and compressible volume "
     CHECK( hydro::stateError<M>( u, params ) ==
            hydro::StateError::Composition );
 }
+
+TEST_CASE( "Shared flux leaves roundoff for the unsplit composition update",
+           "[multiphase][positivity][roundoff]" )
+{
+    using M = model::TwoPhaseModel;
+    M::Params params;
+    params.compressible_volume_fraction = true;
+    for ( int c : { M::CIdx::liquid_mass, M::CIdx::alpha } )
+        for ( Scalar endpoint : { 0.0, 1.0 } )
+        {
+            CAPTURE( c, endpoint );
+            Scalar p[M::nprim()]{}, u[M::ncons()], f[M::ncons()],
+                reference[M::ncons()];
+            p[M::PIdx::rho] = p[M::PIdx::p] = 1;
+            p[M::PIdx::alpha] = p[M::PIdx::liquid_mass_fraction] = endpoint;
+            M::primToCons( p, u, params );
+            M::fluxFromCons( u, 0, reference, params );
+            M::fluxFromCons( u, 0, f, params );
+            const Scalar tolerance = c == M::CIdx::alpha ? 1.e-12 : 1.e-10;
+            f[c] = ( 2 * endpoint - 1 ) *
+                   ( tolerance - 4 * Kokkos::epsilon_v<Scalar> );
+            Scalar trial[M::ncons()];
+            M::primToCons( p, trial, params );
+            trial[c] += f[c];
+            REQUIRE( hydro::isAdmissibleState<M>( trial, params ) );
+            CHECK_FALSE( hydro::admissibleContribution<M>( u, f, 1, 0, params,
+                                                           reference, 0 ) );
+            Scalar velocity = 0;
+            const Scalar theta =
+                hydro::limitFlux<M>( u, u, f, velocity, 0, 1, params );
+            REQUIRE( theta > 0 );
+            REQUIRE( theta < 1 );
+            for ( Scalar weight : { -1.0, 1.0 } )
+                CHECK( hydro::admissibleContribution<M>(
+                    u, f, weight, velocity, params, reference, 0 ) );
+            CHECK( u[c] == endpoint );
+
+            // A uniform state in the margin needs no flux correction.
+            M::fluxFromCons( trial, 0, f, params );
+            CHECK( hydro::limitFlux<M>( trial, trial, f, velocity, 0, 1,
+                                        params ) == 1 );
+        }
+}

@@ -194,12 +194,17 @@ admissibleContribution( const Scalar* u, const Scalar* f, Scalar weight,
     for ( int c = 0; c < M::ncons(); ++c )
         trial[c] = u[c] + weight * ( f[c] - reference[c] );
     if constexpr ( requires { M::has_level_set; } )
+    {
         trial[M::CIdx::alpha] =
             u[M::CIdx::alpha] +
             weight * ( ( f[M::CIdx::alpha] - reference[M::CIdx::alpha] ) -
                        M::volumeDilatationCoefficient( u, params ) *
                            ( speed - local_velocity ) );
-    return isAdmissibleState<M>( trial, params );
+        return isAdmissibleState<M>( trial, params ) &&
+               M::validFluxComposition( u, trial );
+    }
+    else
+        return isAdmissibleState<M>( trial, params );
 }
 
 //! Hu, Adams & Shu (JCP 2013). With weights proportional to 1/dx,
