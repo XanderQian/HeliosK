@@ -185,6 +185,56 @@ KOKKOS_INLINE_FUNCTION Scalar fluidVolume( const View& v, int cb, int i, int j,
         return v( cb, i, j );
 }
 
+//! Use the same recipient criterion for the wall stress, the explicit
+//! diffusion limit and the redistribution. An isolated sliver has no pool.
+template <std::size_t NSD, class Space>
+struct MixingStencil
+{
+    using geometry = CutCellMesh<Scalar, NSD, Space>;
+    typename geometry::scalar_cell_view alpha;
+    typename geometry::vec_cell_view normals;
+    typename geometry::face_aperture_view aperture;
+    Kokkos::View<int**, Kokkos::LayoutRight, Space> physical;
+    Kokkos::Array<int, NSD> cells{};
+    int ng = 0;
+    Scalar threshold = 0;
+
+    MixingStencil() = default;
+    template <class Mesh>
+    MixingStencil( const Mesh& mesh, const geometry& cut, Scalar mix_threshold )
+        : alpha( cut.volumeFraction() )
+        , normals( cut.wallNormal() )
+        , aperture( cut.faceAperture() )
+        , physical( mesh.template physicalBoundaryMasks<Space>() )
+        , ng( cut.haloWidth() )
+        , threshold( mix_threshold )
+    {
+        for ( std::size_t d = 0; d < NSD; ++d )
+            cells[d] = cut.blockCells()[d];
+    }
+
+    KOKKOS_INLINE_FUNCTION int targets( int b, int cb, int i, int j, int k,
+                                        int offsets[][3],
+                                        Scalar* weights ) const
+    {
+        int count = 0;
+        findMixingTargets<NSD>( b, cb, i, j, k, ng, cells, alpha, normals,
+                                aperture, physical, threshold, offsets, weights,
+                                count );
+        return count;
+    }
+
+    KOKKOS_INLINE_FUNCTION bool isDonor( int b, int cb, int i, int j, int k,
+                                         Scalar fraction ) const
+    {
+        if ( fraction >= threshold )
+            return false;
+        int offsets[NSD][3];
+        Scalar weights[NSD];
+        return targets( b, cb, i, j, k, offsets, weights ) > 0;
+    }
+};
+
 } // namespace impl
 
 //---------------------------------------------------------------------------//
@@ -197,11 +247,14 @@ KOKKOS_INLINE_FUNCTION Scalar fluidVolume( const View& v, int cb, int i, int j,
 //! the entire step if a pool or isolated cell is inadmissible.
 template <class ModelType, class FieldType, class MeshType, class CutMeshType>
     requires model::UsesEulerFlux<ModelType>::value
-void applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
-                              FieldType& tentative_w, const MeshType& mesh,
-                              const CutMeshType& cut_mesh,
-                              const typename ModelType::Params&,
-                              const Scalar dt, const Scalar mix_threshold )
+// NVCC stores the extended-lambda copy functions per translation unit.
+// Keep their callers local when both a test and the solver instantiate them.
+static void
+applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
+                         FieldType& tentative_w, const MeshType& mesh,
+                         const CutMeshType& cut_mesh,
+                         const typename ModelType::Params&, const Scalar dt,
+                         const Scalar mix_threshold )
 {
     if ( dt <= 0 )
         return;
@@ -209,20 +262,16 @@ void applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
     constexpr int ncons = ModelType::ncons();
     using exec_space = typename FieldType::execution_space;
     using mem_space = typename FieldType::memory_space;
-    const int ng = cut_mesh.haloWidth();
-    const auto shape = cut_mesh.blockCells();
-    Kokkos::Array<int, dim> bc{};
+    const impl::MixingStencil<dim, mem_space> stencil( mesh, cut_mesh,
+                                                       mix_threshold );
+    const int ng = stencil.ng;
+    const auto bc = stencil.cells;
     int cells = 1;
     for ( int d = 0; d < dim; ++d )
-    {
-        bc[d] = shape[d];
         cells *= bc[d];
-    }
     const auto ids = cut_mesh.cutBlockIds();
-    const auto alpha = cut_mesh.volumeFraction();
-    const auto normals = cut_mesh.wallNormal();
-    const auto aperture = cut_mesh.faceAperture();
-    const auto physical = mesh.template physicalBoundaryMasks<mem_space>();
+    const auto alpha = stencil.alpha;
+    const auto physical = stencil.physical;
     const auto u = state.view(), w = tentative_w.view(), r = rhs_out.view();
     const auto range =
         Kokkos::RangePolicy<exec_space>( 0, cut_mesh.numCutBlocks() * cells );
@@ -239,9 +288,7 @@ void applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
             int targets[dim][3]{}, count = 0;
             Scalar xi[dim]{};
             if ( a > 0 && a < mix_threshold )
-                impl::findMixingTargets<dim>(
-                    b, cb, i, j, k, ng, bc, alpha, normals, aperture, physical,
-                    mix_threshold, targets, xi, count );
+                count = stencil.targets( b, cb, i, j, k, targets, xi );
             for ( int c = 0; c < ncons; ++c )
                 field::component( r, b, i, j, k, c ) = 0;
             for ( int t = 0; t < count; ++t )
@@ -333,9 +380,7 @@ void applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
             int targets[dim][3]{}, count = 0;
             Scalar xi[dim]{};
             if ( a < mix_threshold )
-                impl::findMixingTargets<dim>(
-                    b, cb, i, j, k, ng, bc, alpha, normals, aperture, physical,
-                    mix_threshold, targets, xi, count );
+                count = stencil.targets( b, cb, i, j, k, targets, xi );
             for ( int c = 0; c < ncons; ++c )
             {
                 Scalar mixed = 0;

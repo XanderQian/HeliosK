@@ -26,8 +26,8 @@ namespace ibm
     1. Layer-by-layer upwind normal extrapolation (l = 1 .. num_solid_ghost)
        of unflipped fluid primitives from active cells (layer < l) into solid
        ghost cells, syncing inter-block halos after each layer.
-    2. Single-pass slip-wall normal velocity reflection applied once across all
-       ghost layers l = 1 .. num_solid_ghost, preserving rho and E, followed by
+    2. Single-pass velocity reflection (normal for slip, all components for
+       no-slip) across all ghost layers, preserving rho and E, followed by
        one final halo synchronization.
 */
 namespace impl
@@ -322,7 +322,7 @@ void extrapolateFluidPrimitives( FieldType& state, const CutMeshType& cut_mesh,
 }
 
 //---------------------------------------------------------------------------//
-//! Reflect normal momentum once across all solid ghost layers 1..Ng and sync.
+//! Reflect momentum once across all solid ghost layers 1..Ng and sync.
 template <class ModelType, class FieldType, class CutMeshType, class SyncFn>
     requires model::UsesEulerFlux<ModelType>::value
 void extrapolateSolidGhosts( FieldType& state, const CutMeshType& cut_mesh,
@@ -350,9 +350,11 @@ void extrapolateSolidGhosts( FieldType& state, const CutMeshType& cut_mesh,
         const auto wnorm_v = cut_mesh.wallNormal();
         const auto u_view = state.view();
 
-        // Reflect normal momentum component once across all ghost layers,
-        // leaving density and total energy strictly unchanged (|u_g|^2 ==
-        // |u|^2).
+        // A stationary adiabatic wall mirrors all velocity components when
+        // shear is active. Both reflections preserve density and total energy.
+        bool no_slip = false;
+        if constexpr ( model::IsViscousModel<ModelType>::value )
+            no_slip = params.enabled && ModelType::shearViscosity( params ) > 0;
         Kokkos::parallel_for(
             "ibm_reflect_solid_ghosts",
             Kokkos::RangePolicy<exec_space>( 0, total ),
@@ -360,6 +362,7 @@ void extrapolateSolidGhosts( FieldType& state, const CutMeshType& cut_mesh,
                 // NVCC requires capture before the first if constexpr.
                 (void)wnorm_v;
                 (void)u_view;
+                (void)no_slip;
                 const int cb = coords_v( idx, 0 );
                 const int b = cut_ids( cb );
                 const int i = coords_v( idx, 1 );
@@ -396,7 +399,9 @@ void extrapolateSolidGhosts( FieldType& state, const CutMeshType& cut_mesh,
 
                 for ( int d = 0; d < dim_int; ++d )
                 {
-                    const Scalar refl = mom[d] - Scalar( 2.0 ) * mom_n * n[d];
+                    const Scalar refl =
+                        no_slip ? -mom[d]
+                                : mom[d] - Scalar( 2.0 ) * mom_n * n[d];
                     if constexpr ( NSD == 3 )
                         u_view( b, i, j, k, CIdx::rhou + d ) = refl;
                     else

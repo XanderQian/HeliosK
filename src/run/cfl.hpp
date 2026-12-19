@@ -12,7 +12,10 @@
 #include <Kokkos_Core.hpp>
 #include <mpi.h>
 
+#include "field/field.hpp"
+#include "ibm/conservative_mixing.hpp"
 #include "ibm/cut_cell_mesh.hpp"
+#include "ibm/wall_riemann.hpp"
 #include "model/model.hpp"
 #include "physics/physical_constants.hpp"
 #include "types.hpp"
@@ -230,7 +233,8 @@ struct ParabolicCFL
     template <std::size_t NSD>
     KOKKOS_INLINE_FUNCTION static Scalar
     inverseDt( const Scalar* P, const Kokkos::Array<Scalar, NSD>& inv_dx,
-               const Params& params ) noexcept
+               const Params& params, Scalar wall_metric = 0,
+               Scalar volume_fraction = 1 ) noexcept
     {
         const Scalar rho = P[M::PIdx::rho];
         const Scalar mu = M::shearViscosity( params );
@@ -247,7 +251,9 @@ struct ParabolicCFL
         Scalar metric = 0.0;
         for ( std::size_t d = 0; d < NSD; ++d )
             metric += inv_dx[d] * inv_dx[d];
-        return Scalar( 2.0 ) * diffusivity * metric;
+        return ( 2 * diffusivity * metric +
+                 momentum_diffusivity * wall_metric ) /
+               volume_fraction;
     }
 
     template <class FieldType, class MeshType>
@@ -256,7 +262,8 @@ struct ParabolicCFL
         const Scalar cfl,
         const ibm::CutCellMesh<Scalar, FieldType::num_space_dim,
                                typename FieldType::memory_space>* cut_mesh =
-            nullptr )
+            nullptr,
+        Scalar mix_threshold = 0.5 )
     {
         if ( !params.enabled )
             return std::numeric_limits<Scalar>::max();
@@ -275,13 +282,15 @@ struct ParabolicCFL
         const bool has_cut = ( cut_mesh != nullptr && cut_mesh->isActive() );
         Kokkos::View<int*, mem_space> blk_class;
         Kokkos::View<int*, mem_space> to_cut;
+        ibm::impl::MixingStencil<NSD, mem_space> stencil;
         typename ibm::CutCellMesh<Scalar, NSD, mem_space>::scalar_cell_view
-            alpha_v;
+            wall_area;
         if ( has_cut )
         {
             blk_class = cut_mesh->blockClasses();
             to_cut = cut_mesh->blockToCutIndex();
-            alpha_v = cut_mesh->volumeFraction();
+            stencil = { mesh, *cut_mesh, mix_threshold };
+            wall_area = cut_mesh->wallArea();
         }
         constexpr int pure_solid_val =
             static_cast<int>( ibm::BlockClass::PureSolid );
@@ -299,66 +308,71 @@ struct ParabolicCFL
                 Kokkos::MDRangePolicy<exec_space, Kokkos::Rank<NSD + 1>,
                                       Kokkos::IndexType<long>>;
 
+            // Evaluate the same wall length as the momentum flux. For
+            // mixed donors use the minimum recipient volume in the rate
+            // estimate, so a vanishing sliver does not collapse the step.
+            const auto rate = KOKKOS_LAMBDA( long b, long i, long j, long k )
+            {
+                if ( has_cut && blk_class( b ) == pure_solid_val )
+                    return Scalar( 0 );
+                const int cb = has_cut ? to_cut( b ) : -1;
+                Scalar alpha = 1, area = 0;
+                if ( cb >= 0 )
+                {
+                    alpha =
+                        ibm::impl::fluidVolume( stencil.alpha, cb, i, j, k );
+                    area = ibm::impl::fluidVolume( wall_area, cb, i, j, k );
+                    if ( alpha <= 0 )
+                        return Scalar( 0 );
+                }
+                Scalar C[ncons], P[nprim];
+                for ( int m = 0; m < ncons; ++m )
+                    C[m] = field::component( u_view, b, i, j, k, m );
+                M::consToPrim( C, P, params );
+                Kokkos::Array<Scalar, NSD> metric;
+                for ( std::size_t d = 0; d < NSD; ++d )
+                    metric[d] = inv_dx( b, d );
+                const bool mixed =
+                    cb >= 0 && stencil.isDonor( b, cb, i, j, k, alpha );
+                Scalar wall_metric = 0;
+                if ( area > 0 )
+                {
+                    Scalar normal[NSD];
+                    Scalar area_per_volume = area;
+                    for ( std::size_t d = 0; d < NSD; ++d )
+                    {
+                        normal[d] =
+                            field::component( stencil.normals, cb, i, j, k, d );
+                        area_per_volume *= metric[d];
+                    }
+                    wall_metric = area_per_volume *
+                                  ibm::inverseWallDistance( normal, metric,
+                                                            alpha, mixed );
+                }
+                return inverseDt( P, metric, params, wall_metric,
+                                  mixed ? mix_threshold : alpha );
+            };
             if constexpr ( NSD == 3 )
-            {
                 Kokkos::parallel_reduce(
                     "parabolic_cfl", policy_t( cmin, cmax ),
-                    KOKKOS_LAMBDA( const long b, const long i, const long j,
-                                   const long k, Scalar& max_rate ) {
-                        if ( has_cut )
-                        {
-                            if ( blk_class( b ) == pure_solid_val )
-                                return;
-                            const int cb = to_cut( b );
-                            if ( cb >= 0 &&
-                                 alpha_v( cb, i, j, k ) <= Scalar( 0.0 ) )
-                                return;
-                        }
-                        Scalar C[ncons], P[nprim];
-                        for ( int m = 0; m < ncons; ++m )
-                            C[m] = u_view( b, i, j, k, m );
-                        M::consToPrim( C, P, params );
-                        Kokkos::Array<Scalar, 3> block_inv_dx = {
-                            inv_dx( b, 0 ), inv_dx( b, 1 ), inv_dx( b, 2 ) };
-                        const Scalar r =
-                            inverseDt<3>( P, block_inv_dx, params );
-                        if ( !Kokkos::isfinite( r ) )
-                            max_rate = std::numeric_limits<Scalar>::infinity();
-                        else if ( r > max_rate )
-                            max_rate = r;
+                    KOKKOS_LAMBDA( long b, long i, long j, long k,
+                                   Scalar& maximum ) {
+                        const Scalar r = rate( b, i, j, k );
+                        maximum = Kokkos::isfinite( r )
+                                      ? Kokkos::max( maximum, r )
+                                      : Kokkos::infinity_v<Scalar>;
                     },
                     Kokkos::Max<Scalar>( local_max_rate ) );
-            }
             else
-            {
                 Kokkos::parallel_reduce(
                     "parabolic_cfl", policy_t( cmin, cmax ),
-                    KOKKOS_LAMBDA( const long b, const long i, const long j,
-                                   Scalar& max_rate ) {
-                        if ( has_cut )
-                        {
-                            if ( blk_class( b ) == pure_solid_val )
-                                return;
-                            const int cb = to_cut( b );
-                            if ( cb >= 0 &&
-                                 alpha_v( cb, i, j ) <= Scalar( 0.0 ) )
-                                return;
-                        }
-                        Scalar C[ncons], P[nprim];
-                        for ( int m = 0; m < ncons; ++m )
-                            C[m] = u_view( b, i, j, m );
-                        M::consToPrim( C, P, params );
-                        Kokkos::Array<Scalar, 2> block_inv_dx = {
-                            inv_dx( b, 0 ), inv_dx( b, 1 ) };
-                        const Scalar r =
-                            inverseDt<2>( P, block_inv_dx, params );
-                        if ( !Kokkos::isfinite( r ) )
-                            max_rate = std::numeric_limits<Scalar>::infinity();
-                        else if ( r > max_rate )
-                            max_rate = r;
+                    KOKKOS_LAMBDA( long b, long i, long j, Scalar& maximum ) {
+                        const Scalar r = rate( b, i, j, 0 );
+                        maximum = Kokkos::isfinite( r )
+                                      ? Kokkos::max( maximum, r )
+                                      : Kokkos::infinity_v<Scalar>;
                     },
                     Kokkos::Max<Scalar>( local_max_rate ) );
-            }
         }
 
         Scalar global_max_rate = local_max_rate;

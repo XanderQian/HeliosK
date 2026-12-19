@@ -252,6 +252,23 @@ void computeViscousFluxDir( FaceFieldType& flux_field,
     }
 }
 
+//---------------------------------------------------------------------------//
+//! Add shear, normal stress and heat conduction before limiting and refluxing.
+template <class ModelType, class Faces, class CellFieldType, class MeshType>
+    requires model::IsViscousModel<ModelType>::value
+void addViscousFlux( Faces& faces, const CellFieldType& state,
+                     const MeshType& mesh,
+                     const typename ModelType::Params& params )
+{
+    computeViscousFluxDir<0, ModelType>( faces.template flux<0>(), state, mesh,
+                                         params );
+    computeViscousFluxDir<1, ModelType>( faces.template flux<1>(), state, mesh,
+                                         params );
+    if constexpr ( CellFieldType::num_space_dim == 3 )
+        computeViscousFluxDir<2, ModelType>( faces.template flux<2>(), state,
+                                             mesh, params );
+}
+
 } // namespace equation
 } // namespace heliosk
 

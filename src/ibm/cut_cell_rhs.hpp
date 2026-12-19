@@ -5,6 +5,7 @@
 
 #include "equation/euler_flux.hpp"
 #include "equation/face_flux.hpp"
+#include "equation/viscous_flux.hpp"
 #include "hydro/riemann/riemann.hpp"
 #include "ibm/conservative_mixing.hpp"
 #include "ibm/cut_cell_mesh.hpp"
@@ -20,14 +21,44 @@ namespace ibm
 //---------------------------------------------------------------------------//
 /*!
   \file cut_cell_rhs.hpp
-  \brief Unified cut-cell finite-volume spatial discretization for Euler.
+  \brief Unified cut-cell finite-volume spatial discretization for Euler and NS.
 
   Evaluates high-order non-degrading face fluxes once across all blocks using
   the extrapolated solid ghost cells, computes standard flux divergence on
   PureFluid blocks, zeros PureSolid blocks, accumulates aperture-weighted
-  fluxes plus exact closed-form rigid-wall Riemann fluxes on CutBlocks, and
+  fluxes plus wall pressure and viscous traction on CutBlocks, and
   stabilizes small cut cells via atomic-free gather Conservative Mixing.
 */
+template <class ModelType, class SoundSpeedType, std::size_t NSD, class Space,
+          class InvDx>
+KOKKOS_INLINE_FUNCTION void stationaryWallFlux(
+    const Scalar* primitive, const typename ModelType::Params& params,
+    const InvDx& inv_dx, const impl::MixingStencil<NSD, Space>& stencil, int b,
+    int cb, int i, int j, int k, Scalar alpha, Scalar* flux )
+{
+    Scalar normal[NSD];
+    for ( std::size_t d = 0; d < NSD; ++d )
+        normal[d] = field::component( stencil.normals, cb, i, j, k, d );
+    ExactWallRiemann<ModelType, SoundSpeedType>::template wallFlux<NSD>(
+        primitive, normal, params, flux );
+    if constexpr ( model::IsViscousModel<ModelType>::value )
+    {
+        if ( params.enabled )
+        {
+            Kokkos::Array<Scalar, NSD> metric;
+            for ( std::size_t d = 0; d < NSD; ++d )
+                metric[d] = inv_dx( b, d );
+            const bool mixed = stencil.isDonor( b, cb, i, j, k, alpha );
+            addWallTraction<ModelType>(
+                primitive, normal,
+                inverseWallDistance( normal, metric, alpha, mixed ), params,
+                flux );
+        }
+    }
+}
+
+//---------------------------------------------------------------------------//
+//! Assemble the aperture-weighted fluxes and redistribute small-cell updates.
 template <class ModelType, class ReconstructorType, class RiemannType,
           class SoundSpeedType, class CellFieldType, class MeshType,
           class CutMeshType>
@@ -51,6 +82,8 @@ void computeCutCellEulerRHS( CellFieldType& rhs, const CellFieldType& state,
     // blocks.
     equation::computeEulerFlux<ModelType, ReconstructorType, RiemannType>(
         face_flux, state, params );
+    if constexpr ( model::IsViscousModel<ModelType>::value )
+        equation::addViscousFlux<ModelType>( face_flux, state, mesh, params );
     equation::limitFaceFluxes<ModelType>( state, face_flux, mesh, params, dt );
     face_flux.synchronize();
 
@@ -170,7 +203,8 @@ void computeCutCellEulerRHS( CellFieldType& rhs, const CellFieldType& state,
         const auto cut_ids = cut_mesh.cutBlockIds();
         const auto alpha_v = cut_mesh.volumeFraction();
         const auto warea_v = cut_mesh.wallArea();
-        const auto wnorm_v = cut_mesh.wallNormal();
+        const impl::MixingStencil<NSD, mem_space> stencil( mesh, cut_mesh,
+                                                           mix_threshold );
         const auto ap_v = cut_mesh.faceAperture();
 
         if constexpr ( NSD == 3 )
@@ -202,15 +236,13 @@ void computeCutCellEulerRHS( CellFieldType& rhs, const CellFieldType& state,
                     Scalar F_wall[ncons]{};
                     if ( sw > Scalar( 0.0 ) )
                     {
-                        Scalar C[ncons], P[nprim], nw[3];
+                        Scalar C[ncons], P[nprim];
                         for ( int c = 0; c < ncons; ++c )
                             C[c] = u_view( b, i, j, k, c );
                         ModelType::consToPrim( C, P, params );
-                        nw[0] = wnorm_v( cb, i, j, k, 0 );
-                        nw[1] = wnorm_v( cb, i, j, k, 1 );
-                        nw[2] = wnorm_v( cb, i, j, k, 2 );
-                        ExactWallRiemann<ModelType, SoundSpeedType>::
-                            template wallFlux<3>( P, nw, params, F_wall );
+                        stationaryWallFlux<ModelType, SoundSpeedType>(
+                            P, params, inv_dx, stencil, b, cb, i, j, k, alpha,
+                            F_wall );
                     }
 
                     const Scalar inv_vol =
@@ -268,14 +300,13 @@ void computeCutCellEulerRHS( CellFieldType& rhs, const CellFieldType& state,
                     Scalar F_wall[ncons]{};
                     if ( sw > Scalar( 0.0 ) )
                     {
-                        Scalar C[ncons], P[nprim], nw[2];
+                        Scalar C[ncons], P[nprim];
                         for ( int c = 0; c < ncons; ++c )
                             C[c] = u_view( b, i, j, c );
                         ModelType::consToPrim( C, P, params );
-                        nw[0] = wnorm_v( cb, i, j, 0 );
-                        nw[1] = wnorm_v( cb, i, j, 1 );
-                        ExactWallRiemann<ModelType, SoundSpeedType>::
-                            template wallFlux<2>( P, nw, params, F_wall );
+                        stationaryWallFlux<ModelType, SoundSpeedType>(
+                            P, params, inv_dx, stencil, b, cb, i, j, 0, alpha,
+                            F_wall );
                     }
 
                     const Scalar inv_vol =

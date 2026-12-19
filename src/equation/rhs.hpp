@@ -64,17 +64,7 @@ void computeRHS( CellFieldType& rhs, const CellFieldType& state,
         // be computed before coarse-fine flux synchronization. That makes the
         // conservation fix at refinement interfaces apply to the total flux.
         if constexpr ( model::IsViscousModel<ModelType>::value )
-        {
-            computeViscousFluxDir<0, ModelType>( face_flux.template flux<0>(),
-                                                 state, mesh, params );
-            computeViscousFluxDir<1, ModelType>( face_flux.template flux<1>(),
-                                                 state, mesh, params );
-            if constexpr ( NSD == 3 )
-            {
-                computeViscousFluxDir<2, ModelType>(
-                    face_flux.template flux<2>(), state, mesh, params );
-            }
-        }
+            addViscousFlux<ModelType>( face_flux, state, mesh, params );
 
         limitFaceFluxes<ModelType>( state, face_flux, mesh, params, dt );
         // Collective across MPI ranks even when a rank owns zero local blocks.
