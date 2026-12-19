@@ -13,6 +13,7 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include "amr/amr_config.hpp"
 #include "laser/ablation_pressure.hpp"
 #include "laser/laser_source.hpp"
 #include "laser/surface_absorption.hpp"
@@ -28,6 +29,8 @@ struct Input
 {
     std::array<Scalar, 3> low, high;
     std::array<int, 3> cells, blocks;
+    Cabana::Grid::AdaptiveBlockOrder order =
+        Cabana::Grid::AdaptiveBlockOrder::Morton;
     std::array<bool, 3> periodic{};
     Liquid liquid;
     InitialCondition drop;
@@ -77,8 +80,8 @@ inline Input readInput( const YAML::Node& root )
     checkKeys( mesh, "mesh",
                { "low_corner", "high_corner", "num_cells", "periodic" } );
     checkKeys( amr, "amr",
-               { "enable", "max_level", "block_cells", "regrid_interval",
-                 "geometry" } );
+               { "enable", "max_level", "order", "block_cells",
+                 "regrid_interval", "geometry" } );
     checkKeys( phases, "phases",
                { "rho_liquid", "rho_gas", "mu_liquid", "mu_gas", "sigma" } );
     checkKeys( drop, "droplet",
@@ -104,6 +107,8 @@ inline Input readInput( const YAML::Node& root )
     cfg.cells = mesh["num_cells"].as<std::array<int, 3>>();
     if ( mesh["periodic"] )
         cfg.periodic = mesh["periodic"].as<std::array<bool, 3>>();
+    if ( amr["order"] )
+        cfg.order = heliosk::amr::blockOrder( amr["order"].as<std::string>() );
     cfg.blocks = amr["block_cells"].as<std::array<int, 3>>();
     cfg.level = amr["enable"].as<bool>() ? amr["max_level"].as<int>() : 0;
     cfg.interval = amr["regrid_interval"].as<int>( 4 );

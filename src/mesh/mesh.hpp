@@ -26,7 +26,7 @@ namespace mesh
   Wraps Cabana::Grid's AdaptiveMesh hierarchy:
 
     1. GlobalMesh<AdaptiveMesh> - domain bounds, block tiling, refinement ratio;
-    2. GlobalGrid<AdaptiveMesh> - 2:1-balanced Morton octree & MPI ownership;
+    2. GlobalGrid<AdaptiveMesh> - 2:1-balanced block forest & MPI ownership;
     3. LocalGrid<AdaptiveMesh>  - local leaf block index spaces and geometry.
 
   Whether max_level == 0 (single-level tiled blocks) or max_level > 0 (adaptive
@@ -76,6 +76,7 @@ class Mesh
       \param max_level        Maximum refinement depth (0 = uniform blocks).
       \param block_cells_hint Optional per-axis block size (0 = auto tile).
       \param refine_dim       Per-axis permission to refine by 2x per level.
+      \param order            Leaf order for contiguous MPI rank partitions.
     */
     Mesh( MPI_Comm comm, const std::array<Scalar, NumDim>& low_corner,
           const std::array<Scalar, NumDim>& high_corner,
@@ -83,10 +84,13 @@ class Mesh
           const std::array<bool, NumDim>& periodic, const int halo_width,
           const int max_level = 0,
           const std::array<int, NumDim>& block_cells_hint = {},
-          const std::array<bool, NumDim>& refine_dim = defaultRefineDim() )
+          const std::array<bool, NumDim>& refine_dim = defaultRefineDim(),
+          Cabana::Grid::AdaptiveBlockOrder order =
+              Cabana::Grid::AdaptiveBlockOrder::Morton )
     {
-        const auto shape = Cabana::Grid::resolveAdaptiveBlockShape<NumDim>(
+        auto shape = Cabana::Grid::resolveAdaptiveBlockShape<NumDim>(
             num_cells, halo_width, max_level, block_cells_hint, refine_dim );
+        shape.order = order;
         _global_mesh = Cabana::Grid::createAdaptiveGlobalMesh(
             low_corner, high_corner, shape, max_level );
         _global_grid = Cabana::Grid::createAdaptiveGlobalGrid(
@@ -263,7 +267,7 @@ class Mesh
     /*!
       \brief Repartition a checkpoint forest before allocating its fields.
 
-      \param leaves Identical global Morton sequence on all ranks. Restore
+      \param leaves Identical global curve order on all ranks. Restore
       data for local blocks using the new grid's localBeginGid().
     */
     void restoreLeaves( std::vector<block_id_type> leaves )

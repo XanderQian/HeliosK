@@ -93,7 +93,7 @@ Solver::Solver( MPI_Comm comm, const io::SimulationInput& input )
                  : ReconstructorType::requiredNumGhost(),
 #endif
              input.amr.effectiveMaxLevel(), input.amr.block_cells,
-             input.amr.refine_dim )
+             input.amr.refine_dim, input.amr.order )
     , _state( "conserved_state", _mesh.localGrid() )
     , _stage( "rk_stage", _mesh.localGrid() )
     , _rhs( "rhs", _mesh.localGrid() )

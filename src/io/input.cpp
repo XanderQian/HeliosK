@@ -630,6 +630,9 @@ SimulationInput parseNode( const YAML::Node& root )
             else if ( amr_node["enabled"] )
                 cfg.amr.enabled = amr_node["enabled"].as<bool>();
 
+            if ( amr_node["order"] )
+                cfg.amr.order =
+                    amr::blockOrder( amr_node["order"].as<std::string>() );
             if ( amr_node["max_level"] )
                 cfg.amr.max_level = amr_node["max_level"].as<int>();
             if ( amr_node["block_cells"] )

@@ -44,6 +44,13 @@ namespace Grid
 {
 
 //---------------------------------------------------------------------------//
+//! Spatial ordering of leaf blocks before contiguous MPI partitioning.
+enum class AdaptiveBlockOrder
+{
+    Morton,
+    Hilbert
+};
+
 //! Logical coordinate of one block inside an octree/quadtree hierarchy.
 template <std::size_t NumSpaceDim>
 struct AdaptiveBlockId
@@ -112,6 +119,37 @@ mortonEncode( const std::array<std::uint32_t, NumSpaceDim>& c ) noexcept
     }
 }
 
+//! Axes to transposed Hilbert distance (Skilling, 2004). All leaves use
+//! the same enclosing power-of-two cube and finest-level coordinates.
+template <std::size_t D>
+constexpr std::uint64_t hilbertEncode( std::array<std::uint32_t, D> x,
+                                       unsigned bits ) noexcept
+{
+    const std::uint32_t top = std::uint32_t{ 1 } << ( bits - 1 );
+    for ( auto q = top; q > 1; q >>= 1 )
+        for ( std::size_t d = 0; d < D; ++d )
+        {
+            if ( x[d] & q )
+                x[0] ^= q - 1;
+            else
+            {
+                const auto swap = ( x[0] ^ x[d] ) & ( q - 1 );
+                x[0] ^= swap;
+                x[d] ^= swap;
+            }
+        }
+    for ( std::size_t d = 1; d < D; ++d )
+        x[d] ^= x[d - 1];
+    std::uint32_t mask = 0;
+    for ( auto q = top; q > 1; q >>= 1 )
+        if ( x[D - 1] & q )
+            mask ^= q - 1;
+    std::array<std::uint32_t, D> digits{};
+    for ( std::size_t d = 0; d < D; ++d )
+        digits[D - 1 - d] = x[d] ^ mask;
+    return mortonEncode<D>( digits );
+}
+
 template <std::size_t NumSpaceDim>
 constexpr bool
 adaptiveMortonLess( const AdaptiveBlockId<NumSpaceDim>& a,
@@ -172,6 +210,8 @@ struct AdaptiveBlockShape
     std::array<int, NumSpaceDim> root_blocks{};
     std::array<int, NumSpaceDim> block_cells{};
     std::array<int, NumSpaceDim> refine_ratio{};
+
+    AdaptiveBlockOrder order = AdaptiveBlockOrder::Morton;
 
     int numChildren() const noexcept
     {
@@ -474,7 +514,7 @@ createAdaptiveGlobalMesh( const std::array<Scalar, NumSpaceDim>& low_corner,
 
 //---------------------------------------------------------------------------//
 /*!
-  \brief GlobalGrid specialization for AdaptiveMesh: 2:1-balanced Morton octree.
+  \brief GlobalGrid specialization for AdaptiveMesh: 2:1-balanced block forest.
 */
 template <class Scalar, std::size_t NumSpaceDim>
 class GlobalGrid<AdaptiveMesh<Scalar, NumSpaceDim>>
@@ -500,7 +540,7 @@ class GlobalGrid<AdaptiveMesh<Scalar, NumSpaceDim>>
     /*!
       \brief Recover a complete forest in checkpoint order.
 
-      All ranks supply the same global leaves in strictly increasing Morton
+      All ranks supply the same global leaves in strictly increasing curve
       order. Their indices are preserved as global ids for the field records.
       Ownership is recomputed for the current communicator.
     */
@@ -779,14 +819,7 @@ class GlobalGrid<AdaptiveMesh<Scalar, NumSpaceDim>>
 
         std::vector<block_id_type> next_leaves( active_set.begin(),
                                                 active_set.end() );
-        const auto& rr = shape().refine_ratio;
-        std::sort(
-            next_leaves.begin(), next_leaves.end(),
-            [max_lvl, &rr]( const block_id_type& a, const block_id_type& b )
-            {
-                return Impl::adaptiveMortonLess<NumSpaceDim>( a, b, max_lvl,
-                                                              rr );
-            } );
+        sortLeaves( next_leaves );
 
         if ( next_leaves == _leaves )
             return false;
@@ -1112,11 +1145,61 @@ class GlobalGrid<AdaptiveMesh<Scalar, NumSpaceDim>>
         }
     }
 
+    unsigned hilbertBits() const
+    {
+        unsigned bits = 1;
+        for ( std::size_t d = 0; d < NumSpaceDim; ++d )
+        {
+            const auto count =
+                std::uint64_t( shape().root_blocks[d] )
+                << ( shape().refine_ratio[d] == 2 ? maxLevel() : 0 );
+            while ( ( std::uint64_t{ 1 } << bits ) < count )
+                ++bits;
+        }
+        if ( bits > 64 / NumSpaceDim )
+            throw std::runtime_error(
+                "AdaptiveMesh: Hilbert index exceeds 64 bits" );
+        return bits;
+    }
+
+    std::uint64_t hilbertKey( const block_id_type& leaf, unsigned bits ) const
+    {
+        auto anchor = leaf.coord;
+        for ( std::size_t d = 0; d < NumSpaceDim; ++d )
+            if ( shape().refine_ratio[d] == 2 )
+                anchor[d] <<= maxLevel() - leaf.level;
+        return Impl::hilbertEncode( anchor, bits );
+    }
+
+    void sortLeaves( std::vector<block_id_type>& leaves ) const
+    {
+        if ( shape().order == AdaptiveBlockOrder::Morton )
+        {
+            std::sort( leaves.begin(), leaves.end(),
+                       [this]( const auto& a, const auto& b )
+                       {
+                           return Impl::adaptiveMortonLess<NumSpaceDim>(
+                               a, b, maxLevel(), shape().refine_ratio );
+                       } );
+            return;
+        }
+
+        // Compute the rotation and reflection sequence once per leaf.
+        const unsigned bits = hilbertBits();
+        std::vector<std::pair<std::uint64_t, block_id_type>> keyed;
+        keyed.reserve( leaves.size() );
+        for ( const auto& leaf : leaves )
+            keyed.emplace_back( hilbertKey( leaf, bits ), leaf );
+        std::sort( keyed.begin(), keyed.end(),
+                   []( const auto& a, const auto& b )
+                   { return a.first < b.first; } );
+        for ( std::size_t i = 0; i < leaves.size(); ++i )
+            leaves[i] = keyed[i].second;
+    }
+
     void buildRootLeaves()
     {
         const auto& rb = shape().root_blocks;
-        const auto& rr = shape().refine_ratio;
-        const int max_lvl = maxLevel();
         std::vector<block_id_type> roots;
         if constexpr ( 3 == NumSpaceDim )
         {
@@ -1145,19 +1228,15 @@ class GlobalGrid<AdaptiveMesh<Scalar, NumSpaceDim>>
                 }
         }
 
-        std::sort(
-            roots.begin(), roots.end(),
-            [max_lvl, &rr]( const block_id_type& a, const block_id_type& b )
-            {
-                return Impl::adaptiveMortonLess<NumSpaceDim>( a, b, max_lvl,
-                                                              rr );
-            } );
+        sortLeaves( roots );
         installLeaves( std::move( roots ) );
     }
 
     //! Reject holes, overlaps and inadmissible neighbors before exposing gids.
     void validateForest() const
     {
+        const auto bits =
+            shape().order == AdaptiveBlockOrder::Hilbert ? hilbertBits() : 0u;
         std::vector<std::size_t> counts( maxLevel() + 1 );
         for ( int g = 0; g < numGlobalLeaves(); ++g )
         {
@@ -1169,11 +1248,13 @@ class GlobalGrid<AdaptiveMesh<Scalar, NumSpaceDim>>
                      static_cast<std::uint32_t>( numBlocks( blk.level, d ) ) )
                     throw std::runtime_error(
                         "AdaptiveMesh: leaf outside domain" );
-            if ( g > 0 &&
-                 !Impl::adaptiveMortonLess<NumSpaceDim>(
-                     _leaves[g - 1], blk, maxLevel(), shape().refine_ratio ) )
-                throw std::runtime_error(
-                    "AdaptiveMesh: leaves must be unique and Morton ordered" );
+            if ( g > 0 && !( bits ? hilbertKey( _leaves[g - 1], bits ) <
+                                        hilbertKey( blk, bits )
+                                  : Impl::adaptiveMortonLess<NumSpaceDim>(
+                                        _leaves[g - 1], blk, maxLevel(),
+                                        shape().refine_ratio ) ) )
+                throw std::runtime_error( "AdaptiveMesh: leaves must be unique "
+                                          "and in the configured curve order" );
             if ( blk.level > 0 &&
                  coveringLeafLevel( _leaf_map, blk.level - 1,
                                     parentId( blk ).coord ) >= 0 )

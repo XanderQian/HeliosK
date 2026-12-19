@@ -174,7 +174,8 @@ void InsVofSolver::run()
     int rank;
     MPI_Comm_rank( comm, &rank );
     vof::Mesh mesh( comm, cfg.low, cfg.high, cfg.cells, cfg.periodic, 4,
-                    cfg.level, cfg.blocks );
+                    cfg.level, cfg.blocks, vof::Mesh::defaultRefineDim(),
+                    cfg.order );
     const bool restarting = !cfg.restart.empty();
     vof::checkpoint::Instant instant;
     if ( restarting )
