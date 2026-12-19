@@ -3,10 +3,10 @@
 #include <Cabana_Grid.hpp>
 #include <catch2/catch_test_macros.hpp>
 
-#include "config.hpp"
 #include "ibm/cut_cell_mesh.hpp"
-#include "ibm/geometry_scene.hpp"
+#include "ibm/solid_geometry.hpp"
 #include "mesh/mesh.hpp"
+#include "solver/compressible_scheme.hpp"
 
 using heliosk::Dim;
 using heliosk::ReconstructorType;
@@ -14,7 +14,7 @@ using heliosk::Scalar;
 using heliosk::ibm::BlockClass;
 using heliosk::ibm::BoxConfig;
 using heliosk::ibm::CutCellMesh;
-using heliosk::ibm::GeometryScene;
+using heliosk::ibm::SolidGeometry;
 using heliosk::ibm::SphereConfig;
 using heliosk::mesh::Mesh;
 
@@ -38,7 +38,7 @@ TEST_CASE( "CutCellMesh classifies blocks, locks AMR max_level, and packs "
     Mesh<Scalar, Dim> mesh( MPI_COMM_WORLD, low, high, ncells, periodic, ng,
                             max_level, block_hint, refine_dim );
 
-    GeometryScene<Dim> scene;
+    SolidGeometry<Dim> scene;
     SphereConfig sp;
     sp.center.fill( Scalar( 0.5 ) );
     sp.radius = Scalar( 0.18 );

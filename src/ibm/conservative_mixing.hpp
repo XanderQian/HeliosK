@@ -1,18 +1,3 @@
-#ifndef HELIOSK_IBM_CONSERVATIVE_MIXING_HPP
-#define HELIOSK_IBM_CONSERVATIVE_MIXING_HPP
-
-#include <Kokkos_Core.hpp>
-
-#include "field/field.hpp"
-#include "ibm/cut_cell_mesh.hpp"
-#include "model/euler_model.hpp"
-#include "types.hpp"
-
-namespace heliosk
-{
-namespace ibm
-{
-
 //---------------------------------------------------------------------------//
 /*!
   \file conservative_mixing.hpp
@@ -21,9 +6,20 @@ namespace ibm
   Distribute each small volume over its normal-aligned neighbors before
   returning the resulting conservative neighborhood averages.
 */
-namespace impl
-{
+#ifndef HELIOSK_IBM_CONSERVATIVE_MIXING_HPP
+#define HELIOSK_IBM_CONSERVATIVE_MIXING_HPP
 
+#include <Kokkos_Core.hpp>
+
+#include "ibm/cut_cell_mesh.hpp"
+#include "math/precision.hpp"
+#include "mesh/field.hpp"
+#include "model/euler_model.hpp"
+
+namespace heliosk
+{
+namespace ibm
+{
 template <std::size_t NSD, class AlphaView, class NormView, class ApertureView,
           class PhysBcView>
 KOKKOS_INLINE_FUNCTION void findMixingTargets(
@@ -175,25 +171,15 @@ KOKKOS_INLINE_FUNCTION void findMixingTargets(
     }
 }
 
-template <class View>
-KOKKOS_INLINE_FUNCTION Scalar fluidVolume( const View& v, int cb, int i, int j,
-                                           int k )
-{
-    if constexpr ( View::rank == 4 )
-        return v( cb, i, j, k );
-    else
-        return v( cb, i, j );
-}
-
 //! Use the same recipient criterion for the wall stress, the explicit
 //! diffusion limit and the redistribution. An isolated sliver has no pool.
 template <std::size_t NSD, class Space>
 struct MixingStencil
 {
-    using geometry = CutCellMesh<Scalar, NSD, Space>;
-    typename geometry::scalar_cell_view alpha;
-    typename geometry::vec_cell_view normals;
-    typename geometry::face_aperture_view aperture;
+    using CutCells = CutCellMesh<Scalar, NSD, Space>;
+    typename CutCells::CellScalars alpha;
+    typename CutCells::CellVectors normals;
+    typename CutCells::FaceApertures aperture;
     Kokkos::View<int**, Kokkos::LayoutRight, Space> physical;
     Kokkos::Array<int, NSD> cells{};
     int ng = 0;
@@ -201,7 +187,7 @@ struct MixingStencil
 
     MixingStencil() = default;
     template <class Mesh>
-    MixingStencil( const Mesh& mesh, const geometry& cut, Scalar mix_threshold )
+    MixingStencil( const Mesh& mesh, const CutCells& cut, Scalar mix_threshold )
         : alpha( cut.volumeFraction() )
         , normals( cut.wallNormal() )
         , aperture( cut.faceAperture() )
@@ -235,8 +221,6 @@ struct MixingStencil
     }
 };
 
-} // namespace impl
-
 //---------------------------------------------------------------------------//
 //! Apply conservative volume-weighted redistribution. A donor i assigns
 //! fractions xi_ij of its extensive state and volume to regular neighbors j.
@@ -246,7 +230,7 @@ struct MixingStencil
 //! imply positive donor states by convexity. The RK acceptance test rejects
 //! the entire step if a pool or isolated cell is inadmissible.
 template <class ModelType, class FieldType, class MeshType, class CutMeshType>
-    requires model::UsesEulerFlux<ModelType>::value
+    requires model::EulerFluxModel<ModelType>
 // NVCC stores the extended-lambda copy functions per translation unit.
 // Keep their callers local when both a test and the solver instantiate them.
 static void
@@ -260,10 +244,10 @@ applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
         return;
     constexpr int dim = FieldType::num_space_dim;
     constexpr int ncons = ModelType::ncons();
-    using exec_space = typename FieldType::execution_space;
-    using mem_space = typename FieldType::memory_space;
-    const impl::MixingStencil<dim, mem_space> stencil( mesh, cut_mesh,
-                                                       mix_threshold );
+    using ExecutionSpace = typename FieldType::ExecutionSpace;
+    using FieldMemory = typename FieldType::FieldMemory;
+    const MixingStencil<dim, FieldMemory> stencil( mesh, cut_mesh,
+                                                   mix_threshold );
     const int ng = stencil.ng;
     const auto bc = stencil.cells;
     int cells = 1;
@@ -273,8 +257,8 @@ applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
     const auto alpha = stencil.alpha;
     const auto physical = stencil.physical;
     const auto u = state.view(), w = tentative_w.view(), r = rhs_out.view();
-    const auto range =
-        Kokkos::RangePolicy<exec_space>( 0, cut_mesh.numCutBlocks() * cells );
+    const auto range = Kokkos::RangePolicy<ExecutionSpace>(
+        0, cut_mesh.numCutBlocks() * cells );
 
     // The donor owns its stencil. Exchange signed axial weights so recipients
     // across a partition never need a second halo layer to rediscover it.
@@ -284,24 +268,24 @@ applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
             const int cb = index / cells, b = ids( cb ), q = index % cells;
             const int i = ng + q % bc[0], j = ng + q / bc[0] % bc[1],
                       k = dim == 3 ? ng + q / ( bc[0] * bc[1] ) : 0;
-            const Scalar a = impl::fluidVolume( alpha, cb, i, j, k );
+            const Scalar a = fluidVolume( alpha, cb, i, j, k );
             int targets[dim][3]{}, count = 0;
             Scalar xi[dim]{};
             if ( a > 0 && a < mix_threshold )
                 count = stencil.targets( b, cb, i, j, k, targets, xi );
             for ( int c = 0; c < ncons; ++c )
-                field::component( r, b, i, j, k, c ) = 0;
+                mesh::component( r, b, i, j, k, c ) = 0;
             for ( int t = 0; t < count; ++t )
             {
                 int axes = 0;
                 for ( int d = 0; d < dim; ++d )
                 {
-                    field::component( r, b, i, j, k, d ) +=
+                    mesh::component( r, b, i, j, k, d ) +=
                         xi[t] * targets[t][d];
                     axes += targets[t][d] != 0;
                 }
                 if ( axes > 1 )
-                    field::component( r, b, i, j, k, dim ) = 1;
+                    mesh::component( r, b, i, j, k, dim ) = 1;
             }
         } );
     // All ranks participate, even those without cut blocks.
@@ -313,12 +297,12 @@ applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
             const int cb = index / cells, b = ids( cb ), q = index % cells;
             const int i = ng + q % bc[0], j = ng + q / bc[0] % bc[1],
                       k = dim == 3 ? ng + q / ( bc[0] * bc[1] ) : 0;
-            Scalar volume = impl::fluidVolume( alpha, cb, i, j, k );
+            Scalar volume = fluidVolume( alpha, cb, i, j, k );
             if ( volume <= 0 || volume < mix_threshold )
                 return;
             Scalar total[ncons];
             for ( int c = 0; c < ncons; ++c )
-                total[c] = field::component( w, b, i, j, k, c );
+                total[c] = mesh::component( w, b, i, j, k, c );
             for ( int dz = dim == 3 ? -1 : 0; dz <= ( dim == 3 ? 1 : 0 ); ++dz )
                 for ( int dy = -1; dy <= 1; ++dy )
                     for ( int dx = -1; dx <= 1; ++dx )
@@ -334,18 +318,17 @@ applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
                         if ( outside )
                             continue;
                         const int x = i + dx, y = j + dy, z = k + dz;
-                        const Scalar a =
-                            impl::fluidVolume( alpha, cb, x, y, z );
+                        const Scalar a = fluidVolume( alpha, cb, x, y, z );
                         if ( a <= 0 || a >= mix_threshold )
                             continue;
                         const bool diagonal =
-                            field::component( r, b, x, y, z, dim ) != 0;
+                            mesh::component( r, b, x, y, z, dim ) != 0;
                         int axes = 0;
                         Scalar fraction = 0;
                         for ( int d = 0; d < dim; ++d )
                         {
                             const Scalar weight =
-                                field::component( r, b, x, y, z, d );
+                                mesh::component( r, b, x, y, z, d );
                             if ( diagonal && weight != -shift[d] )
                             {
                                 fraction = 0;
@@ -362,10 +345,10 @@ applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
                         volume += fraction * a;
                         for ( int c = 0; c < ncons; ++c )
                             total[c] +=
-                                fraction * field::component( w, b, x, y, z, c );
+                                fraction * mesh::component( w, b, x, y, z, c );
                     }
             for ( int c = 0; c < ncons; ++c )
-                field::component( w, b, i, j, k, c ) = total[c] / volume;
+                mesh::component( w, b, i, j, k, c ) = total[c] / volume;
         } );
     tentative_w.fillGhosts();
 
@@ -374,7 +357,7 @@ applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
             const int cb = index / cells, b = ids( cb ), q = index % cells;
             const int i = ng + q % bc[0], j = ng + q / bc[0] % bc[1],
                       k = dim == 3 ? ng + q / ( bc[0] * bc[1] ) : 0;
-            const Scalar a = impl::fluidVolume( alpha, cb, i, j, k );
+            const Scalar a = fluidVolume( alpha, cb, i, j, k );
             if ( a <= 0 )
                 return;
             int targets[dim][3]{}, count = 0;
@@ -386,16 +369,16 @@ applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
                 Scalar mixed = 0;
                 if ( count == 0 )
                 {
-                    mixed = field::component( w, b, i, j, k, c );
+                    mixed = mesh::component( w, b, i, j, k, c );
                     if ( a < mix_threshold )
                         mixed /= a;
                 }
                 for ( int t = 0; t < count; ++t )
-                    mixed += xi[t] * field::component( w, b, i + targets[t][0],
-                                                       j + targets[t][1],
-                                                       k + targets[t][2], c );
-                field::component( r, b, i, j, k, c ) =
-                    ( mixed - field::component( u, b, i, j, k, c ) ) / dt;
+                    mixed += xi[t] * mesh::component( w, b, i + targets[t][0],
+                                                      j + targets[t][1],
+                                                      k + targets[t][2], c );
+                mesh::component( r, b, i, j, k, c ) =
+                    ( mixed - mesh::component( u, b, i, j, k, c ) ) / dt;
             }
         } );
 }

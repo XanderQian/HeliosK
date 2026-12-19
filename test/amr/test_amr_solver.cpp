@@ -8,17 +8,17 @@
 #include <catch2/catch_test_macros.hpp>
 #include <silo.h>
 
-#include "../test_index.hpp"
-#include "io/input.hpp"
-#include "run/solver.hpp"
+#include "../mesh/conserved_integral.hpp"
+#include "io/simulation_input.hpp"
+#include "solver/compressible_flow.hpp"
 
 using heliosk::Dim;
 using heliosk::ModelType;
 using heliosk::Scalar;
-using heliosk::boundary::Type;
+using heliosk::boundary::Condition;
 using heliosk::io::SimulationInput;
-using heliosk::run::Solver;
-using heliosk::test::blockAt3;
+using heliosk::mesh::component;
+using heliosk::solver::CompressibleFlow;
 
 TEST_CASE( "Fixed small-block tiling at max_level=0 is block-size invariant to "
            "machine precision",
@@ -37,14 +37,14 @@ TEST_CASE( "Fixed small-block tiling at max_level=0 is block-size invariant to "
     if constexpr ( Dim == 3 )
         fine_tile_in.periodic[2] = true;
 
-    fine_tile_in.boundaries.setFace( 0, 0, Type::ZeroGradient );
-    fine_tile_in.boundaries.setFace( 0, 1, Type::ZeroGradient );
-    fine_tile_in.boundaries.setFace( 1, 0, Type::ZeroGradient );
-    fine_tile_in.boundaries.setFace( 1, 1, Type::ZeroGradient );
+    fine_tile_in.boundaries.setFace( 0, 0, Condition::ZeroGradient );
+    fine_tile_in.boundaries.setFace( 0, 1, Condition::ZeroGradient );
+    fine_tile_in.boundaries.setFace( 1, 0, Condition::ZeroGradient );
+    fine_tile_in.boundaries.setFace( 1, 1, Condition::ZeroGradient );
     if constexpr ( Dim == 3 )
     {
-        fine_tile_in.boundaries.setFace( 2, 0, Type::Periodic );
-        fine_tile_in.boundaries.setFace( 2, 1, Type::Periodic );
+        fine_tile_in.boundaries.setFace( 2, 0, Condition::Periodic );
+        fine_tile_in.boundaries.setFace( 2, 1, Condition::Periodic );
     }
     fine_tile_in.cfl = Scalar( 0.35 );
     fine_tile_in.max_time = Scalar( 0.04 );
@@ -59,8 +59,8 @@ TEST_CASE( "Fixed small-block tiling at max_level=0 is block-size invariant to "
     coarse_tile_in.amr.block_cells[0] = 16;
     coarse_tile_in.amr.block_cells[1] = 16;
 
-    Solver fine_tile_solver( MPI_COMM_WORLD, fine_tile_in );
-    Solver coarse_tile_solver( MPI_COMM_WORLD, coarse_tile_in );
+    CompressibleFlow fine_tile_solver( MPI_COMM_WORLD, fine_tile_in );
+    CompressibleFlow coarse_tile_solver( MPI_COMM_WORLD, coarse_tile_in );
 
     REQUIRE( fine_tile_solver.mesh().maxLevel() == 0 );
     REQUIRE( fine_tile_solver.mesh().numGlobalBlocks() == 8 );
@@ -75,13 +75,14 @@ TEST_CASE( "Fixed small-block tiling at max_level=0 is block-size invariant to "
 
     constexpr int nx = 32;
     constexpr int ny = 16;
-    constexpr int ncons = ModelType::CIdx::ncons;
+    constexpr int ncons = ModelType::ConservedIndex::ncons;
     std::vector<Scalar> loc_a( nx * ny * ncons, Scalar( 0.0 ) );
     std::vector<Scalar> glob_a( nx * ny * ncons, Scalar( 0.0 ) );
     std::vector<Scalar> loc_b( nx * ny * ncons, Scalar( 0.0 ) );
     std::vector<Scalar> glob_b( nx * ny * ncons, Scalar( 0.0 ) );
 
-    auto gatherFullPlane = []( const Solver& s, std::vector<Scalar>& out )
+    auto gatherFullPlane =
+        []( const CompressibleFlow& s, std::vector<Scalar>& out )
     {
         const auto& m = s.mesh();
         const auto& ggrid = *m.globalGrid();
@@ -102,7 +103,7 @@ TEST_CASE( "Fixed small-block tiling at max_level=0 is block-size invariant to "
                     for ( int c = 0; c < ncons; ++c )
                     {
                         out[( gj * nx + gi ) * ncons + c] =
-                            blockAt3( h, lid, ng + ii, ng + jj, ng, c );
+                            component( h, lid, ng + ii, ng + jj, ng, c );
                     }
                 }
         }
@@ -150,14 +151,14 @@ TEST_CASE( "Dynamic multi-level AMR conserves mass and energy across coarse-"
     in.periodic.fill( true );
     in.periodic[0] = false;
 
-    in.boundaries.setFace( 0, 0, Type::Symmetry );
-    in.boundaries.setFace( 0, 1, Type::Symmetry );
-    in.boundaries.setFace( 1, 0, Type::Periodic );
-    in.boundaries.setFace( 1, 1, Type::Periodic );
+    in.boundaries.setFace( 0, 0, Condition::Symmetry );
+    in.boundaries.setFace( 0, 1, Condition::Symmetry );
+    in.boundaries.setFace( 1, 0, Condition::Periodic );
+    in.boundaries.setFace( 1, 1, Condition::Periodic );
     if constexpr ( Dim == 3 )
     {
-        in.boundaries.setFace( 2, 0, Type::Periodic );
-        in.boundaries.setFace( 2, 1, Type::Periodic );
+        in.boundaries.setFace( 2, 0, Condition::Periodic );
+        in.boundaries.setFace( 2, 1, Condition::Periodic );
     }
 
     in.cfl = Scalar( 0.35 );
@@ -177,12 +178,12 @@ TEST_CASE( "Dynamic multi-level AMR conserves mass and energy across coarse-"
     in.amr.derefine_threshold = Scalar( 0.03 );
     in.amr.safety_zone = 1;
 
-    Solver solver( MPI_COMM_WORLD, in );
+    CompressibleFlow solver( MPI_COMM_WORLD, in );
     REQUIRE( solver.mesh().maxLevel() == 2 );
 
     const auto& ggrid = *solver.mesh().globalGrid();
-    // Initial t=0 refinement around the x=0.5 Sod diaphragm must create
-    // multi-level leaves while leaving far ends coarse.
+    // Initial t=0 refinement around the x=0.5 Sod diaphragm must
+    // create multi-level leaves while leaving far ends coarse.
     int local_max_lvl = 0;
     int local_min_lvl = 99;
     for ( int lid = 0; lid < ggrid.numLocalLeaves(); ++lid )
@@ -210,10 +211,12 @@ TEST_CASE( "Dynamic multi-level AMR conserves mass and energy across coarse-"
 
     const auto total1 = heliosk::test::conservedVolumeIntegral<ModelType>(
         solver.mesh(), solver.state() );
-    REQUIRE( total1[ModelType::CIdx::rho] ==
-             Catch::Approx( total0[ModelType::CIdx::rho] ).epsilon( 1e-13 ) );
-    REQUIRE( total1[ModelType::CIdx::E] ==
-             Catch::Approx( total0[ModelType::CIdx::E] ).epsilon( 1e-13 ) );
+    REQUIRE( total1[ModelType::ConservedIndex::rho] ==
+             Catch::Approx( total0[ModelType::ConservedIndex::rho] )
+                 .epsilon( 1e-13 ) );
+    REQUIRE( total1[ModelType::ConservedIndex::E] ==
+             Catch::Approx( total0[ModelType::ConservedIndex::E] )
+                 .epsilon( 1e-13 ) );
 
     if ( rank == 0 )
     {

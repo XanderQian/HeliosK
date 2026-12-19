@@ -1,32 +1,3 @@
-#ifndef HELIOSK_RIEMANN_HLLC_HPP
-#define HELIOSK_RIEMANN_HLLC_HPP
-
-#include <Kokkos_Core.hpp>
-
-#include "../../model/model.hpp"
-#include "lowmach.hpp"
-#include "riemann.hpp"
-#include "types.hpp"
-#include "wavespeed/wavespeed.hpp"
-
-namespace heliosk
-{
-namespace riemann
-{
-
-//! Models with the contact-wave structure HLLC needs: velocity and
-//! pressure primitives, momentum and energy conservatives, and the mass
-//! component classification.
-template <class M>
-concept ContactModel = model::PhysicalModel<M> && requires {
-    M::PIdx::u;
-    M::PIdx::p;
-    M::CIdx::E;
-    M::CIdx::rhou;
-    { M::numMass() } -> std::same_as<int>;
-    M::massIndices()[0];
-};
-
 //---------------------------------------------------------------------------//
 /*!
   \file hllc.hpp
@@ -53,53 +24,76 @@ concept ContactModel = model::PhysicalModel<M> && requires {
   grid-scale noise. With the default disabled policy the classical
   upwind-assembled flux is used unchanged.
 */
+#ifndef HELIOSK_HYDRO_RIEMANN_HLLC_HPP
+#define HELIOSK_HYDRO_RIEMANN_HLLC_HPP
+
+#include <Kokkos_Core.hpp>
+
+#include "hydro/riemann/low_mach.hpp"
+#include "hydro/riemann/riemann_solver.hpp"
+#include "hydro/riemann/wave_speed/signal_speeds.hpp"
+#include "math/precision.hpp"
+
+namespace heliosk
+{
+namespace riemann
+{
+
+//! Models with the contact-wave structure HLLC needs: velocity and
+//! pressure primitives, momentum and energy conservatives, and the mass
+//! component classification.
+template <class M>
+concept ContactModel = model::PhysicalModel<M> && requires {
+    M::PrimitiveIndex::u;
+    M::PrimitiveIndex::p;
+    M::ConservedIndex::E;
+    M::ConservedIndex::rhou;
+    { M::numMass() } -> std::same_as<int>;
+    M::massIndices()[0];
+};
+
 template <ContactModel Model, class Wave, class LowMach = LowMachOff>
     requires WaveSpeedEstimate<Wave, Model>
-struct HLLC final : Riemann<HLLC<Model, Wave, LowMach>>
+struct HLLC final
 {
     using ModelType = Model;
     using Params = typename Model::Params;
     using WaveSpeedType = Wave;
 
-    KOKKOS_INLINE_FUNCTION static void impl( const Params& params,
-                                             const Scalar* PL, const Scalar* PR,
-                                             int dir, Scalar* F ) noexcept
+    KOKKOS_INLINE_FUNCTION static void solve( const Params& params,
+                                              const Scalar* PL,
+                                              const Scalar* PR, int dir,
+                                              Scalar* F ) noexcept
     {
-        Scalar un = Scalar( 0.0 );
-        impl( params, PL, PR, dir, F, un );
+        Scalar un;
+        solve( params, PL, PR, dir, F, un );
     }
 
-    KOKKOS_INLINE_FUNCTION static void impl( const Params& params,
-                                             const Scalar* PL, const Scalar* PR,
-                                             int dir, Scalar* F,
-                                             Scalar& un_face ) noexcept
+    KOKKOS_INLINE_FUNCTION static void
+    solve( const Params& params, const Scalar* PL, const Scalar* PR, int dir,
+           Scalar* F, Scalar& un_face ) noexcept
     {
-        using CIdx = typename Model::CIdx;
-        using PIdx = typename Model::PIdx;
+        using ConservedIndex = typename Model::ConservedIndex;
+        using PrimitiveIndex = typename Model::PrimitiveIndex;
+        Scalar SL, SR;
+        Wave::estimate( PL, PR, dir, SL, SR, params );
+        const Scalar uL = PL[PrimitiveIndex::u + dir],
+                     uR = PR[PrimitiveIndex::u + dir];
+        if ( SL >= 0.0 || SR <= 0.0 )
+        {
+            const bool from_left = SL >= 0.0;
+            un_face = from_left ? uL : uR;
+            Model::fluxFromPrim( from_left ? PL : PR, dir, F, params );
+            return;
+        }
+
         constexpr int ncons = Model::ncons();
         Scalar qL[ncons], qR[ncons], FL[ncons], FR[ncons];
         Model::primToCons( PL, qL, params );
         Model::primToCons( PR, qR, params );
         Model::fluxFromPrim( PL, dir, FL, params );
         Model::fluxFromPrim( PR, dir, FR, params );
-        Scalar SL, SR;
-        Wave::estimate( PL, PR, dir, SL, SR, params );
-        const Scalar uL = PL[PIdx::u + dir], uR = PR[PIdx::u + dir];
-        const Scalar pL = PL[PIdx::p], pR = PR[PIdx::p];
-        if ( SL >= 0.0 )
-        {
-            un_face = uL;
-            for ( int m = 0; m < ncons; ++m )
-                F[m] = FL[m];
-            return;
-        }
-        if ( SR <= 0.0 )
-        {
-            un_face = uR;
-            for ( int m = 0; m < ncons; ++m )
-                F[m] = FR[m];
-            return;
-        }
+        const Scalar pL = PL[PrimitiveIndex::p], pR = PR[PrimitiveIndex::p];
         const Scalar rhoL = Model::getDensity( PL );
         const Scalar rhoR = Model::getDensity( PR );
         const Scalar rhoL_dL = rhoL * ( SL - uL );
@@ -163,17 +157,18 @@ struct HLLC final : Riemann<HLLC<Model, Wave, LowMach>>
                     }
                 }
 
-                const Scalar EK = qK[CIdx::E];
-                qstar[CIdx::E] =
+                const Scalar EK = qK[ConservedIndex::E];
+                qstar[ConservedIndex::E] =
                     ( rhoK_dK * EK / rhoK +
                       ( S_star - uK ) * ( S_star * rhoK_dK + pK ) ) /
                     denom_star_safe;
 
                 for ( std::size_t d = 0; d < Dim; ++d )
                 {
-                    const int idx = CIdx::rhou + d;
-                    qstar[idx] = ( d == (std::size_t)dir ) ? rho_star * S_star
-                                                           : qK[idx] * chi;
+                    const int idx = ConservedIndex::rhou + d;
+                    qstar[idx] = ( d == static_cast<std::size_t>( dir ) )
+                                     ? rho_star * S_star
+                                     : qK[idx] * chi;
                 }
             }
 
@@ -234,18 +229,19 @@ struct HLLC final : Riemann<HLLC<Model, Wave, LowMach>>
         // Energy: rearranged so the nested division disappears,
         //   E* = [rhoK_dK EK/rhoK + (S*-uK)(S* rhoK_dK + pK)] / (SK - S*).
         // The naive form degenerates to 0*inf when SK ~ uK.
-        const Scalar EK = qK[CIdx::E];
+        const Scalar EK = qK[ConservedIndex::E];
         const Scalar E_star = ( rhoK_dK * EK / rhoK +
                                 ( S_star - uK ) * ( S_star * rhoK_dK + pK ) ) /
                               denom_star_safe;
-        F[CIdx::E] = FK[CIdx::E] + SK * ( E_star - EK );
+        F[ConservedIndex::E] = FK[ConservedIndex::E] + SK * ( E_star - EK );
 
         // Momentum: normal velocity is S*, tangential velocities are uK,t.
         for ( std::size_t d = 0; d < Dim; ++d )
         {
-            const int idx = CIdx::rhou + d;
-            const Scalar vel_star =
-                ( d == (std::size_t)dir ) ? S_star : qK[idx] / rhoK;
+            const int idx = ConservedIndex::rhou + d;
+            const Scalar vel_star = ( d == static_cast<std::size_t>( dir ) )
+                                        ? S_star
+                                        : qK[idx] / rhoK;
             F[idx] = FK[idx] + SK * ( rho_star * vel_star - qK[idx] );
         }
     }
@@ -254,4 +250,4 @@ struct HLLC final : Riemann<HLLC<Model, Wave, LowMach>>
 } // namespace riemann
 } // namespace heliosk
 
-#endif // end HELIOSK_RIEMANN_HLLC_HPP
+#endif // end HELIOSK_HYDRO_RIEMANN_HLLC_HPP

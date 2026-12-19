@@ -1,19 +1,3 @@
-#ifndef HELIOSK_MESH_PARTITIONER_HPP
-#define HELIOSK_MESH_PARTITIONER_HPP
-
-#include <array>
-#include <cstddef>
-#include <stdexcept>
-#include <string>
-
-#include <Cabana_Grid.hpp>
-#include <mpi.h>
-
-namespace heliosk
-{
-namespace mesh
-{
-
 //---------------------------------------------------------------------------//
 /*!
   \file partitioner.hpp
@@ -37,7 +21,21 @@ namespace mesh
   loop terminates within NumDim rounds since every round pins at least one
   additional dimension.
 */
+#ifndef HELIOSK_MESH_PARTITIONER_HPP
+#define HELIOSK_MESH_PARTITIONER_HPP
 
+#include <array>
+#include <cstddef>
+#include <stdexcept>
+#include <string>
+
+#include <Cabana_Grid.hpp>
+#include <mpi.h>
+
+namespace heliosk
+{
+namespace mesh
+{
 //---------------------------------------------------------------------------//
 /*!
   \brief Resolve how many MPI ranks each dimension is decomposed over.

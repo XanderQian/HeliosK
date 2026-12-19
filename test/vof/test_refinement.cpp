@@ -131,8 +131,8 @@ TEST_CASE(
 {
     Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 1, 1, 1 }, { 16, 16, 16 },
                { false, false, false }, 4, 1, { 8, 8, 8 } );
-    const Liquid liquid{ 7000, 0.7, 0, 0, 0 };
-    State state( "planar", mesh.localGrid() );
+    const PhaseProperties properties{ 7000, 0.7, 0, 0, 0 };
+    MixtureState state( "planar", mesh.localGrid() );
     auto q = state.view();
     auto exact = []( Scalar x, Scalar dx )
     { return std::clamp( ( 3.25 / 16 - x ) / dx, 0., 1. ); };
@@ -143,7 +143,7 @@ TEST_CASE(
             const Scalar c = exact( x, h );
             q( b, i, j, k, 0 ) = c;
             for ( int m = 1; m < 4; ++m )
-                q( b, i, j, k, m ) = liquid.density( c ) * m;
+                q( b, i, j, k, m ) = properties.density( c ) * m;
         } );
     using Flag = Cabana::Grid::RefineFlag;
     for ( int pass = 0; pass < 2; ++pass )
@@ -157,10 +157,10 @@ TEST_CASE(
             flags.front() = Flag::Refine;
         REQUIRE( mesh.adapt( flags, 0 ) );
         REQUIRE( mesh.numGlobalBlocks() == ( pass ? 8 : 15 ) );
-        State next( "remapped", mesh.localGrid() );
+        MixtureState next( "remapped", mesh.localGrid() );
         Cabana::Grid::transferAdaptiveArrayOnRegrid(
             *grid, state.array(), *mesh.localGrid(), next.array(),
-            PhaseTransfer{ liquid } );
+            PhaseTransfer{ properties } );
         state = std::move( next );
         q = state.view();
         Scalar error = 0;
@@ -171,9 +171,10 @@ TEST_CASE(
                 const Scalar c = exact( x, h );
                 error = std::max( error, std::abs( q( b, i, j, k, 0 ) - c ) );
                 for ( int m = 1; m < 4; ++m )
-                    error = std::max( error, std::abs( q( b, i, j, k, m ) /
-                                                           liquid.density( c ) -
-                                                       m ) );
+                    error =
+                        std::max( error, std::abs( q( b, i, j, k, m ) /
+                                                       properties.density( c ) -
+                                                   m ) );
             } );
         MPI_Allreduce( MPI_IN_PLACE, &error, 1, MPI_DOUBLE, MPI_MAX,
                        MPI_COMM_WORLD );
@@ -187,14 +188,14 @@ TEST_CASE( "Dynamic AMR protects the interface across a periodic seam",
 {
     Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 1, 1, 1 }, { 32, 32, 32 },
                { true, false, false }, 4, 1, { 8, 8, 8 } );
-    const Liquid liquid{ 7000, 0.7, 0, 0, 0 };
+    const PhaseProperties properties{ 7000, 0.7, 0, 0, 0 };
     InitialCondition drop;
     drop.radius = 0.065;
     drop.center = { 0.08, 0.5, 0.5 };
     drop.velocity = { 1, 0, 0 };
-    State state( "sphere", mesh.localGrid() );
-    initialize( state, mesh, liquid, drop );
-    REQUIRE( regrid( mesh, state, liquid, 6 ) );
+    MixtureState state( "sphere", mesh.localGrid() );
+    initialize( state, mesh, properties, drop );
+    REQUIRE( regrid( mesh, state, properties, 6 ) );
     REQUIRE( mesh.numGlobalBlocks() > 64 );
     REQUIRE( mesh.numGlobalBlocks() < 512 );
     const auto q = state.view();
@@ -207,7 +208,7 @@ TEST_CASE( "Dynamic AMR protects the interface across a periodic seam",
             const Scalar c = q( b, i, j, k, 0 );
             check[0] += c * h * h * h;
             check[1] +=
-                std::abs( q( b, i, j, k, 1 ) / liquid.density( c ) - 1 );
+                std::abs( q( b, i, j, k, 1 ) / properties.density( c ) - 1 );
             check[2] += c > 0 && level( b ) == 0;
             check[3] += x > 0.95 && level( b ) == 1;
         } );

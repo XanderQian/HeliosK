@@ -1,4 +1,5 @@
 #include "laser/laser_source.hpp"
+#include "math/vector.hpp"
 #include "physics/physical_constants.hpp"
 
 #include <algorithm>
@@ -17,17 +18,12 @@ TransverseFrame::TransverseFrame( const std::array<Scalar, 3>& axis )
     // Project a fixed lab direction onto the plane normal to the axis.
     const int ref = std::abs( axis[0] ) < 0.8 ? 0 : 1;
     first[ref] = 1;
-    Scalar norm = 0;
     for ( int d = 0; d < 3; ++d )
-    {
         first[d] -= axis[ref] * axis[d];
-        norm += first[d] * first[d];
-    }
+    const Scalar length = math::norm( first );
     for ( auto& a : first )
-        a /= std::sqrt( norm );
-    second[0] = axis[1] * first[2] - axis[2] * first[1];
-    second[1] = axis[2] * first[0] - axis[0] * first[2];
-    second[2] = axis[0] * first[1] - axis[1] * first[0];
+        a /= length;
+    second = math::cross( axis, first );
 }
 
 Scalar azimuthalFactor( const std::vector<AzimuthalMode>& modes, Scalar x,
@@ -49,17 +45,13 @@ incidentRays( const Beam& beam, std::uint64_t random_seed, int sample_step )
 {
     if ( beam.num_rays < 1 || beam.num_rays > 10000000 )
         return {};
-    std::array<Scalar, Dim> axis{}, basis1{}, basis2{};
-    Scalar axis_length2 = 0;
-    for ( std::size_t d = 0; d < Dim; ++d )
-    {
-        axis[d] = beam.target_position[d] - beam.lens_position[d];
-        axis_length2 += axis[d] * axis[d];
-    }
-    if ( !( axis_length2 > 0 ) || !std::isfinite( axis_length2 ) )
+    auto axis = math::difference( beam.target_position, beam.lens_position );
+    const Scalar axis_length = math::norm( axis );
+    if ( !( axis_length > 0 ) || !std::isfinite( axis_length ) )
         return {};
     for ( auto& a : axis )
-        a /= std::sqrt( axis_length2 );
+        a /= axis_length;
+    std::array<Scalar, Dim> basis1{}, basis2{};
     if constexpr ( Dim == 2 )
     {
         basis1[0] = -axis[1];
@@ -149,7 +141,6 @@ incidentRays( const Beam& beam, std::uint64_t random_seed, int sample_step )
                                                b * beam.target_semi_axes[1] );
         weight_sum += ray.weight;
 
-        Scalar norm = 0;
         for ( std::size_t d = 0; d < Dim; ++d )
         {
             ray.origin[d] =
@@ -162,12 +153,12 @@ incidentRays( const Beam& beam, std::uint64_t random_seed, int sample_step )
                 target += b * beam.target_semi_axes[1] * basis2[d];
             }
             ray.direction[d] = target - ray.origin[d];
-            norm += ray.direction[d] * ray.direction[d];
         }
-        if ( !( norm > 0 ) || !std::isfinite( norm ) )
+        const Scalar ray_length = math::norm( ray.direction );
+        if ( !( ray_length > 0 ) || !std::isfinite( ray_length ) )
             return {};
         for ( auto& component : ray.direction )
-            component /= std::sqrt( norm );
+            component /= ray_length;
     }
     if ( !( weight_sum > 0 ) || !std::isfinite( weight_sum ) )
         return {};

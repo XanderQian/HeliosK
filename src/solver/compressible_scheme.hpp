@@ -1,0 +1,73 @@
+//---------------------------------------------------------------------------//
+/*!
+  \file compressible_scheme.hpp
+  \brief Equations, fluxes, reconstruction and time integration for compressible
+  flow.
+
+  The numerical scheme and output variables are selected at compile time.
+  The conservation laws and state layout are defined in compressible_state.hpp.
+*/
+#ifndef HELIOSK_SOLVER_COMPRESSIBLE_SCHEME_HPP
+#define HELIOSK_SOLVER_COMPRESSIBLE_SCHEME_HPP
+
+#include <algorithm>
+
+#include "hydro/acoustics/adiabatic.hpp"
+#include "hydro/reconstruction/linear.hpp"
+#include "hydro/reconstruction/teno5.hpp"
+#include "hydro/reconstruction/teno6.hpp"
+#include "hydro/reconstruction/upwind.hpp"
+#include "hydro/reconstruction/weno1.hpp"
+#include "hydro/reconstruction/weno3.hpp"
+#include "hydro/reconstruction/weno5.hpp"
+#include "hydro/reconstruction/weno6cu.hpp"
+#include "hydro/reconstruction/weno7.hpp"
+#include "hydro/reconstruction/weno9.hpp"
+#include "hydro/riemann/hll.hpp"
+#include "hydro/riemann/hllc.hpp"
+#include "hydro/riemann/low_mach.hpp"
+#include "hydro/riemann/wave_speed/pvrs.hpp"
+#include "hydro/riemann/wave_speed/roe_average.hpp"
+#include "io/flow_variables.hpp"
+#include "model/compressible_state.hpp"
+#include "time_integrator/explicit_runge_kutta.hpp"
+
+namespace heliosk
+{
+
+//! Acoustic closure, wave-speed estimate, and Riemann solver.
+using SoundSpeedType = hydro::Adiabatic<ModelType>;
+#if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
+    defined( HELIOSK_MODEL_SHARP_INTERFACE )
+using WaveSpeedType = riemann::RoeAverage<ModelType, SoundSpeedType>;
+using RiemannType = riemann::HLLC<ModelType, WaveSpeedType>;
+#else
+using WaveSpeedType = riemann::PVRS<ModelType, SoundSpeedType>;
+using RiemannType =
+    riemann::HLLC<ModelType, WaveSpeedType, riemann::LowMachOn<0.1>>;
+#endif
+//! Cell-to-face spatial reconstruction scheme.
+#if defined( HELIOSK_MODEL_TWO_PHASE ) &&                                      \
+    defined( HELIOSK_TWO_PHASE_RECONSTRUCTION )
+using ReconstructorType = hydro::HELIOSK_TWO_PHASE_RECONSTRUCTION;
+#elif defined( HELIOSK_MODEL_TWO_PHASE ) ||                                    \
+    defined( HELIOSK_MODEL_SHARP_INTERFACE )
+using ReconstructorType = hydro::Weno1;
+#else
+using ReconstructorType = hydro::Weno7JS;
+#endif
+#ifdef HELIOSK_MODEL_TWO_PHASE
+//! Curvature at both cells adjacent to a face requires two ghost layers.
+inline constexpr int two_phase_halo_width =
+    std::max( 2, ReconstructorType::requiredNumGhost() );
+#endif
+
+//! Explicit ODE time integrator.
+using IntegratorType = time_integrator::SSPRK3;
+
+//! Plotfile variable selection policy.
+using WritePolicy = io::Primitive<ModelType>;
+
+} // namespace heliosk
+
+#endif // end HELIOSK_SOLVER_COMPRESSIBLE_SCHEME_HPP

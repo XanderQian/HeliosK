@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-namespace
+namespace line_profile
 {
 
 struct Row
@@ -30,7 +30,9 @@ struct Row
     std::exit( 1 );
 }
 
-} // end anonymous namespace
+} // namespace line_profile
+
+using namespace line_profile;
 
 int main( int argc, char** argv )
 {

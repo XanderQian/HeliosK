@@ -1,12 +1,12 @@
 //---------------------------------------------------------------------------//
 /*! \file test_reconstruction.cpp
-    \brief Two-material face states for all hydro reconstruction policies.
+    \brief Two-material face reconstruction and Riemann fluxes.
 */
 #ifdef HELIOSK_MODEL_TWO_PHASE
 
-#include "config.hpp"
 #include "hydro/positivity.hpp"
-#include "multiphase/level_set.hpp"
+#include "multiphase/conservative_level_set.hpp"
+#include "solver/compressible_scheme.hpp"
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -16,6 +16,44 @@ namespace heliosk
 {
 namespace test
 {
+
+//---------------------------------------------------------------------------//
+TEMPLATE_TEST_CASE(
+    "Supersonic two-phase fluxes can overwrite the upwind face state",
+    "[multiphase][riemann]", (riemann::HLLC<ModelType, WaveSpeedType>),
+    (riemann::HLL<ModelType, WaveSpeedType>),
+    (riemann::HLLE<ModelType, WaveSpeedType>))
+{
+    using M = model::TwoPhaseModel;
+    using P = M::PrimitiveIndex;
+    using C = M::ConservedIndex;
+    static_assert( M::nprim() == M::ncons() );
+    const M::Params params{};
+    for ( const Scalar speed : { -3.0, 3.0 } )
+    {
+        CAPTURE( speed );
+        Scalar left[M::nprim()]{}, right[M::nprim()]{};
+        left[P::rho] = right[P::rho] = 1.0;
+        left[P::u] = right[P::u] = speed;
+        Scalar* upwind = speed > 0 ? left : right;
+        left[P::p] = right[P::p] = 0.5;
+        upwind[P::p] = 1.0;
+
+        Scalar flux[M::ncons()];
+        TestType::solve( params, left, right, 0, flux );
+        CHECK( flux[C::rhou] == Catch::Approx( 10.0 ) );
+        CHECK( flux[C::E] == Catch::Approx( 8.0 * speed ) );
+
+        Scalar normal_velocity;
+        TestType::solve( params, left, right, 0, upwind, normal_velocity );
+        CHECK( normal_velocity == speed );
+        for ( int c = 0; c < M::ncons(); ++c )
+        {
+            CAPTURE( c );
+            CHECK( upwind[c] == Catch::Approx( flux[c] ) );
+        }
+    }
+}
 
 //! Run the selected stencil on the same execution space as the solver.
 template <class R>
@@ -55,7 +93,7 @@ TEMPLATE_TEST_CASE(
     hydro::Weno9JS, hydro::Teno5, hydro::Teno5A, hydro::Teno6, hydro::Teno6A )
 {
     using M = model::TwoPhaseModel;
-    using P = M::PIdx;
+    using P = M::PrimitiveIndex;
     constexpr int ng = TestType::requiredNumGhost();
     constexpr int n = M::nprim();
     TwoPhaseStencil<TestType> stencil;
@@ -131,7 +169,7 @@ TEST_CASE(
     "WENO5 preserves tensile pressure only for admissible frozen mixtures",
     "[multiphase][reconstruction][positivity]" )
 {
-    using P = model::TwoPhaseModel::PIdx;
+    using P = model::TwoPhaseModel::PrimitiveIndex;
     TwoPhaseStencil<hydro::Weno5JS> stencil;
     stencil.params.liquid.gamma = 4.4;
     stencil.params.liquid.pressure_offset = 6.0;
@@ -169,7 +207,7 @@ TEST_CASE( "Two-phase face contraction follows the changing acoustic offset",
            "[multiphase][reconstruction][positivity]" )
 {
     using M = model::TwoPhaseModel;
-    using P = M::PIdx;
+    using P = M::PrimitiveIndex;
     using R = hydro::Upwind3;
     TwoPhaseStencil<R> stencil;
     stencil.params.liquid.gamma = 4.4;
@@ -212,7 +250,7 @@ TEST_CASE( "A two-phase overshoot contracts only the inadmissible face state",
            "[multiphase][reconstruction][positivity]" )
 {
     using M = model::TwoPhaseModel;
-    using P = M::PIdx;
+    using P = M::PrimitiveIndex;
     using R = hydro::Upwind3;
     TwoPhaseStencil<R> stencil;
     auto& primitive = stencil.primitive;

@@ -1,11 +1,11 @@
-#ifndef HELIOSK_VOF_SHEET_GEOMETRY_HPP
-#define HELIOSK_VOF_SHEET_GEOMETRY_HPP
-
 //---------------------------------------------------------------------------//
 /*!
   \file sheet_geometry.hpp
   \brief Liquid layers, raised rims and slender strands on a projected octree.
 */
+#ifndef HELIOSK_VOF_SHEET_GEOMETRY_HPP
+#define HELIOSK_VOF_SHEET_GEOMETRY_HPP
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -19,7 +19,7 @@
 #include <mpi.h>
 
 #include "physics/physical_constants.hpp"
-#include "vof/fields.hpp"
+#include "vof/mixture_fields.hpp"
 
 namespace heliosk
 {
@@ -140,8 +140,9 @@ std::vector<Record> gather( const Mesh& mesh, const std::vector<Record>& local,
   projected normal MAC speeds, so rigid translation gives zero strain.
   This local estimate neglects transverse shear across the layer.
 */
-inline std::vector<Segment> segments( const Mesh& mesh, const State& state,
-                                      int axis, const Faces<1>* velocity )
+inline std::vector<Segment> segments( const Mesh& mesh,
+                                      const MixtureState& state, int axis,
+                                      const Faces<1>* velocity )
 {
     const auto q = state.view();
     const auto normal = velocity ? faceViews( *velocity )[axis] : View{};
@@ -205,8 +206,9 @@ inline std::vector<Segment> segments( const Mesh& mesh, const State& state,
   Split a coarse footprint only where a finer occupied column overlaps it.
   Copying the coarse thickness to four quarter areas preserves volume.
 */
-inline std::map<Column, Profile> profiles( const Mesh& mesh, const State& state,
-                                           int axis, Index period,
+inline std::map<Column, Profile> profiles( const Mesh& mesh,
+                                           const MixtureState& state, int axis,
+                                           Index period,
                                            const Faces<1>* velocity )
 {
     std::map<Column, Profile> result;
@@ -242,9 +244,7 @@ inline std::map<Column, Profile> profiles( const Mesh& mesh, const State& state,
             layers.clear();
             continue;
         }
-        std::sort( layers.begin(), layers.end(),
-                   []( const Layer& a, const Layer& b )
-                   { return a.low < b.low; } );
+        std::ranges::sort( layers, {}, &Layer::low );
         std::size_t count = 0;
         for ( const auto layer : layers )
         {
@@ -438,7 +438,7 @@ inline int targetLevel( const Mesh& mesh, const GeometryConfig& cfg,
   \param horizon Time in seconds until the next scheduled adaptation.
 */
 inline std::vector<SheetSection>
-measureGeometry( const Mesh& mesh, const State& state,
+measureGeometry( const Mesh& mesh, const MixtureState& state,
                  const GeometryConfig& cfg, const Faces<1>* velocity = nullptr,
                  Scalar horizon = 0 )
 {

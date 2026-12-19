@@ -1,10 +1,10 @@
 # <img src="assets/heliosk-logo.svg" width="52" align="absmiddle" alt=""> HeliosK
 
-HeliosK is a C++20 finite-volume solver for compressible and incompressible flow.
+HeliosK is a C++23 finite-volume solver for compressible and incompressible flow.
 It uses Kokkos, Cabana and MPI for parallel execution with block-based
 adaptive mesh refinement (AMR). Applications include laser heating of plasmas and droplet dynamics.
 
-[Build and test](docs/guide.md) · [Examples](examples/) · [Gallery](docs/gallery.md) · [Lasers](docs/guide.md#laser-coupling)
+[Build and test](docs/guide.md) · [Examples](examples/) · [Gallery](docs/gallery.md) · [Lasers](docs/guide.md#laser-coupling) · [Source map](docs/guide.md#source-map)
 
 <table>
   <tr valign="top">

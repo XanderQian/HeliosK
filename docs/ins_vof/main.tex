@@ -486,8 +486,8 @@ $\mathcal I_f$ 为法向分量线性插值，$\kappa_f$ 由有效的相邻界面
 代码入口 & 接入方式（建议）\\
 \midrule
 \code{src/mesh/mesh.hpp} & 复用 \code{Mesh}、每块几何、Morton 分区和 2:1 平衡。零细化也走分块路径。\\
-\code{src/field/field.hpp} & 单元和面场分开。面法向多一个索引，需显式管理同层共享面的所有者和副本。\\
-\code{src/equation/face_flux.hpp} & 用 \code{FaceFlux} 分组存通量密度。独立持久面速度与求解器压力场，不能把一次性 RHS 通量当成下一步速度。\\
+\code{src/mesh/field.hpp} & 单元和面场分开。面法向多一个索引，需显式管理同层共享面的所有者和副本。\\
+\nolinkurl{src/finite_volume/face_flux.hpp} & 用 \code{FaceFlux} 分组存通量密度。独立持久面速度与求解器压力场，不能把一次性 RHS 通量当成下一步速度。\\
 \code{src/amr/}、\code{src/io/} & 保留 AMR 配置。新增界面标记和 PLIC 迁移，扩展 Silo 输出策略及输入检查，避免依赖理想气体 EOS。\\
 \bottomrule
 \end{tabularx}}
@@ -500,11 +500,11 @@ $\mathcal I_f$ 为法向分量线性插值，$\kappa_f$ 由有效的相邻界面
 \toprule
 代码位置 & 责任和测试目标\\
 \midrule
-\code{src/run/ins_vof.cpp} & 维护投影步、时间步、重网格和诊断。使用独立两相参数，不实例化声速、能量或 IBM 静壁。\\
-\code{src/vof/interface.hpp} & 盒裁剪、截距逆解、法向、高度函数、曲率和细化几何。测试随机平面、球体及平移不变性。\\
+\nolinkurl{src/solver/incompressible_vof.cpp} & 维护投影步、时间步、重网格和诊断。使用独立两相参数，不实例化声速、能量或 IBM 静壁。\\
+\code{src/vof/plic.hpp} & 盒裁剪、截距逆解和界面法向。高度函数与曲率计算见 \code{curvature.hpp}，网格标记与迁移见 \code{refinement.hpp}。\\
 \code{src/vof/advection.hpp} & 相体积、质量与动量联合扫掠。以高密度比平移及回旋输运验证。\\
-\code{src/equation/projection.hpp} & 叶网格梯度、散度、线性求解、边界与面速度约束。制造解同时测压力、速度和散度。\\
-\code{src/vof/input.hpp} 等 & 新输入显式给出物性、几何、驱动类型、扰动、域和容差。禁止冲量与能量沉积同时开启。添两相输出策略，脱离当前 \code{ModelType} 特定的原始量转换。\\
+\nolinkurl{src/vof/pressure_projection.hpp} & 叶网格梯度、散度、线性求解、边界与面速度约束。制造解同时测压力、速度和散度。\\
+\code{src/vof/droplet_input.hpp} 等 & 新输入显式给出物性、几何、驱动类型、扰动、域和容差。禁止冲量与能量沉积同时开启。添两相输出策略，脱离当前 \code{ModelType} 特定的原始量转换。\\
 \bottomrule
 \end{tabularx}}
 \sub{Cabana 的三处细节会影响守恒}

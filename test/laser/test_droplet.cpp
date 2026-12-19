@@ -1,5 +1,5 @@
-#include "case/laser_droplet.hpp"
-#include "run/solver.hpp"
+#include "initial_conditions/laser_droplet.hpp"
+#include "solver/compressible_flow.hpp"
 #include <algorithm>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -88,35 +88,36 @@ TEST_CASE( "Droplet geometry is radial with uniform pressure and zero velocity",
 {
     const auto input =
         io::parseInputString( YAML::Dump( test::dropletInput() ) );
-    cases::LaserDroplet<ModelType> profile{ input.laser.plasma,
-                                            input.laser.droplet };
+    initial_conditions::LaserDroplet<ModelType> profile{ input.laser.plasma,
+                                                         input.laser.droplet };
     Kokkos::Array<Scalar, Dim> x{}, xi{};
     for ( std::size_t d = 0; d < Dim; ++d )
         x[d] = input.laser.droplet.center[d];
-    Scalar U[ModelType::CIdx::ncons], P[ModelType::PIdx::nprim];
+    Scalar U[ModelType::ConservedIndex::ncons],
+        P[ModelType::PrimitiveIndex::nprim];
     profile( x, xi, U, input.eos_params );
     ModelType::consToPrim( U, P, input.eos_params );
-    CHECK( P[ModelType::PIdx::rho] ==
+    CHECK( P[ModelType::PrimitiveIndex::rho] ==
            Catch::Approx( 7000.0 ).epsilon( 2.0e-5 ) );
-    const Scalar pressure = P[ModelType::PIdx::p];
-    const Scalar energy = U[ModelType::CIdx::E];
+    const Scalar pressure = P[ModelType::PrimitiveIndex::p];
+    const Scalar energy = U[ModelType::ConservedIndex::E];
     for ( std::size_t d = 0; d < Dim; ++d )
     {
         auto surface = x;
         surface[d] += input.laser.droplet.radius;
         profile( surface, xi, U, input.eos_params );
         ModelType::consToPrim( U, P, input.eos_params );
-        CHECK( P[ModelType::PIdx::rho] ==
+        CHECK( P[ModelType::PrimitiveIndex::rho] ==
                Catch::Approx( 0.5 * ( 7000.0 + 17.85 ) ) );
-        CHECK( P[ModelType::PIdx::p] == Catch::Approx( pressure ) );
-        CHECK( U[ModelType::CIdx::E] == Catch::Approx( energy ) );
-        CHECK( P[ModelType::PIdx::u + d] == 0.0 );
+        CHECK( P[ModelType::PrimitiveIndex::p] == Catch::Approx( pressure ) );
+        CHECK( U[ModelType::ConservedIndex::E] == Catch::Approx( energy ) );
+        CHECK( P[ModelType::PrimitiveIndex::u + d] == 0.0 );
     }
     x[0] += 4.0 * input.laser.droplet.radius;
     profile( x, xi, U, input.eos_params );
     ModelType::consToPrim( U, P, input.eos_params );
-    CHECK( P[ModelType::PIdx::rho] == Catch::Approx( 17.85 ) );
-    CHECK( P[ModelType::PIdx::p] == Catch::Approx( pressure ) );
+    CHECK( P[ModelType::PrimitiveIndex::rho] == Catch::Approx( 17.85 ) );
+    CHECK( P[ModelType::PrimitiveIndex::p] == Catch::Approx( pressure ) );
 }
 
 TEST_CASE(
@@ -126,7 +127,7 @@ TEST_CASE(
     auto root = test::dropletInput();
     root["laser"]["pulses"][0]["peak_power"] = 0.0;
     const auto input = io::parseInputString( YAML::Dump( root ) );
-    run::Solver solver( MPI_COMM_WORLD, input );
+    solver::CompressibleFlow solver( MPI_COMM_WORLD, input );
     auto before = Kokkos::create_mirror( solver.state().view() );
     Kokkos::deep_copy( before, solver.state().view() );
     solver.run();
@@ -141,12 +142,12 @@ TEST_CASE(
                 for ( int k = Dim == 3 ? ng : 0;
                       k < ( Dim == 3 ? ng + mesh.blockCells()[Dim - 1] : 1 );
                       ++k )
-                    for ( int c = 0; c < ModelType::CIdx::ncons; ++c )
+                    for ( int c = 0; c < ModelType::ConservedIndex::ncons; ++c )
                     {
                         const Scalar old =
-                            laser::cellValue( before, b, i, j, k, c );
+                            mesh::component( before, b, i, j, k, c );
                         const Scalar now =
-                            laser::cellValue( after, b, i, j, k, c );
+                            mesh::component( after, b, i, j, k, c );
                         local_error = std::max(
                             local_error, std::abs( now - old ) /
                                              std::max( 1.0, std::abs( old ) ) );

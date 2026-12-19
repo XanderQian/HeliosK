@@ -4,7 +4,7 @@
 */
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
 #include "io/silo_writer.hpp"
-#include "run/solver.hpp"
+#include "solver/compressible_flow.hpp"
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <filesystem>
@@ -35,7 +35,7 @@ TEST_CASE( "Time-named Silo series retains cycles and prevents frame overwrite",
     if ( rank == 0 )
         std::filesystem::remove_all( cfg.output.output_dir );
     MPI_Barrier( MPI_COMM_WORLD );
-    run::Solver solver( MPI_COMM_WORLD, cfg );
+    solver::CompressibleFlow solver( MPI_COMM_WORLD, cfg );
     const auto write = [&]( int step, double time )
     {
         return io::writeSiloPlotfile<WritePolicy>(

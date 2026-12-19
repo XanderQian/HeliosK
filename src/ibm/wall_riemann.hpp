@@ -1,16 +1,3 @@
-#ifndef HELIOSK_IBM_WALL_RIEMANN_HPP
-#define HELIOSK_IBM_WALL_RIEMANN_HPP
-
-#include <Kokkos_Core.hpp>
-
-#include "model/euler_model.hpp"
-#include "types.hpp"
-
-namespace heliosk
-{
-namespace ibm
-{
-
 //---------------------------------------------------------------------------//
 /*!
   \file wall_riemann.hpp
@@ -21,13 +8,25 @@ namespace ibm
   solid into fluid), covering both shock compression (u_n < 0) and rarefaction
   expansion / vacuum floor (u_n >= 0) without iteration.
 */
+#ifndef HELIOSK_IBM_WALL_RIEMANN_HPP
+#define HELIOSK_IBM_WALL_RIEMANN_HPP
+
+#include <Kokkos_Core.hpp>
+
+#include "math/precision.hpp"
+#include "model/euler_model.hpp"
+
+namespace heliosk
+{
+namespace ibm
+{
 template <class ModelType, class SoundSpeedType>
-    requires model::UsesEulerFlux<ModelType>::value
+    requires model::EulerFluxModel<ModelType>
 struct ExactWallRiemann
 {
     using Params = typename ModelType::Params;
-    using PIdx = typename ModelType::PIdx;
-    using CIdx = typename ModelType::CIdx;
+    using PrimitiveIndex = typename ModelType::PrimitiveIndex;
+    using ConservedIndex = typename ModelType::ConservedIndex;
 
     //! Compute exact rigid-wall contact pressure p* given primitive fluid state
     //! P, unit normal n_wall (solid -> fluid), and normal wall velocity
@@ -37,14 +36,14 @@ struct ExactWallRiemann
     wallPressure( const Scalar* P, const Scalar* n_wall, const Params& params,
                   const Scalar vn_wall = Scalar( 0.0 ) ) noexcept
     {
-        const Scalar rho = P[PIdx::rho];
-        const Scalar p = P[PIdx::p];
+        const Scalar rho = P[PrimitiveIndex::rho];
+        const Scalar p = P[PrimitiveIndex::p];
         if ( rho <= Scalar( 1.0e-14 ) || p <= Scalar( 1.0e-14 ) )
             return Scalar( 1.0e-13 );
 
         Scalar un = -vn_wall;
         for ( std::size_t d = 0; d < NSD; ++d )
-            un += P[PIdx::u + d] * n_wall[d];
+            un += P[PrimitiveIndex::u + d] * n_wall[d];
 
         const Scalar c = SoundSpeedType::evaluate( P, params );
         if ( c <= Scalar( 1.0e-14 ) )
@@ -82,10 +81,10 @@ struct ExactWallRiemann
               Scalar* flux_out, const Scalar vn_wall = Scalar( 0.0 ) ) noexcept
     {
         const Scalar p_star = wallPressure<NSD>( P, n_wall, params, vn_wall );
-        flux_out[CIdx::rho] = Scalar( 0.0 );
+        flux_out[ConservedIndex::rho] = Scalar( 0.0 );
         for ( std::size_t d = 0; d < NSD; ++d )
-            flux_out[CIdx::rhou + d] = p_star * n_wall[d];
-        flux_out[CIdx::E] = p_star * vn_wall;
+            flux_out[ConservedIndex::rhou + d] = p_star * n_wall[d];
+        flux_out[ConservedIndex::E] = p_star * vn_wall;
     }
 };
 
@@ -118,7 +117,7 @@ KOKKOS_INLINE_FUNCTION Scalar inverseWallDistance(
 //! volume RHS as -tau.n. A fixed adiabatic wall does no work and passes no
 //! heat.
 template <class ModelType>
-    requires model::IsViscousModel<ModelType>::value
+    requires model::ViscousModel<ModelType>
 KOKKOS_INLINE_FUNCTION void
 addWallTraction( const Scalar* primitive, const Scalar* normal,
                  Scalar inv_distance, const typename ModelType::Params& params,
@@ -128,11 +127,11 @@ addWallTraction( const Scalar* primitive, const Scalar* normal,
     Scalar gradient[Dim][Dim];
     for ( std::size_t i = 0; i < Dim; ++i )
         for ( std::size_t j = 0; j < Dim; ++j )
-            gradient[i][j] =
-                primitive[ModelType::PIdx::u + i] * normal[j] * inv_distance;
+            gradient[i][j] = primitive[ModelType::PrimitiveIndex::u + i] *
+                             normal[j] * inv_distance;
     for ( std::size_t i = 0; i < Dim; ++i )
         for ( std::size_t j = 0; j < Dim; ++j )
-            flux[ModelType::CIdx::rhou + i] -=
+            flux[ModelType::ConservedIndex::rhou + i] -=
                 ModelType::viscousStress( gradient, j, i, params ) * normal[j];
 }
 

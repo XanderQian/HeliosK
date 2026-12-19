@@ -1,23 +1,3 @@
-#ifndef HELIOSK_IBM_CUT_CELL_MESH_HPP
-#define HELIOSK_IBM_CUT_CELL_MESH_HPP
-
-#include <algorithm>
-#include <array>
-#include <stdexcept>
-#include <vector>
-
-#include <Cabana_Grid.hpp>
-#include <Kokkos_Core.hpp>
-
-#include "ibm/geometry_scene.hpp"
-#include "ibm/marching_tetrahedra.hpp"
-#include "types.hpp"
-
-namespace heliosk
-{
-namespace ibm
-{
-
 //---------------------------------------------------------------------------//
 /*!
   \file cut_cell_mesh.hpp
@@ -28,6 +8,26 @@ namespace ibm
   outward unit normals, and solid ghost-layer indices) only on CutBlocks, and
   enforces AMR refinement locking to max_level on blocks intersecting geometry.
 */
+#ifndef HELIOSK_IBM_CUT_CELL_MESH_HPP
+#define HELIOSK_IBM_CUT_CELL_MESH_HPP
+
+#include <algorithm>
+#include <array>
+#include <stdexcept>
+#include <type_traits>
+#include <vector>
+
+#include <Cabana_Grid.hpp>
+#include <Kokkos_Core.hpp>
+
+#include "ibm/marching_tetrahedra.hpp"
+#include "ibm/solid_geometry.hpp"
+#include "math/precision.hpp"
+
+namespace heliosk
+{
+namespace ibm
+{
 enum class BlockClass : int
 {
     PureFluid = 0,
@@ -43,63 +43,30 @@ enum class CellClass : int
 };
 
 //---------------------------------------------------------------------------//
-namespace impl
-{
-
-template <std::size_t NumDim, class MemorySpace>
-struct CutCellFieldTypes;
-
-template <class MemorySpace>
-struct CutCellFieldTypes<3, MemorySpace>
-{
-    using scalar_cell_view =
-        Kokkos::View<Scalar****, Kokkos::LayoutRight, MemorySpace>;
-    using int_cell_view =
-        Kokkos::View<int****, Kokkos::LayoutRight, MemorySpace>;
-    using vec_cell_view =
-        Kokkos::View<Scalar*****, Kokkos::LayoutRight, MemorySpace>;
-    using face_aperture_view =
-        Kokkos::View<Scalar*****, Kokkos::LayoutRight, MemorySpace>;
-    using scalar_corner_view =
-        Kokkos::View<Scalar****, Kokkos::LayoutRight, MemorySpace>;
-};
-
-template <class MemorySpace>
-struct CutCellFieldTypes<2, MemorySpace>
-{
-    using scalar_cell_view =
-        Kokkos::View<Scalar***, Kokkos::LayoutRight, MemorySpace>;
-    using int_cell_view =
-        Kokkos::View<int***, Kokkos::LayoutRight, MemorySpace>;
-    using vec_cell_view =
-        Kokkos::View<Scalar****, Kokkos::LayoutRight, MemorySpace>;
-    using face_aperture_view =
-        Kokkos::View<Scalar****, Kokkos::LayoutRight, MemorySpace>;
-    using scalar_corner_view =
-        Kokkos::View<Scalar***, Kokkos::LayoutRight, MemorySpace>;
-};
-
-} // namespace impl
-
-//---------------------------------------------------------------------------//
 template <class ScalarType, std::size_t NumDim,
           class MemorySpace = Kokkos::DefaultExecutionSpace::memory_space>
 class CutCellMesh
 {
   public:
-    using scalar_type = ScalarType;
-    using memory_space = MemorySpace;
-    using execution_space = typename MemorySpace::execution_space;
+    using ScalarValue = ScalarType;
+    using FieldMemory = MemorySpace;
+    using ExecutionSpace = typename MemorySpace::execution_space;
 
     static constexpr std::size_t num_space_dim = NumDim;
     static constexpr int dim_int = static_cast<int>( NumDim );
 
-    using views_t = impl::CutCellFieldTypes<NumDim, MemorySpace>;
-    using scalar_cell_view = typename views_t::scalar_cell_view;
-    using int_cell_view = typename views_t::int_cell_view;
-    using vec_cell_view = typename views_t::vec_cell_view;
-    using face_aperture_view = typename views_t::face_aperture_view;
-    using scalar_corner_view = typename views_t::scalar_corner_view;
+    static_assert( NumDim == 2 || NumDim == 3 );
+    using CellScalars = Kokkos::View<
+        std::conditional_t<NumDim == 3, ScalarType****, ScalarType***>,
+        Kokkos::LayoutRight, MemorySpace>;
+    using CellLabels =
+        Kokkos::View<std::conditional_t<NumDim == 3, int****, int***>,
+                     Kokkos::LayoutRight, MemorySpace>;
+    using CellVectors = Kokkos::View<
+        std::conditional_t<NumDim == 3, ScalarType*****, ScalarType****>,
+        Kokkos::LayoutRight, MemorySpace>;
+    using FaceApertures = CellVectors;
+    using CornerScalars = CellScalars;
 
     CutCellMesh() = default;
 
@@ -136,13 +103,13 @@ class CutCellMesh
         return _pure_solid_block_ids;
     }
 
-    scalar_cell_view volumeFraction() const { return _alpha; }
-    int_cell_view cellClass() const { return _cell_class; }
-    scalar_cell_view signedDistance() const { return _phi_center; }
-    scalar_cell_view wallArea() const { return _wall_area; }
-    vec_cell_view wallNormal() const { return _wall_normal; }
-    face_aperture_view faceAperture() const { return _face_aperture; }
-    int_cell_view ghostLayer() const { return _ghost_layer; }
+    CellScalars volumeFraction() const { return _alpha; }
+    CellLabels cellClass() const { return _cell_class; }
+    CellScalars signedDistance() const { return _phi_center; }
+    CellScalars wallArea() const { return _wall_area; }
+    CellVectors wallNormal() const { return _wall_normal; }
+    FaceApertures faceAperture() const { return _face_aperture; }
+    CellLabels ghostLayer() const { return _ghost_layer; }
 
     //! Compact array of owned solid ghost cell coords: (cb, i, j[, k]).
     Kokkos::View<int**, Kokkos::LayoutRight, MemorySpace>
@@ -166,7 +133,7 @@ class CutCellMesh
     //! Evaluate geometry intersection flags forcing cut bands to max_level.
     template <class MeshType>
     static void evaluateGeometryRefinementFlags(
-        const MeshType& mesh, const GeometryScene<NumDim, MemorySpace>& scene,
+        const MeshType& mesh, const SolidGeometry<NumDim, MemorySpace>& scene,
         const int num_solid_ghost,
         std::vector<Cabana::Grid::RefineFlag>& flags )
     {
@@ -195,7 +162,7 @@ class CutCellMesh
 
         Kokkos::parallel_for(
             "ibm_build_amr_boxes",
-            Kokkos::RangePolicy<execution_space>( 0, nlocal ),
+            Kokkos::RangePolicy<ExecutionSpace>( 0, nlocal ),
             KOKKOS_LAMBDA( const int b ) {
                 for ( int d = 0; d < dim_int; ++d )
                 {
@@ -229,7 +196,7 @@ class CutCellMesh
     //! Rebuild narrow-band cut-cell geometry and ghost layers on current mesh.
     template <class MeshType>
     void rebuild( const MeshType& mesh,
-                  const GeometryScene<NumDim, MemorySpace>& scene,
+                  const SolidGeometry<NumDim, MemorySpace>& scene,
                   const int num_solid_ghost )
     {
         if ( num_solid_ghost < 0 || num_solid_ghost > mesh.haloWidth() )
@@ -266,13 +233,13 @@ class CutCellMesh
   private:
     void clearCutBlockViews()
     {
-        _alpha = scalar_cell_view{};
-        _cell_class = int_cell_view{};
-        _phi_center = scalar_cell_view{};
-        _wall_area = scalar_cell_view{};
-        _wall_normal = vec_cell_view{};
-        _face_aperture = face_aperture_view{};
-        _ghost_layer = int_cell_view{};
+        _alpha = CellScalars{};
+        _cell_class = CellLabels{};
+        _phi_center = CellScalars{};
+        _wall_area = CellScalars{};
+        _wall_normal = CellVectors{};
+        _face_aperture = FaceApertures{};
+        _ghost_layer = CellLabels{};
         _ghost_cell_coords =
             Kokkos::View<int**, Kokkos::LayoutRight, MemorySpace>{};
         _ghost_layer_offsets.assign( _num_solid_ghost + 1, 0 );
@@ -301,14 +268,14 @@ class CutCellMesh
         const auto fluid_ids = _pure_fluid_block_ids;
         Kokkos::parallel_for(
             "ibm_iota_fluid_blocks",
-            Kokkos::RangePolicy<execution_space>( 0, _num_local_blocks ),
+            Kokkos::RangePolicy<ExecutionSpace>( 0, _num_local_blocks ),
             KOKKOS_LAMBDA( const int b ) { fluid_ids( b ) = b; } );
         clearCutBlockViews();
     }
 
     template <class MeshType>
     void classifyBlocks( const MeshType& mesh,
-                         const GeometryScene<NumDim, MemorySpace>& scene )
+                         const SolidGeometry<NumDim, MemorySpace>& scene )
     {
         const int nlocal = _num_local_blocks;
         _block_class =
@@ -345,7 +312,7 @@ class CutCellMesh
 
         Kokkos::parallel_for(
             "ibm_build_classify_boxes",
-            Kokkos::RangePolicy<execution_space>( 0, nlocal ),
+            Kokkos::RangePolicy<ExecutionSpace>( 0, nlocal ),
             KOKKOS_LAMBDA( const int b ) {
                 for ( int d = 0; d < dim_int; ++d )
                 {
@@ -370,7 +337,7 @@ class CutCellMesh
         auto blk_cls = _block_class;
         Kokkos::parallel_for(
             "ibm_assign_block_class",
-            Kokkos::RangePolicy<execution_space>( 0, nlocal ),
+            Kokkos::RangePolicy<ExecutionSpace>( 0, nlocal ),
             KOKKOS_LAMBDA( const int b ) {
                 if ( hits( b ) != 0 )
                     blk_cls( b ) = static_cast<int>( BlockClass::CutBlock );
@@ -430,7 +397,7 @@ class CutCellMesh
     template <class MeshType>
     void
     computeCutBlockGeometry( const MeshType& mesh,
-                             const GeometryScene<NumDim, MemorySpace>& scene )
+                             const SolidGeometry<NumDim, MemorySpace>& scene )
     {
         const int ng = _halo_width;
         const int ncb = _num_cut_blocks;
@@ -469,7 +436,7 @@ class CutCellMesh
             const int ncx = nc_tot[0], ncy = nc_tot[1], ncz = nc_tot[2];
             Kokkos::parallel_for(
                 "ibm_pack_corner_points_3d",
-                Kokkos::MDRangePolicy<execution_space, Kokkos::Rank<4>>(
+                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<4>>(
                     { 0, 0, 0, 0 }, { ncb, ncx, ncy, ncz } ),
                 KOKKOS_LAMBDA( const int cb, const int ic, const int jc,
                                const int kc ) {
@@ -494,29 +461,29 @@ class CutCellMesh
                                           corner_norms_flat );
 
             const int nx = nx_tot[0], ny = nx_tot[1], nz = nx_tot[2];
-            _alpha = scalar_cell_view(
+            _alpha = CellScalars(
                 Kokkos::view_alloc( Kokkos::WithoutInitializing, "ibm_alpha" ),
                 ncb, nx, ny, nz );
             _cell_class =
-                int_cell_view( Kokkos::view_alloc( Kokkos::WithoutInitializing,
-                                                   "ibm_cell_class" ),
-                               ncb, nx, ny, nz );
-            _phi_center = scalar_cell_view(
-                Kokkos::view_alloc( Kokkos::WithoutInitializing,
-                                    "ibm_phi_center" ),
-                ncb, nx, ny, nz );
-            _wall_area = scalar_cell_view(
-                Kokkos::view_alloc( Kokkos::WithoutInitializing,
-                                    "ibm_wall_area" ),
-                ncb, nx, ny, nz );
+                CellLabels( Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                                "ibm_cell_class" ),
+                            ncb, nx, ny, nz );
+            _phi_center =
+                CellScalars( Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                                 "ibm_phi_center" ),
+                             ncb, nx, ny, nz );
+            _wall_area =
+                CellScalars( Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                                 "ibm_wall_area" ),
+                             ncb, nx, ny, nz );
             _wall_normal =
-                vec_cell_view( Kokkos::view_alloc( Kokkos::WithoutInitializing,
-                                                   "ibm_wall_normal" ),
-                               ncb, nx, ny, nz, 3 );
-            _face_aperture = face_aperture_view(
-                Kokkos::view_alloc( Kokkos::WithoutInitializing,
-                                    "ibm_face_aperture" ),
-                ncb, nx + 1, ny + 1, nz + 1, 3 );
+                CellVectors( Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                                 "ibm_wall_normal" ),
+                             ncb, nx, ny, nz, 3 );
+            _face_aperture =
+                FaceApertures( Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                                   "ibm_face_aperture" ),
+                               ncb, nx + 1, ny + 1, nz + 1, 3 );
 
             auto alpha_v = _alpha;
             auto cls_v = _cell_class;
@@ -527,7 +494,7 @@ class CutCellMesh
 
             Kokkos::parallel_for(
                 "ibm_marching_tetrahedra_3d",
-                Kokkos::MDRangePolicy<execution_space, Kokkos::Rank<4>>(
+                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<4>>(
                     { 0, 0, 0, 0 }, { ncb, nx, ny, nz } ),
                 KOKKOS_LAMBDA( const int cb, const int i, const int j,
                                const int k ) {
@@ -626,7 +593,7 @@ class CutCellMesh
             // Populate outer high-boundary face apertures at index nx, ny, nz.
             Kokkos::parallel_for(
                 "ibm_outer_face_apertures_3d",
-                Kokkos::MDRangePolicy<execution_space, Kokkos::Rank<3>>(
+                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<3>>(
                     { 0, 0, 0 }, { ncb, ny, nz } ),
                 KOKKOS_LAMBDA( const int cb, const int j, const int k ) {
                     const int b = cut_ids( cb );
@@ -641,22 +608,20 @@ class CutCellMesh
                               jc ) *
                                 ncz +
                             kc;
-                        return impl::perturbZeroPhi( corner_phi_flat( idx ),
-                                                     eps );
+                        return perturbZeroPhi( corner_phi_flat( idx ), eps );
                     };
                     const Scalar p0 = phiAt( nx, j, k );
                     const Scalar p2 = phiAt( nx, j + 1, k );
                     const Scalar p4 = phiAt( nx, j, k + 1 );
                     const Scalar p6 = phiAt( nx, j + 1, k + 1 );
                     ap_v( cb, nx, j, k, 0 ) =
-                        Scalar( 0.5 ) *
-                        ( impl::triangleFluidFraction( p0, p2, p6 ) +
-                          impl::triangleFluidFraction( p0, p6, p4 ) );
+                        Scalar( 0.5 ) * ( triangleFluidFraction( p0, p2, p6 ) +
+                                          triangleFluidFraction( p0, p6, p4 ) );
                 } );
 
             Kokkos::parallel_for(
                 "ibm_outer_y_face_apertures_3d",
-                Kokkos::MDRangePolicy<execution_space, Kokkos::Rank<3>>(
+                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<3>>(
                     { 0, 0, 0 }, { ncb, nx, nz } ),
                 KOKKOS_LAMBDA( const int cb, const int i, const int k ) {
                     const int b = cut_ids( cb );
@@ -671,22 +636,20 @@ class CutCellMesh
                               jc ) *
                                 ncz +
                             kc;
-                        return impl::perturbZeroPhi( corner_phi_flat( idx ),
-                                                     eps );
+                        return perturbZeroPhi( corner_phi_flat( idx ), eps );
                     };
                     const Scalar p0 = phiAt( i, ny, k );
                     const Scalar p1 = phiAt( i + 1, ny, k );
                     const Scalar p4 = phiAt( i, ny, k + 1 );
                     const Scalar p5 = phiAt( i + 1, ny, k + 1 );
                     ap_v( cb, i, ny, k, 1 ) =
-                        Scalar( 0.5 ) *
-                        ( impl::triangleFluidFraction( p0, p4, p5 ) +
-                          impl::triangleFluidFraction( p0, p5, p1 ) );
+                        Scalar( 0.5 ) * ( triangleFluidFraction( p0, p4, p5 ) +
+                                          triangleFluidFraction( p0, p5, p1 ) );
                 } );
 
             Kokkos::parallel_for(
                 "ibm_outer_z_face_apertures_3d",
-                Kokkos::MDRangePolicy<execution_space, Kokkos::Rank<3>>(
+                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<3>>(
                     { 0, 0, 0 }, { ncb, nx, ny } ),
                 KOKKOS_LAMBDA( const int cb, const int i, const int j ) {
                     const int b = cut_ids( cb );
@@ -701,17 +664,15 @@ class CutCellMesh
                               jc ) *
                                 ncz +
                             kc;
-                        return impl::perturbZeroPhi( corner_phi_flat( idx ),
-                                                     eps );
+                        return perturbZeroPhi( corner_phi_flat( idx ), eps );
                     };
                     const Scalar p0 = phiAt( i, j, nz );
                     const Scalar p1 = phiAt( i + 1, j, nz );
                     const Scalar p2 = phiAt( i, j + 1, nz );
                     const Scalar p3 = phiAt( i + 1, j + 1, nz );
                     ap_v( cb, i, j, nz, 2 ) =
-                        Scalar( 0.5 ) *
-                        ( impl::triangleFluidFraction( p0, p1, p3 ) +
-                          impl::triangleFluidFraction( p0, p3, p2 ) );
+                        Scalar( 0.5 ) * ( triangleFluidFraction( p0, p1, p3 ) +
+                                          triangleFluidFraction( p0, p3, p2 ) );
                 } );
         }
         else // NumDim == 2
@@ -719,7 +680,7 @@ class CutCellMesh
             const int ncx = nc_tot[0], ncy = nc_tot[1];
             Kokkos::parallel_for(
                 "ibm_pack_corner_points_2d",
-                Kokkos::MDRangePolicy<execution_space, Kokkos::Rank<3>>(
+                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<3>>(
                     { 0, 0, 0 }, { ncb, ncx, ncy } ),
                 KOKKOS_LAMBDA( const int cb, const int ic, const int jc ) {
                     const int b = cut_ids( cb );
@@ -738,29 +699,29 @@ class CutCellMesh
                                           corner_norms_flat );
 
             const int nx = nx_tot[0], ny = nx_tot[1];
-            _alpha = scalar_cell_view(
+            _alpha = CellScalars(
                 Kokkos::view_alloc( Kokkos::WithoutInitializing, "ibm_alpha" ),
                 ncb, nx, ny );
             _cell_class =
-                int_cell_view( Kokkos::view_alloc( Kokkos::WithoutInitializing,
-                                                   "ibm_cell_class" ),
-                               ncb, nx, ny );
-            _phi_center = scalar_cell_view(
-                Kokkos::view_alloc( Kokkos::WithoutInitializing,
-                                    "ibm_phi_center" ),
-                ncb, nx, ny );
-            _wall_area = scalar_cell_view(
-                Kokkos::view_alloc( Kokkos::WithoutInitializing,
-                                    "ibm_wall_area" ),
-                ncb, nx, ny );
+                CellLabels( Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                                "ibm_cell_class" ),
+                            ncb, nx, ny );
+            _phi_center =
+                CellScalars( Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                                 "ibm_phi_center" ),
+                             ncb, nx, ny );
+            _wall_area =
+                CellScalars( Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                                 "ibm_wall_area" ),
+                             ncb, nx, ny );
             _wall_normal =
-                vec_cell_view( Kokkos::view_alloc( Kokkos::WithoutInitializing,
-                                                   "ibm_wall_normal" ),
-                               ncb, nx, ny, 2 );
-            _face_aperture = face_aperture_view(
-                Kokkos::view_alloc( Kokkos::WithoutInitializing,
-                                    "ibm_face_aperture" ),
-                ncb, nx + 1, ny + 1, 2 );
+                CellVectors( Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                                 "ibm_wall_normal" ),
+                             ncb, nx, ny, 2 );
+            _face_aperture =
+                FaceApertures( Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                                   "ibm_face_aperture" ),
+                               ncb, nx + 1, ny + 1, 2 );
 
             auto alpha_v = _alpha;
             auto cls_v = _cell_class;
@@ -771,7 +732,7 @@ class CutCellMesh
 
             Kokkos::parallel_for(
                 "ibm_marching_triangles_2d",
-                Kokkos::MDRangePolicy<execution_space, Kokkos::Rank<3>>(
+                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<3>>(
                     { 0, 0, 0 }, { ncb, nx, ny } ),
                 KOKKOS_LAMBDA( const int cb, const int i, const int j ) {
                     const int b = cut_ids( cb );
@@ -841,7 +802,7 @@ class CutCellMesh
 
             Kokkos::parallel_for(
                 "ibm_outer_x_face_apertures_2d",
-                Kokkos::MDRangePolicy<execution_space, Kokkos::Rank<2>>(
+                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<2>>(
                     { 0, 0 }, { ncb, ny } ),
                 KOKKOS_LAMBDA( const int cb, const int j ) {
                     const int b = cut_ids( cb );
@@ -853,15 +814,15 @@ class CutCellMesh
                         ( static_cast<std::size_t>( cb ) * ncx + nx ) * ncy +
                         ( j + 1 );
                     const Scalar p0 =
-                        impl::perturbZeroPhi( corner_phi_flat( i0 ), eps );
+                        perturbZeroPhi( corner_phi_flat( i0 ), eps );
                     const Scalar p2 =
-                        impl::perturbZeroPhi( corner_phi_flat( i1 ), eps );
-                    ap_v( cb, nx, j, 0 ) = impl::segmentFluidFraction( p0, p2 );
+                        perturbZeroPhi( corner_phi_flat( i1 ), eps );
+                    ap_v( cb, nx, j, 0 ) = segmentFluidFraction( p0, p2 );
                 } );
 
             Kokkos::parallel_for(
                 "ibm_outer_y_face_apertures_2d",
-                Kokkos::MDRangePolicy<execution_space, Kokkos::Rank<2>>(
+                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<2>>(
                     { 0, 0 }, { ncb, nx } ),
                 KOKKOS_LAMBDA( const int cb, const int i ) {
                     const int b = cut_ids( cb );
@@ -874,10 +835,10 @@ class CutCellMesh
                             ncy +
                         ny;
                     const Scalar p0 =
-                        impl::perturbZeroPhi( corner_phi_flat( i0 ), eps );
+                        perturbZeroPhi( corner_phi_flat( i0 ), eps );
                     const Scalar p1 =
-                        impl::perturbZeroPhi( corner_phi_flat( i1 ), eps );
-                    ap_v( cb, i, ny, 1 ) = impl::segmentFluidFraction( p0, p1 );
+                        perturbZeroPhi( corner_phi_flat( i1 ), eps );
+                    ap_v( cb, i, ny, 1 ) = segmentFluidFraction( p0, p1 );
                 } );
         }
     }
@@ -896,15 +857,15 @@ class CutCellMesh
             const int ny = _block_cells[1] + 2 * ng;
             const int nz = _block_cells[2] + 2 * ng;
             _ghost_layer =
-                int_cell_view( Kokkos::view_alloc( Kokkos::WithoutInitializing,
-                                                   "ibm_ghost_layer" ),
-                               ncb, nx, ny, nz );
+                CellLabels( Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                                "ibm_ghost_layer" ),
+                            ncb, nx, ny, nz );
             auto alpha_v = _alpha;
             auto layer_v = _ghost_layer;
 
             Kokkos::parallel_for(
                 "ibm_init_ghost_layers_3d",
-                Kokkos::MDRangePolicy<execution_space, Kokkos::Rank<4>>(
+                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<4>>(
                     { 0, 0, 0, 0 }, { ncb, nx, ny, nz } ),
                 KOKKOS_LAMBDA( const int cb, const int i, const int j,
                                const int k ) {
@@ -916,7 +877,7 @@ class CutCellMesh
             {
                 Kokkos::parallel_for(
                     "ibm_tag_ghost_layer_3d",
-                    Kokkos::MDRangePolicy<execution_space, Kokkos::Rank<4>>(
+                    Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<4>>(
                         { 0, 1, 1, 1 }, { ncb, nx - 1, ny - 1, nz - 1 } ),
                     KOKKOS_LAMBDA( const int cb, const int i, const int j,
                                    const int k ) {
@@ -953,7 +914,7 @@ class CutCellMesh
                 int lcount = 0;
                 Kokkos::parallel_reduce(
                     "ibm_count_layer_3d",
-                    Kokkos::RangePolicy<execution_space>( 0, nown ),
+                    Kokkos::RangePolicy<ExecutionSpace>( 0, nown ),
                     KOKKOS_LAMBDA( const std::size_t idx, int& count ) {
                         const int cb =
                             static_cast<int>( idx / ( bx * by * bz ) );
@@ -986,7 +947,7 @@ class CutCellMesh
                 int base = _ghost_layer_offsets[l - 1];
                 Kokkos::parallel_scan(
                     "ibm_pack_layer_3d",
-                    Kokkos::RangePolicy<execution_space>( 0, nown ),
+                    Kokkos::RangePolicy<ExecutionSpace>( 0, nown ),
                     KOKKOS_LAMBDA( const std::size_t idx, int& running,
                                    const bool final_pass ) {
                         const int cb =
@@ -1016,15 +977,15 @@ class CutCellMesh
             const int nx = _block_cells[0] + 2 * ng;
             const int ny = _block_cells[1] + 2 * ng;
             _ghost_layer =
-                int_cell_view( Kokkos::view_alloc( Kokkos::WithoutInitializing,
-                                                   "ibm_ghost_layer" ),
-                               ncb, nx, ny );
+                CellLabels( Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                                "ibm_ghost_layer" ),
+                            ncb, nx, ny );
             auto alpha_v = _alpha;
             auto layer_v = _ghost_layer;
 
             Kokkos::parallel_for(
                 "ibm_init_ghost_layers_2d",
-                Kokkos::MDRangePolicy<execution_space, Kokkos::Rank<3>>(
+                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<3>>(
                     { 0, 0, 0 }, { ncb, nx, ny } ),
                 KOKKOS_LAMBDA( const int cb, const int i, const int j ) {
                     layer_v( cb, i, j ) =
@@ -1035,7 +996,7 @@ class CutCellMesh
             {
                 Kokkos::parallel_for(
                     "ibm_tag_ghost_layer_2d",
-                    Kokkos::MDRangePolicy<execution_space, Kokkos::Rank<3>>(
+                    Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<3>>(
                         { 0, 1, 1 }, { ncb, nx - 1, ny - 1 } ),
                     KOKKOS_LAMBDA( const int cb, const int i, const int j ) {
                         if ( layer_v( cb, i, j ) != -1 )
@@ -1066,7 +1027,7 @@ class CutCellMesh
                 int lcount = 0;
                 Kokkos::parallel_reduce(
                     "ibm_count_layer_2d",
-                    Kokkos::RangePolicy<execution_space>( 0, nown ),
+                    Kokkos::RangePolicy<ExecutionSpace>( 0, nown ),
                     KOKKOS_LAMBDA( const std::size_t idx, int& count ) {
                         const int cb = static_cast<int>( idx / ( bx * by ) );
                         const std::size_t rem = idx % ( bx * by );
@@ -1095,7 +1056,7 @@ class CutCellMesh
                 int base = _ghost_layer_offsets[l - 1];
                 Kokkos::parallel_scan(
                     "ibm_pack_layer_2d",
-                    Kokkos::RangePolicy<execution_space>( 0, nown ),
+                    Kokkos::RangePolicy<ExecutionSpace>( 0, nown ),
                     KOKKOS_LAMBDA( const std::size_t idx, int& running,
                                    const bool final_pass ) {
                         const int cb = static_cast<int>( idx / ( bx * by ) );
@@ -1133,17 +1094,28 @@ class CutCellMesh
     Kokkos::View<int*, MemorySpace> _pure_fluid_block_ids;
     Kokkos::View<int*, MemorySpace> _pure_solid_block_ids;
 
-    scalar_cell_view _alpha;
-    int_cell_view _cell_class;
-    scalar_cell_view _phi_center;
-    scalar_cell_view _wall_area;
-    vec_cell_view _wall_normal;
-    face_aperture_view _face_aperture;
-    int_cell_view _ghost_layer;
+    CellScalars _alpha;
+    CellLabels _cell_class;
+    CellScalars _phi_center;
+    CellScalars _wall_area;
+    CellVectors _wall_normal;
+    FaceApertures _face_aperture;
+    CellLabels _ghost_layer;
 
     Kokkos::View<int**, Kokkos::LayoutRight, MemorySpace> _ghost_cell_coords;
     std::vector<int> _ghost_layer_offsets;
 };
+
+//! Fluid volume fraction in a two- or three-dimensional cut block.
+template <class View>
+KOKKOS_INLINE_FUNCTION Scalar fluidVolume( const View& v, int cb, int i, int j,
+                                           int k )
+{
+    if constexpr ( View::rank == 4 )
+        return v( cb, i, j, k );
+    else
+        return v( cb, i, j );
+}
 
 } // namespace ibm
 } // namespace heliosk

@@ -1,11 +1,11 @@
-#ifndef HELIOSK_LASER_ABLATION_PRESSURE_HPP
-#define HELIOSK_LASER_ABLATION_PRESSURE_HPP
-
 //---------------------------------------------------------------------------//
 /*!
   \file ablation_pressure.hpp
   \brief Empirical recoil from absorbed surface irradiance in SI units.
 */
+#ifndef HELIOSK_LASER_ABLATION_PRESSURE_HPP
+#define HELIOSK_LASER_ABLATION_PRESSURE_HPP
+
 #include <algorithm>
 #include <cmath>
 #include <vector>

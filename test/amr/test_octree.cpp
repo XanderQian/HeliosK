@@ -6,8 +6,8 @@
 #include <Cabana_Grid.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include "math/precision.hpp"
 #include "mesh/mesh.hpp"
-#include "types.hpp"
 
 using Cabana::Grid::AdaptiveBlockId;
 using Cabana::Grid::AdaptiveMesh;

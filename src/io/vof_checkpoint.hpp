@@ -1,11 +1,11 @@
-#ifndef HELIOSK_IO_VOF_CHECKPOINT_HPP
-#define HELIOSK_IO_VOF_CHECKPOINT_HPP
-
 //---------------------------------------------------------------------------//
 /*!
   \file vof_checkpoint.hpp
   \brief Restart a projected two-phase state on a repartitioned octree.
 */
+#ifndef HELIOSK_IO_VOF_CHECKPOINT_HPP
+#define HELIOSK_IO_VOF_CHECKPOINT_HPP
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -23,7 +23,7 @@
 
 #include <mpi.h>
 
-#include "vof/input.hpp"
+#include "vof/droplet_input.hpp"
 
 namespace heliosk
 {
@@ -50,7 +50,7 @@ struct Header
     int periodic, count;
 };
 
-using Leaf = Mesh::block_id_type;
+using Leaf = Mesh::BlockId;
 static_assert( sizeof( Header ) == 160 && sizeof( Leaf ) == 16 &&
                std::is_trivially_copyable_v<Header> &&
                std::is_trivially_copyable_v<Leaf> && sizeof( Scalar ) == 8 );
@@ -66,9 +66,10 @@ inline std::uint64_t checksum( const void* data, std::size_t bytes,
     return digest;
 }
 
-inline Header describe( const Input& cfg, const Instant& instant, int count )
+inline Header describe( const DropletInput& cfg, const Instant& instant,
+                        int count )
 {
-    const auto& l = cfg.liquid;
+    const auto& l = cfg.properties;
     Header header{};
     header.instant = instant;
     header.low = cfg.low;
@@ -109,7 +110,7 @@ inline void requireAll( MPI_Comm comm, int ok, const std::string& message )
   The configured maximum level may grow. All stored leaves must fit the
   requested mesh. The new communicator determines the partition.
 */
-inline Instant restoreMesh( Mesh& mesh, const Input& cfg )
+inline Instant restoreMesh( Mesh& mesh, const DropletInput& cfg )
 {
     const auto grid = mesh.globalGrid();
     const int rank = grid->commRank();
@@ -171,7 +172,7 @@ inline Instant restoreMesh( Mesh& mesh, const Input& cfg )
 */
 template <bool Reading>
 void transferFields( const std::string& path, const Mesh& mesh,
-                     const State& state, const Cells<1>& pressure,
+                     const MixtureState& state, const Cells<1>& pressure,
                      const Faces<1>& velocity )
 {
     const auto grid = mesh.globalGrid();
@@ -260,9 +261,9 @@ void transferFields( const std::string& path, const Mesh& mesh,
 
 //---------------------------------------------------------------------------//
 //! Publish only after every rank has synced and closed its portion.
-inline std::string write( const Mesh& mesh, const State& state,
+inline std::string write( const Mesh& mesh, const MixtureState& state,
                           const Cells<1>& pressure, const Faces<1>& velocity,
-                          const Input& cfg, const Instant& instant )
+                          const DropletInput& cfg, const Instant& instant )
 {
     const auto grid = mesh.globalGrid();
     const auto comm = grid->comm();

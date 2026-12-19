@@ -1,5 +1,6 @@
 #include "laser/energy_deposition.hpp"
 #include "laser/optics.hpp"
+#include "solver/compressible_scheme.hpp"
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
@@ -12,8 +13,8 @@ namespace test
 {
 struct OpticalDomain
 {
-    using Mesh = laser::EnergyDeposition::mesh_type;
-    using Field = laser::EnergyDeposition::field_type;
+    using Mesh = FlowMesh;
+    using Field = ConservedField;
     EOSParams params{};
     laser::LaserConfig config;
     Mesh mesh;
@@ -80,13 +81,15 @@ struct OpticalDomain
         beam.target_semi_axes.fill( 1.0e-6 );
         config.beams.push_back( beam );
         const Scalar ne = fraction * laser::criticalDensity( beam.wavelength );
-        Scalar prim[ModelType::PIdx::nprim]{}, cons[ModelType::CIdx::ncons];
+        Scalar prim[ModelType::PrimitiveIndex::nprim]{},
+            cons[ModelType::ConservedIndex::ncons];
         const Scalar ni = ne / config.plasma.ionization_Z;
         // A density-free medium is used only for frozen optical validation.
-        prim[ModelType::PIdx::rho] =
+        prim[ModelType::PrimitiveIndex::rho] =
             ni * config.plasma.atomic_mass_A * physics::atomic_mass;
-        prim[ModelType::PIdx::p] = ( 1.0 + config.plasma.ionization_Z ) * ni *
-                                   physics::boltzmann * temperature;
+        prim[ModelType::PrimitiveIndex::p] =
+            ( 1.0 + config.plasma.ionization_Z ) * ni * physics::boltzmann *
+            temperature;
         ModelType::primToCons( prim, cons, params );
         auto h = Kokkos::create_mirror_view( state.view() );
         const int ng = mesh.haloWidth();
@@ -97,8 +100,9 @@ struct OpticalDomain
                           k < ( Dim == 3 ? mesh.blockCells()[Dim - 1] + 2 * ng
                                          : 1 );
                           ++k )
-                        for ( int c = 0; c < ModelType::CIdx::ncons; ++c )
-                            laser::cellValue( h, b, i, j, k, c ) = cons[c];
+                        for ( int c = 0; c < ModelType::ConservedIndex::ncons;
+                              ++c )
+                            mesh::component( h, b, i, j, k, c ) = cons[c];
         Kokkos::deep_copy( state.view(), h );
     }
 };
@@ -186,14 +190,15 @@ TEST_CASE(
                       k < ( Dim == 3 ? ng + d.mesh.blockCells()[Dim - 1] : 1 );
                       ++k )
                 {
-                    for ( int c = 0; c < ModelType::CIdx::E; ++c )
-                        CHECK( laser::cellValue( after, b, i, j, k, c ) ==
-                               laser::cellValue( before, b, i, j, k, c ) );
+                    for ( int c = 0; c < ModelType::ConservedIndex::E; ++c )
+                        CHECK( mesh::component( after, b, i, j, k, c ) ==
+                               mesh::component( before, b, i, j, k, c ) );
                     local +=
-                        volume * ( laser::cellValue( after, b, i, j, k,
-                                                     ModelType::CIdx::E ) -
-                                   laser::cellValue( before, b, i, j, k,
-                                                     ModelType::CIdx::E ) );
+                        volume *
+                        ( mesh::component( after, b, i, j, k,
+                                           ModelType::ConservedIndex::E ) -
+                          mesh::component( before, b, i, j, k,
+                                           ModelType::ConservedIndex::E ) );
                 }
     }
     Scalar global;
@@ -239,17 +244,17 @@ void fillOpticalProfile( OpticalDomain& d, bool quadratic )
                             : std::max( 1.0e-10, 1.2 * x / 16.0e-6 );
                     const Scalar ni =
                         fraction * nc / d.config.plasma.ionization_Z;
-                    Scalar p[ModelType::PIdx::nprim]{},
-                        c[ModelType::CIdx::ncons];
-                    p[ModelType::PIdx::rho] = ni *
-                                              d.config.plasma.atomic_mass_A *
-                                              physics::atomic_mass;
-                    p[ModelType::PIdx::p] =
+                    Scalar p[ModelType::PrimitiveIndex::nprim]{},
+                        c[ModelType::ConservedIndex::ncons];
+                    p[ModelType::PrimitiveIndex::rho] =
+                        ni * d.config.plasma.atomic_mass_A *
+                        physics::atomic_mass;
+                    p[ModelType::PrimitiveIndex::p] =
                         ( 1.0 + d.config.plasma.ionization_Z ) * ni *
                         physics::boltzmann * d.temperature;
                     ModelType::primToCons( p, c, d.params );
-                    for ( int m = 0; m < ModelType::CIdx::ncons; ++m )
-                        laser::cellValue( h, b, i, j, k, m ) = c[m];
+                    for ( int m = 0; m < ModelType::ConservedIndex::ncons; ++m )
+                        mesh::component( h, b, i, j, k, m ) = c[m];
                 }
     }
     Kokkos::deep_copy( d.state.view(), h );

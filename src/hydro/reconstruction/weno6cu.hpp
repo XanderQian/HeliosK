@@ -1,13 +1,3 @@
-#ifndef HELIOSK_HYDRO_RECONSTRUCTION_WENO6CU_HPP
-#define HELIOSK_HYDRO_RECONSTRUCTION_WENO6CU_HPP
-
-#include "reconstruction.hpp"
-
-namespace heliosk
-{
-namespace hydro
-{
-
 //---------------------------------------------------------------------------//
 /*!
   \file weno6cu.hpp
@@ -38,82 +28,54 @@ namespace hydro
   (dx2 = 1), matching the original central-upwind formulation on uniform
   grids. The mirrored right stencil reuses identical coefficient formulas.
 */
-template <int Variant>
-struct Weno6CUFamily final : Interpolator<Weno6CUFamily<Variant>>
+#ifndef HELIOSK_HYDRO_RECONSTRUCTION_WENO6CU_HPP
+#define HELIOSK_HYDRO_RECONSTRUCTION_WENO6CU_HPP
+
+#include "hydro/reconstruction/weno5.hpp"
+
+namespace heliosk
 {
-    static constexpr int S = 6;
+namespace hydro
+{
+
+//! Whole-stencil smoothness used by TENO6 and central-upwind WENO.
+KOKKOS_INLINE_FUNCTION Scalar sixPointSmoothness( const Scalar* s ) noexcept
+{
+    return ( 1.0 / 10080.0 / 12.0 ) *
+           ( 271779.0 * s[0] * s[0] +
+             s[0] * ( -2380800.0 * s[1] + 4086352.0 * s[2] - 3462252.0 * s[3] +
+                      1458762.0 * s[4] - 245620.0 * s[5] ) +
+             s[1] * ( 5653317.0 * s[1] - 20427884.0 * s[2] + 17905032.0 * s[3] -
+                      7727988.0 * s[4] + 1325006.0 * s[5] ) +
+             s[2] * ( 19510972.0 * s[2] - 35817664.0 * s[3] +
+                      15929912.0 * s[4] - 2792660.0 * s[5] ) +
+             s[3] *
+                 ( 17195652.0 * s[3] - 15880404.0 * s[4] + 2863984.0 * s[5] ) +
+             s[4] * ( 3824847.0 * s[4] - 1429976.0 * s[5] ) +
+             139633.0 * s[5] * s[5] );
+}
+
+//---------------------------------------------------------------------------//
+template <int Variant>
+    requires( Variant >= 0 && Variant <= 2 )
+struct Weno6CUFamily final : FaceStencil<6>
+{
     static constexpr Scalar eps = 1.0e-30;
 
-    KOKKOS_INLINE_FUNCTION static constexpr int stencilSize_impl() noexcept
+    KOKKOS_INLINE_FUNCTION static void
+    reconstructFace( const Scalar* s_left, const Scalar* s_right,
+                     Scalar& q_left, Scalar& q_right ) noexcept
     {
-        return S;
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr std::array<int, S>
-    offsetsL_impl() noexcept
-    {
-        return { -3, -2, -1, 0, +1, +2 };
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr std::array<int, S>
-    offsetsR_impl() noexcept
-    {
-        return { +2, +1, 0, -1, -2, -3 };
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr int requiredNumGhost_impl() noexcept
-    {
-        return 3;
-    }
-
-    KOKKOS_INLINE_FUNCTION static void impl_face( const Scalar* sL,
-                                                  const Scalar* sR, Scalar& qL,
-                                                  Scalar& qR ) noexcept
-    {
-        qL = side( sL );
-        qR = side( sR );
+        q_left = reconstructSide( s_left );
+        q_right = reconstructSide( s_right );
     }
 
   private:
-    KOKKOS_INLINE_FUNCTION static Scalar side( const Scalar* s ) noexcept
+    KOKKOS_INLINE_FUNCTION static Scalar
+    reconstructSide( const Scalar* s ) noexcept
     {
-        Scalar b0, b1, b2;
-        {
-            const Scalar d2nd = s[0] - 2.0 * s[1] + s[2];
-            const Scalar d1st = s[0] - 4.0 * s[1] + 3.0 * s[2];
-            b0 = ( 13.0 / 12.0 ) * d2nd * d2nd + 0.25 * d1st * d1st;
-        }
-        {
-            const Scalar d2nd = s[1] - 2.0 * s[2] + s[3];
-            const Scalar d1st = s[1] - s[3];
-            b1 = ( 13.0 / 12.0 ) * d2nd * d2nd + 0.25 * d1st * d1st;
-        }
-        {
-            const Scalar d2nd = s[2] - 2.0 * s[3] + s[4];
-            const Scalar d1st = 3.0 * s[2] - 4.0 * s[3] + s[4];
-            b2 = ( 13.0 / 12.0 ) * d2nd * d2nd + 0.25 * d1st * d1st;
-        }
-        const Scalar b3 =
-            ( 1.0 / 10080.0 / 12.0 ) *
-            ( 271779.0 * s[0] * s[0] +
-              s[0] * ( -2380800.0 * s[1] + 4086352.0 * s[2] - 3462252.0 * s[3] +
-                       1458762.0 * s[4] - 245620.0 * s[5] ) +
-              s[1] *
-                  ( 5653317.0 * s[1] - 20427884.0 * s[2] + 17905032.0 * s[3] -
-                    7727988.0 * s[4] + 1325006.0 * s[5] ) +
-              s[2] * ( 19510972.0 * s[2] - 35817664.0 * s[3] +
-                       15929912.0 * s[4] - 2792660.0 * s[5] ) +
-              s[3] *
-                  ( 17195652.0 * s[3] - 15880404.0 * s[4] + 2863984.0 * s[5] ) +
-              s[4] * ( 3824847.0 * s[4] - 1429976.0 * s[5] ) +
-              139633.0 * s[5] * s[5] );
-
-        const Scalar p0 =
-            ( 1.0 / 3.0 ) * s[0] - ( 7.0 / 6.0 ) * s[1] + ( 11.0 / 6.0 ) * s[2];
-        const Scalar p1 =
-            -( 1.0 / 6.0 ) * s[1] + ( 5.0 / 6.0 ) * s[2] + ( 1.0 / 3.0 ) * s[3];
-        const Scalar p2 =
-            ( 1.0 / 3.0 ) * s[2] + ( 5.0 / 6.0 ) * s[3] - ( 1.0 / 6.0 ) * s[4];
+        const auto [b0, b1, b2, p0, p1, p2] = QuadraticSubstencils( s );
+        const Scalar b3 = sixPointSmoothness( s );
         const Scalar p3 =
             ( 11.0 / 6.0 ) * s[3] - ( 7.0 / 6.0 ) * s[4] + ( 1.0 / 3.0 ) * s[5];
 

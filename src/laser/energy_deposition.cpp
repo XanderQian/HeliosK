@@ -17,7 +17,7 @@ namespace heliosk
 {
 namespace laser
 {
-namespace trace_detail
+namespace ray_tracing
 {
 struct TraceRay
 {
@@ -377,7 +377,7 @@ struct PositiveDeposition
     }
 };
 
-int cellsPerBlock( const EnergyDeposition::mesh_type& mesh )
+int cellsPerBlock( const FlowMesh& mesh )
 {
     int cells = 1;
     for ( auto n : mesh.blockCells() )
@@ -385,7 +385,7 @@ int cellsPerBlock( const EnergyDeposition::mesh_type& mesh )
     return cells;
 }
 
-Kokkos::Array<int, 3> blockShape( const EnergyDeposition::mesh_type& mesh )
+Kokkos::Array<int, 3> blockShape( const FlowMesh& mesh )
 {
     Kokkos::Array<int, 3> shape{ 1, 1, 1 };
     for ( std::size_t d = 0; d < Dim; ++d )
@@ -393,8 +393,7 @@ Kokkos::Array<int, 3> blockShape( const EnergyDeposition::mesh_type& mesh )
     return shape;
 }
 
-Scalar heatingRatio( const EnergyDeposition::field_type& state,
-                     const EnergyDeposition::mesh_type& mesh,
+Scalar heatingRatio( const ConservedField& state, const FlowMesh& mesh,
                      const DiagnosticView& power, Scalar dt )
 {
     const auto u = state.view();
@@ -410,13 +409,15 @@ Scalar heatingRatio( const EnergyDeposition::field_type& state,
             const int i = n % shape[0] + ng,
                       j = ( n / shape[0] ) % shape[1] + ng;
             const int k = Dim == 3 ? n / ( shape[0] * shape[1] ) + ng : 0;
-            const Scalar rho = cellValue( u, b, i, j, k, ModelType::CIdx::rho );
-            Scalar internal = cellValue( u, b, i, j, k, ModelType::CIdx::E );
+            const Scalar rho = mesh::component(
+                u, b, i, j, k, ModelType::ConservedIndex::rho );
+            Scalar internal =
+                mesh::component( u, b, i, j, k, ModelType::ConservedIndex::E );
             if ( rho > 0.0 )
                 for ( std::size_t d = 0; d < Dim; ++d )
                 {
-                    const Scalar m =
-                        cellValue( u, b, i, j, k, ModelType::CIdx::rhou + d );
+                    const Scalar m = mesh::component(
+                        u, b, i, j, k, ModelType::ConservedIndex::rhou + d );
                     internal -= 0.5 * m * m / rho;
                 }
             maximum =
@@ -429,7 +430,7 @@ Scalar heatingRatio( const EnergyDeposition::field_type& state,
                    mesh.globalGrid()->comm() );
     return global;
 }
-} // namespace trace_detail
+} // namespace ray_tracing
 
 EnergyDeposition::EnergyDeposition( const LaserConfig& config )
     : _config( config )
@@ -455,8 +456,8 @@ EnergyDeposition::EnergyDeposition( const LaserConfig& config )
 }
 
 //---------------------------------------------------------------------------//
-Rays<MemorySpace> EnergyDeposition::generate( const mesh_type& mesh,
-                                              Scalar time, Scalar dt )
+Rays<MemorySpace> EnergyDeposition::generate( const FlowMesh& mesh, Scalar time,
+                                              Scalar dt )
 {
     const int rank = mesh.globalGrid()->commRank();
     std::size_t count = 0;
@@ -606,26 +607,26 @@ Rays<MemorySpace> EnergyDeposition::generate( const mesh_type& mesh,
 }
 
 //---------------------------------------------------------------------------//
-void EnergyDeposition::refresh( const field_type& state, const mesh_type& mesh,
-                                const EOSParams& params )
+void EnergyDeposition::refresh( const ConservedField& state,
+                                const FlowMesh& mesh, const EOSParams& params )
 {
     if ( !enabled() )
         return;
-    const int cells = trace_detail::cellsPerBlock( mesh );
+    const int cells = ray_tracing::cellsPerBlock( mesh );
     if ( _grid != mesh.globalGrid() )
     {
-        using source_field = field::Field<Scalar, Dim, 2, Cabana::Grid::Cell,
-                                          LayoutType, MemorySpace>;
-        source_field carried;
+        using DepositionField = mesh::Field<Scalar, Dim, 2, Cabana::Grid::Cell,
+                                            LayoutType, MemorySpace>;
+        DepositionField carried;
         if ( _grid )
         {
             const auto old_local =
                 Cabana::Grid::createLocalGrid( _grid, mesh.haloWidth() );
-            source_field previous( "laser_old_source", old_local );
+            DepositionField previous( "laser_old_source", old_local );
             Kokkos::deep_copy( previous.view(), 0.0 );
             const auto old = previous.view();
             const auto q = _diagnostics;
-            const auto shape = trace_detail::blockShape( mesh );
+            const auto shape = ray_tracing::blockShape( mesh );
             const int ng = mesh.haloWidth();
             Kokkos::parallel_for(
                 "laser_source_before_regrid",
@@ -638,14 +639,14 @@ void EnergyDeposition::refresh( const field_type& state, const mesh_type& mesh,
                     const int k =
                         Dim == 3 ? n / ( shape[0] * shape[1] ) + ng : 0;
                     for ( int f = 0; f < 2; ++f )
-                        cellValue( old, b, i, j, k, f ) = q( b, n, f );
+                        mesh::component( old, b, i, j, k, f ) = q( b, n, f );
                 } );
             previous.fillGhosts();
             carried =
-                source_field( "laser_regridded_source", mesh.localGrid() );
+                DepositionField( "laser_regridded_source", mesh.localGrid() );
             Cabana::Grid::transferAdaptiveArrayOnRegrid(
                 *old_local, previous.array(), *mesh.localGrid(),
-                carried.array(), trace_detail::PositiveDeposition{} );
+                carried.array(), ray_tracing::PositiveDeposition{} );
         }
         const bool transfer = static_cast<bool>( _grid );
         _grid = mesh.globalGrid();
@@ -658,7 +659,7 @@ void EnergyDeposition::refresh( const field_type& state, const mesh_type& mesh,
         {
             const auto old = carried.view();
             const auto q = _diagnostics;
-            const auto shape = trace_detail::blockShape( mesh );
+            const auto shape = ray_tracing::blockShape( mesh );
             const int ng = mesh.haloWidth();
             Kokkos::parallel_for(
                 "laser_source_after_regrid",
@@ -671,7 +672,7 @@ void EnergyDeposition::refresh( const field_type& state, const mesh_type& mesh,
                     const int k =
                         Dim == 3 ? n / ( shape[0] * shape[1] ) + ng : 0;
                     for ( int f = 0; f < 2; ++f )
-                        q( b, n, f ) = cellValue( old, b, i, j, k, f );
+                        q( b, n, f ) = mesh::component( old, b, i, j, k, f );
                 } );
         }
     }
@@ -679,7 +680,7 @@ void EnergyDeposition::refresh( const field_type& state, const mesh_type& mesh,
                                            _config.metal_optics );
     const auto plasma = _plasma;
     const auto diagnostics = _diagnostics;
-    const auto shape = trace_detail::blockShape( mesh );
+    const auto shape = ray_tracing::blockShape( mesh );
     const Scalar nc = criticalDensity( _config.beams.front().wavelength );
     const int ng = mesh.haloWidth();
     Kokkos::parallel_for(
@@ -699,8 +700,8 @@ void EnergyDeposition::refresh( const field_type& state, const mesh_type& mesh,
         } );
 }
 
-PowerAudit EnergyDeposition::trace( const field_type& state,
-                                    const mesh_type& mesh,
+PowerAudit EnergyDeposition::trace( const ConservedField& state,
+                                    const FlowMesh& mesh,
                                     const EOSParams& params, Scalar time,
                                     Scalar dt, int step )
 {
@@ -710,7 +711,7 @@ PowerAudit EnergyDeposition::trace( const field_type& state,
         throw std::invalid_argument( "laser trace requires positive dt" );
     refresh( state, mesh, params );
     const auto diagnostics = _diagnostics;
-    const int cells = trace_detail::cellsPerBlock( mesh );
+    const int cells = ray_tracing::cellsPerBlock( mesh );
     Kokkos::parallel_for(
         "laser_clear_power",
         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(
@@ -741,23 +742,23 @@ PowerAudit EnergyDeposition::trace( const field_type& state,
                                        _config.max_path_points, Dim );
             path_count = decltype( path_count )( "laser_path_count", 64 );
         }
-        trace_detail::TraceRay kernel{ rays,
-                                       _geometry,
-                                       _plasma,
-                                       _diagnostics,
-                                       terminal,
-                                       destinations,
-                                       paths,
-                                       path_count,
-                                       mesh.globalGrid()->commRank(),
-                                       _config.max_steps_per_launch,
-                                       _config.max_steps_per_ray,
-                                       _config.cell_wall_thickness_frac,
-                                       _config.power_cutoff_fraction,
-                                       _config.plasma.temperature_floor,
-                                       _config.coulomb_log_min,
-                                       _config.coulomb_log_model,
-                                       _config.metal_optics };
+        ray_tracing::TraceRay kernel{ rays,
+                                      _geometry,
+                                      _plasma,
+                                      _diagnostics,
+                                      terminal,
+                                      destinations,
+                                      paths,
+                                      path_count,
+                                      mesh.globalGrid()->commRank(),
+                                      _config.max_steps_per_launch,
+                                      _config.max_steps_per_ray,
+                                      _config.cell_wall_thickness_frac,
+                                      _config.power_cutoff_fraction,
+                                      _config.plasma.temperature_floor,
+                                      _config.coulomb_log_min,
+                                      _config.coulomb_log_model,
+                                      _config.metal_optics };
         Kokkos::parallel_for(
             "laser_trace_cell_avg",
             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>( 0,
@@ -849,8 +850,8 @@ PowerAudit EnergyDeposition::trace( const field_type& state,
     return _audit;
 }
 
-Scalar EnergyDeposition::limitDt( const field_type& state,
-                                  const mesh_type& mesh, Scalar time,
+Scalar EnergyDeposition::limitDt( const ConservedField& state,
+                                  const FlowMesh& mesh, Scalar time,
                                   Scalar proposed ) const
 {
     if ( !enabled() )
@@ -861,9 +862,8 @@ Scalar EnergyDeposition::limitDt( const field_type& state,
         return proposed;
     const auto u = state.view();
     const auto q = _diagnostics;
-    const auto shape = trace_detail::blockShape( mesh );
-    const int cells = trace_detail::cellsPerBlock( mesh ),
-              ng = mesh.haloWidth();
+    const auto shape = ray_tracing::blockShape( mesh );
+    const int cells = ray_tracing::cellsPerBlock( mesh ), ng = mesh.haloWidth();
     Scalar local = std::numeric_limits<Scalar>::max();
     Kokkos::parallel_reduce(
         "laser_heating_dt",
@@ -874,12 +874,14 @@ Scalar EnergyDeposition::limitDt( const field_type& state,
             const int i = n % shape[0] + ng,
                       j = ( n / shape[0] ) % shape[1] + ng;
             const int k = Dim == 3 ? n / ( shape[0] * shape[1] ) + ng : 0;
-            const Scalar rho = cellValue( u, b, i, j, k, ModelType::CIdx::rho );
-            Scalar internal = cellValue( u, b, i, j, k, ModelType::CIdx::E );
+            const Scalar rho = mesh::component(
+                u, b, i, j, k, ModelType::ConservedIndex::rho );
+            Scalar internal =
+                mesh::component( u, b, i, j, k, ModelType::ConservedIndex::E );
             for ( std::size_t d = 0; d < Dim; ++d )
             {
-                const Scalar m =
-                    cellValue( u, b, i, j, k, ModelType::CIdx::rhou + d );
+                const Scalar m = mesh::component(
+                    u, b, i, j, k, ModelType::ConservedIndex::rhou + d );
                 internal -= 0.5 * m * m / rho;
             }
             if ( q( b, n, 0 ) > 0.0 )
@@ -893,16 +895,16 @@ Scalar EnergyDeposition::limitDt( const field_type& state,
 }
 
 void EnergyDeposition::deposit(
-    field_type& state, const mesh_type& mesh, const EOSParams& params,
+    ConservedField& state, const FlowMesh& mesh, const EOSParams& params,
     Scalar time, Scalar dt, int step,
-    const std::function<void( field_type& )>& synchronize, bool defer_output )
+    const std::function<void( ConservedField& )>& synchronize,
+    bool defer_output )
 {
     if ( !enabled() )
         return;
     _ray_samples.clear();
-    const int cells = trace_detail::cellsPerBlock( mesh ),
-              ng = mesh.haloWidth();
-    const auto shape = trace_detail::blockShape( mesh );
+    const int cells = ray_tracing::cellsPerBlock( mesh ), ng = mesh.haloWidth();
+    const auto shape = ray_tracing::blockShape( mesh );
     DiagnosticView accumulated( "laser_step_average", mesh.numLocalBlocks(),
                                 cells, 2 );
     Kokkos::deep_copy( accumulated, 0.0 );
@@ -918,7 +920,7 @@ void EnergyDeposition::deposit(
         for ( const auto& pulse : _config.pulses )
             subdt = std::min( subdt, pulse.nextEvent( time + elapsed ) -
                                          ( time + elapsed ) );
-        field_type midpoint( "laser_midpoint", mesh.localGrid() );
+        ConservedField midpoint( "laser_midpoint", mesh.localGrid() );
         PowerAudit accepted;
         bool ok = false;
         for ( int retry = 0; retry < 32; ++retry )
@@ -927,7 +929,7 @@ void EnergyDeposition::deposit(
             trace( state, mesh, params, time + elapsed, subdt, step );
             const auto power = _diagnostics;
             Scalar ratio =
-                trace_detail::heatingRatio( state, mesh, power, subdt );
+                ray_tracing::heatingRatio( state, mesh, power, subdt );
             if ( ratio > _config.dt_heating_cfl )
             {
                 subdt *= 0.9 * _config.dt_heating_cfl / ratio;
@@ -947,15 +949,16 @@ void EnergyDeposition::deposit(
                                   j = ( n / shape[0] ) % shape[1] + ng;
                         const int k =
                             Dim == 3 ? n / ( shape[0] * shape[1] ) + ng : 0;
-                        cellValue( m, b, i, j, k, ModelType::CIdx::E ) +=
+                        mesh::component( m, b, i, j, k,
+                                         ModelType::ConservedIndex::E ) +=
                             0.5 * subdt * power( b, n, 0 );
                     } );
                 synchronize( midpoint );
                 // Exact pulse-average power is retained while material
                 // coefficients are evaluated at the predicted midpoint.
                 trace( midpoint, mesh, params, time + elapsed, subdt, step );
-                ratio = trace_detail::heatingRatio( state, mesh, _diagnostics,
-                                                    subdt );
+                ratio = ray_tracing::heatingRatio( state, mesh, _diagnostics,
+                                                   subdt );
                 if ( ratio > _config.dt_heating_cfl )
                 {
                     subdt *= 0.9 * _config.dt_heating_cfl / ratio;
@@ -980,7 +983,8 @@ void EnergyDeposition::deposit(
                 const int i = n % shape[0] + ng,
                           j = ( n / shape[0] ) % shape[1] + ng;
                 const int k = Dim == 3 ? n / ( shape[0] * shape[1] ) + ng : 0;
-                cellValue( u, b, i, j, k, ModelType::CIdx::E ) +=
+                mesh::component( u, b, i, j, k,
+                                 ModelType::ConservedIndex::E ) +=
                     subdt * q( b, n, 0 );
                 for ( int f = 0; f < 2; ++f )
                     accumulated( b, n, f ) += subdt / dt * q( b, n, f );
@@ -1022,7 +1026,7 @@ void EnergyDeposition::deposit(
         writeSummary( mesh, step, time + dt, dt );
 }
 
-void EnergyDeposition::writeDiagnostics( const mesh_type& mesh, int step,
+void EnergyDeposition::writeDiagnostics( const FlowMesh& mesh, int step,
                                          Scalar time, Scalar dt )
 {
     for ( auto& sample : _ray_samples )
@@ -1035,7 +1039,7 @@ void EnergyDeposition::writeDiagnostics( const mesh_type& mesh, int step,
 }
 
 void EnergyDeposition::markRefinement(
-    const mesh_type& mesh, std::vector<Cabana::Grid::RefineFlag>& flags ) const
+    const FlowMesh& mesh, std::vector<Cabana::Grid::RefineFlag>& flags ) const
 {
     if ( !enabled() || _grid != mesh.globalGrid() )
         return;
@@ -1068,7 +1072,7 @@ void EnergyDeposition::markRefinement(
     }
 }
 
-void EnergyDeposition::writeSummary( const mesh_type& mesh, int step,
+void EnergyDeposition::writeSummary( const FlowMesh& mesh, int step,
                                      Scalar time, Scalar dt )
 {
     int error = 0;
@@ -1100,7 +1104,7 @@ void EnergyDeposition::writeSummary( const mesh_type& mesh, int step,
     _summary_started = true;
 }
 
-void EnergyDeposition::writePaths( const mesh_type& mesh, int step,
+void EnergyDeposition::writePaths( const FlowMesh& mesh, int step,
                                    Scalar time ) const
 {
     const std::filesystem::path summary( _config.summary_csv.empty()

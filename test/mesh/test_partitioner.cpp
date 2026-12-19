@@ -6,7 +6,7 @@
 
 using heliosk::mesh::resolveRanksPerDimension;
 
-namespace
+namespace rank_partition
 {
 
 int commSize()
@@ -35,7 +35,9 @@ bool feasible( const std::array<int, NumDim>& ranks,
     return true;
 }
 
-} // end anonymous namespace
+} // namespace rank_partition
+
+using namespace rank_partition;
 
 TEST_CASE( "resolveRanksPerDimension pins degenerate quasi-1d dimensions",
            "[mesh][partitioner]" )
@@ -44,8 +46,8 @@ TEST_CASE( "resolveRanksPerDimension pins degenerate quasi-1d dimensions",
     std::array<int, 3> ncells = { 128, 1, 1 };
     std::array<bool, 3> decompose = { true, true, true };
 
-    auto ranks = resolveRanksPerDimension<3>( MPI_COMM_WORLD, ncells, 3,
-                                              decompose );
+    auto ranks =
+        resolveRanksPerDimension<3>( MPI_COMM_WORLD, ncells, 3, decompose );
 
     // Every rank must land in x: the degenerate dimensions cannot host
     // more than one rank no matter how many ranks are available.
@@ -63,8 +65,8 @@ TEST_CASE( "resolveRanksPerDimension repins dimensions starved by "
     std::array<int, 3> ncells = { 64, 4, 4 };
     std::array<bool, 3> decompose = { true, true, true };
 
-    auto ranks = resolveRanksPerDimension<3>( MPI_COMM_WORLD, ncells, 3,
-                                              decompose );
+    auto ranks =
+        resolveRanksPerDimension<3>( MPI_COMM_WORLD, ncells, 3, decompose );
 
     // A balanced first guess such as (2,2,1) would leave two cells per
     // rank in y, below the halo width: resolution must iterate until
@@ -73,14 +75,15 @@ TEST_CASE( "resolveRanksPerDimension repins dimensions starved by "
     REQUIRE( feasible( ranks, ncells, 3 ) );
 }
 
-TEST_CASE( "resolveRanksPerDimension respects user pinning", "[mesh][partitioner]" )
+TEST_CASE( "resolveRanksPerDimension respects user pinning",
+           "[mesh][partitioner]" )
 {
     const int size = commSize();
     std::array<int, 3> ncells = { 16, 16, 16 };
     std::array<bool, 3> decompose = { true, false, false };
 
-    auto ranks = resolveRanksPerDimension<3>( MPI_COMM_WORLD, ncells, 3,
-                                              decompose );
+    auto ranks =
+        resolveRanksPerDimension<3>( MPI_COMM_WORLD, ncells, 3, decompose );
 
     REQUIRE( product( ranks ) == size );
     REQUIRE( ranks[0] == size );
@@ -99,13 +102,13 @@ TEST_CASE( "resolveRanksPerDimension throws when no placement is possible",
     {
         // x is too narrow to split even in two, and the degenerate
         // dimensions cannot host ranks either: nothing can be placed.
-        REQUIRE_THROWS_AS( resolveRanksPerDimension<3>( MPI_COMM_WORLD,
-                                                        ncells, 3, decompose ),
-                           std::runtime_error );
+        REQUIRE_THROWS_AS(
+            resolveRanksPerDimension<3>( MPI_COMM_WORLD, ncells, 3, decompose ),
+            std::runtime_error );
     }
     else
     {
-        REQUIRE_NOTHROW( resolveRanksPerDimension<3>( MPI_COMM_WORLD, ncells,
-                                                      3, decompose ) );
+        REQUIRE_NOTHROW( resolveRanksPerDimension<3>( MPI_COMM_WORLD, ncells, 3,
+                                                      decompose ) );
     }
 }

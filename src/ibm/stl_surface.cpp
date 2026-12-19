@@ -1,4 +1,10 @@
+//---------------------------------------------------------------------------//
+/*!
+  \file stl_surface.cpp
+  \brief STL triangle decoding, vertex welding and weighted pseudonormals.
+*/
 #include "ibm/stl_surface.hpp"
+#include "math/vector.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,58 +26,29 @@ namespace heliosk
 namespace ibm
 {
 
-namespace utility
+namespace stl
 {
+using Vector = std::array<Scalar, 3>;
 
-struct Vec3
+//! A vanishing sum of facet normals uses the original axial fallback.
+Vector unitNormal( const Vector& normal )
 {
-    Scalar x = Scalar( 0.0 );
-    Scalar y = Scalar( 0.0 );
-    Scalar z = Scalar( 0.0 );
+    const Scalar length = math::norm( normal );
+    if ( length <= 1.e-30 )
+        return { 0, 0, 1 };
+    const Scalar inverse = 1 / length;
+    return { normal[0] * inverse, normal[1] * inverse, normal[2] * inverse };
+}
 
-    Vec3 operator+( const Vec3& o ) const noexcept
-    {
-        return { x + o.x, y + o.y, z + o.z };
-    }
-    Vec3 operator-( const Vec3& o ) const noexcept
-    {
-        return { x - o.x, y - o.y, z - o.z };
-    }
-    Vec3 operator*( const Scalar s ) const noexcept
-    {
-        return { x * s, y * s, z * s };
-    }
-    Scalar dot( const Vec3& o ) const noexcept
-    {
-        return x * o.x + y * o.y + z * o.z;
-    }
-    Vec3 cross( const Vec3& o ) const noexcept
-    {
-        return { y * o.z - z * o.y, z * o.x - x * o.z, x * o.y - y * o.x };
-    }
-    Scalar norm() const noexcept { return std::sqrt( dot( *this ) ); }
-    Vec3 normalized() const noexcept
-    {
-        const Scalar n = norm();
-        if ( n <= Scalar( 1.0e-30 ) )
-            return { Scalar( 0.0 ), Scalar( 0.0 ), Scalar( 1.0 ) };
-        const Scalar inv = Scalar( 1.0 ) / n;
-        return { x * inv, y * inv, z * inv };
-    }
-};
-
-struct GridKey
+struct WeldCell
 {
     std::int64_t ix, iy, iz;
-    bool operator==( const GridKey& o ) const noexcept
-    {
-        return ix == o.ix && iy == o.iy && iz == o.iz;
-    }
+    bool operator==( const WeldCell& ) const = default;
 };
 
-struct GridKeyHash
+struct WeldCellHash
 {
-    std::size_t operator()( const GridKey& k ) const noexcept
+    std::size_t operator()( const WeldCell& k ) const noexcept
     {
         const std::uint64_t h1 =
             static_cast<std::uint64_t>( k.ix ) * 73856093ULL;
@@ -187,15 +164,15 @@ std::vector<std::array<Scalar, 9>> parseAsciiStl( std::ifstream& in )
     return tris;
 }
 
-} // namespace utility
+} // namespace stl
 
 //---------------------------------------------------------------------------//
 WeldedTriangleMesh buildWeldedTriangleMesh(
     const std::vector<std::array<Scalar, 9>>& raw_triangles )
 {
-    using utility::GridKey;
-    using utility::GridKeyHash;
-    using utility::Vec3;
+    using stl::Vector;
+    using stl::WeldCell;
+    using stl::WeldCellHash;
 
     if ( raw_triangles.empty() )
         throw std::runtime_error(
@@ -214,28 +191,25 @@ WeldedTriangleMesh buildWeldedTriangleMesh(
                 bmax[d] = std::max( bmax[d], t[3 * k + d] );
             }
     }
-    const Scalar dx = bmax[0] - bmin[0];
-    const Scalar dy = bmax[1] - bmin[1];
-    const Scalar dz = bmax[2] - bmin[2];
-    const Scalar diag =
-        std::max( Scalar( 1.0e-12 ), std::sqrt( dx * dx + dy * dy + dz * dz ) );
+    const Scalar diag = std::max(
+        Scalar( 1.0e-12 ), math::norm( math::difference( bmax, bmin ) ) );
     const Scalar area_eps = Scalar( 1.0e-20 ) * diag * diag;
     const Scalar weld_tol = Scalar( 1.0e-11 ) * diag;
     const Scalar inv_cell = Scalar( 1.0 ) / weld_tol;
 
     // 2. Weld vertices across all valid triangles using quantized spatial hash.
-    std::unordered_map<GridKey, std::vector<int>, GridKeyHash> vertex_bins;
-    std::vector<Vec3> unique_verts;
+    std::unordered_map<WeldCell, std::vector<int>, WeldCellHash> vertex_bins;
+    std::vector<Vector> unique_verts;
     unique_verts.reserve( raw_triangles.size() / 2 + 8 );
 
-    auto internVertex = [&]( const Vec3& p ) -> int
+    auto weldVertex = [&]( const Vector& p ) -> int
     {
         const std::int64_t kx =
-            static_cast<std::int64_t>( std::llround( p.x * inv_cell ) );
+            static_cast<std::int64_t>( std::llround( p[0] * inv_cell ) );
         const std::int64_t ky =
-            static_cast<std::int64_t>( std::llround( p.y * inv_cell ) );
+            static_cast<std::int64_t>( std::llround( p[1] * inv_cell ) );
         const std::int64_t kz =
-            static_cast<std::int64_t>( std::llround( p.z * inv_cell ) );
+            static_cast<std::int64_t>( std::llround( p[2] * inv_cell ) );
 
         const Scalar tol2 = weld_tol * weld_tol;
         for ( std::int64_t ox = -1; ox <= 1; ++ox )
@@ -247,8 +221,9 @@ WeldedTriangleMesh buildWeldedTriangleMesh(
                         continue;
                     for ( const int vid : it->second )
                     {
-                        const Vec3 diff = unique_verts[vid] - p;
-                        if ( diff.dot( diff ) <= tol2 )
+                        const Vector diff =
+                            math::difference( unique_verts[vid], p );
+                        if ( math::dot( diff, diff ) <= tol2 )
                             return vid;
                     }
                 }
@@ -259,32 +234,29 @@ WeldedTriangleMesh buildWeldedTriangleMesh(
         return new_id;
     };
 
-    struct TriIndices
-    {
-        int v[3];
-    };
-    std::vector<TriIndices> tri_indices;
-    std::vector<Vec3> tri_face_normals;
+    std::vector<std::array<int, 3>> tri_indices;
+    std::vector<Vector> tri_face_normals;
     tri_indices.reserve( raw_triangles.size() );
     tri_face_normals.reserve( raw_triangles.size() );
 
     for ( const auto& t : raw_triangles )
     {
-        const Vec3 a{ t[0], t[1], t[2] };
-        const Vec3 b{ t[3], t[4], t[5] };
-        const Vec3 c{ t[6], t[7], t[8] };
-        const Vec3 n_raw = ( b - a ).cross( c - a );
-        if ( n_raw.dot( n_raw ) <= area_eps )
+        const Vector a{ t[0], t[1], t[2] };
+        const Vector b{ t[3], t[4], t[5] };
+        const Vector c{ t[6], t[7], t[8] };
+        const Vector n_raw =
+            math::cross( math::difference( b, a ), math::difference( c, a ) );
+        if ( math::dot( n_raw, n_raw ) <= area_eps )
             continue;
 
-        const int ia = internVertex( a );
-        const int ib = internVertex( b );
-        const int ic = internVertex( c );
+        const int ia = weldVertex( a );
+        const int ib = weldVertex( b );
+        const int ic = weldVertex( c );
         if ( ia == ib || ib == ic || ic == ia )
             continue;
 
         tri_indices.push_back( { ia, ib, ic } );
-        tri_face_normals.push_back( n_raw.normalized() );
+        tri_face_normals.push_back( stl::unitNormal( n_raw ) );
     }
 
     const int n_tris = static_cast<int>( tri_indices.size() );
@@ -293,7 +265,7 @@ WeldedTriangleMesh buildWeldedTriangleMesh(
             "buildWeldedTriangleMesh: no non-degenerate triangles found" );
 
     // 3. Accumulate angle-weighted vertex pseudonormals and build edge table.
-    std::vector<Vec3> vert_normals( unique_verts.size(), Vec3{} );
+    std::vector<Vector> vert_normals( unique_verts.size(), Vector{} );
 
     struct EdgeUse
     {
@@ -305,19 +277,22 @@ WeldedTriangleMesh buildWeldedTriangleMesh(
 
     for ( int tid = 0; tid < n_tris; ++tid )
     {
-        const auto& tv = tri_indices[tid].v;
-        const Vec3& fn = tri_face_normals[tid];
-        const Vec3 p[3] = { unique_verts[tv[0]], unique_verts[tv[1]],
-                            unique_verts[tv[2]] };
+        const auto& tv = tri_indices[tid];
+        const Vector& fn = tri_face_normals[tid];
+        const Vector p[3] = { unique_verts[tv[0]], unique_verts[tv[1]],
+                              unique_verts[tv[2]] };
 
         for ( int k = 0; k < 3; ++k )
         {
-            const Vec3 e1 = ( p[( k + 1 ) % 3] - p[k] ).normalized();
-            const Vec3 e2 = ( p[( k + 2 ) % 3] - p[k] ).normalized();
-            const Scalar cos_a =
-                std::clamp( e1.dot( e2 ), Scalar( -1.0 ), Scalar( 1.0 ) );
+            const Vector e1 =
+                stl::unitNormal( math::difference( p[( k + 1 ) % 3], p[k] ) );
+            const Vector e2 =
+                stl::unitNormal( math::difference( p[( k + 2 ) % 3], p[k] ) );
+            const Scalar cos_a = std::clamp( math::dot( e1, e2 ),
+                                             Scalar( -1.0 ), Scalar( 1.0 ) );
             const Scalar angle = std::acos( cos_a );
-            vert_normals[tv[k]] = vert_normals[tv[k]] + fn * angle;
+            for ( int d = 0; d < 3; ++d )
+                vert_normals[tv[k]][d] += fn[d] * angle;
 
             const int u = tv[k];
             const int v = tv[( k + 1 ) % 3];
@@ -329,20 +304,21 @@ WeldedTriangleMesh buildWeldedTriangleMesh(
     }
 
     for ( auto& vn : vert_normals )
-        vn = vn.normalized();
+        vn = stl::unitNormal( vn );
 
     // 4. Verify closed manifoldness and compute per-edge pseudonormals.
     bool watertight = true;
-    std::vector<Vec3> edge_normals( 3 * n_tris, Vec3{} );
+    std::vector<Vector> edge_normals( 3 * n_tris, Vector{} );
     for ( const auto& [key, uses] : edge_map )
     {
         if ( uses.size() != 2 || uses[0].forward == uses[1].forward )
             watertight = false;
 
-        Vec3 sum{};
+        Vector sum{};
         for ( const auto& u : uses )
-            sum = sum + tri_face_normals[u.tri_id];
-        const Vec3 en = sum.normalized();
+            for ( int d = 0; d < 3; ++d )
+                sum[d] += tri_face_normals[u.tri_id][d];
+        const Vector en = stl::unitNormal( sum );
         for ( const auto& u : uses )
             edge_normals[3 * u.tri_id + u.local_edge] = en;
     }
@@ -361,29 +337,18 @@ WeldedTriangleMesh buildWeldedTriangleMesh(
 
     for ( int tid = 0; tid < n_tris; ++tid )
     {
-        const auto& tv = tri_indices[tid].v;
-        const Vec3& fn = tri_face_normals[tid];
-        out.face_normals[3 * tid + 0] = fn.x;
-        out.face_normals[3 * tid + 1] = fn.y;
-        out.face_normals[3 * tid + 2] = fn.z;
+        const auto& tv = tri_indices[tid];
+        for ( int d = 0; d < 3; ++d )
+            out.face_normals[3 * tid + d] = tri_face_normals[tid][d];
 
         for ( int k = 0; k < 3; ++k )
-        {
-            const Vec3& vp = unique_verts[tv[k]];
-            out.vertices[9 * tid + 3 * k + 0] = vp.x;
-            out.vertices[9 * tid + 3 * k + 1] = vp.y;
-            out.vertices[9 * tid + 3 * k + 2] = vp.z;
-
-            const Vec3& en = edge_normals[3 * tid + k];
-            out.edge_normals[9 * tid + 3 * k + 0] = en.x;
-            out.edge_normals[9 * tid + 3 * k + 1] = en.y;
-            out.edge_normals[9 * tid + 3 * k + 2] = en.z;
-
-            const Vec3& vn = vert_normals[tv[k]];
-            out.vertex_normals[9 * tid + 3 * k + 0] = vn.x;
-            out.vertex_normals[9 * tid + 3 * k + 1] = vn.y;
-            out.vertex_normals[9 * tid + 3 * k + 2] = vn.z;
-        }
+            for ( int d = 0; d < 3; ++d )
+            {
+                const int component = 9 * tid + 3 * k + d;
+                out.vertices[component] = unique_verts[tv[k]][d];
+                out.edge_normals[component] = edge_normals[3 * tid + k][d];
+                out.vertex_normals[component] = vert_normals[tv[k]][d];
+            }
     }
 
     return out;
@@ -398,9 +363,8 @@ WeldedTriangleMesh loadStlMesh( const StlSurfaceConfig& cfg )
                                   cfg.path + "'" );
     const std::size_t file_size = static_cast<std::size_t>( in.tellg() );
 
-    auto tris = utility::isAsciiStl( in, file_size )
-                    ? utility::parseAsciiStl( in )
-                    : utility::parseBinaryStl( in );
+    auto tris = stl::isAsciiStl( in, file_size ) ? stl::parseAsciiStl( in )
+                                                 : stl::parseBinaryStl( in );
     if ( tris.empty() )
         throw std::runtime_error( "loadStlMesh: no triangles parsed from '" +
                                   cfg.path + "'" );

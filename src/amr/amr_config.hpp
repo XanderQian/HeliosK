@@ -1,3 +1,8 @@
+//---------------------------------------------------------------------------//
+/*!
+  \file amr_config.hpp
+  \brief Runtime configuration for multi-level octree/quadtree AMR.
+*/
 #ifndef HELIOSK_AMR_AMR_CONFIG_HPP
 #define HELIOSK_AMR_AMR_CONFIG_HPP
 
@@ -6,18 +11,12 @@
 #include <stdexcept>
 #include <string>
 
-#include "types.hpp"
+#include "math/precision.hpp"
 
 namespace heliosk
 {
 namespace amr
 {
-
-//---------------------------------------------------------------------------//
-/*!
-  \file amr_config.hpp
-  \brief Runtime configuration for multi-level octree/quadtree AMR.
-*/
 struct AmrConfig
 {
     Cabana::Grid::AdaptiveBlockOrder order =

@@ -1,18 +1,19 @@
-#ifndef HELIOSK_VOF_ADVECTION_HPP
-#define HELIOSK_VOF_ADVECTION_HPP
-
 //---------------------------------------------------------------------------//
 /*!
   \file advection.hpp
   \brief Split geometric volume and consistent momentum transport on leaf cells.
 */
+#ifndef HELIOSK_VOF_ADVECTION_HPP
+#define HELIOSK_VOF_ADVECTION_HPP
+
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
+#include "math/slope_limiter.hpp"
 #include "physics/physical_constants.hpp"
-#include "vof/fields.hpp"
-#include "vof/interface.hpp"
+#include "vof/mixture_fields.hpp"
+#include "vof/plic.hpp"
 #include "vof/refinement.hpp"
 
 namespace heliosk
@@ -21,11 +22,12 @@ namespace vof
 {
 
 //---------------------------------------------------------------------------//
-KOKKOS_INLINE_FUNCTION Scalar speed( const View& q, const Liquid& liquid, int b,
+KOKKOS_INLINE_FUNCTION Scalar speed( const View& q,
+                                     const PhaseProperties& properties, int b,
                                      const int* p, int d )
 {
     return q( b, p[0], p[1], p[2], d + 1 ) /
-           liquid.density( q( b, p[0], p[1], p[2], 0 ) );
+           properties.density( q( b, p[0], p[1], p[2], 0 ) );
 }
 
 //! Liquid fraction of the swept donor slab. The returned value is intensive.
@@ -61,9 +63,10 @@ KOKKOS_INLINE_FUNCTION Scalar sweptFraction( const View& q, int b, const int* p,
   cannot overlap these children. Synchronize the fine fluxes before applying
   the directional source with the area-averaged transport speed.
 */
-inline void advect( State& state, State& previous, Faces<4>& flux,
-                    const Faces<1>& velocity, const Mesh& mesh, Liquid liquid,
-                    Scalar dt, int step, bool selective = false )
+inline void advect( MixtureState& state, MixtureState& previous, Faces<4>& flux,
+                    const Faces<1>& velocity, const Mesh& mesh,
+                    PhaseProperties properties, Scalar dt, int step,
+                    bool selective = false )
 {
     const auto q = state.view();
     const auto old = previous.view();
@@ -80,7 +83,7 @@ inline void advect( State& state, State& previous, Faces<4>& flux,
     {
         const int d = order[step % 6][sweep];
         if ( selective && mesh.maxLevel() > 0 )
-            fillBoundary( state, mesh, true, PhaseTransfer{ liquid } );
+            fillBoundary( state, mesh, true, PhaseTransfer{ properties } );
         else
             fillBoundary( state, mesh, true );
         const auto fd = f[d];
@@ -95,7 +98,7 @@ inline void advect( State& state, State& previous, Faces<4>& flux,
                 const Scalar donor = q( b, p[0], p[1], p[2], 0 );
                 const Scalar c = sweptFraction( q, b, p, d, s );
                 fd( b, i, j, k, 0 ) = un * c;
-                const Scalar mass = un * liquid.density( c );
+                const Scalar mass = un * properties.density( c );
                 int left[3] = { p[0], p[1], p[2] },
                     right[3] = { p[0], p[1], p[2] };
                 --left[d];
@@ -109,16 +112,11 @@ inline void advect( State& state, State& previous, Faces<4>& flux,
                     q( b, right[0], right[1], right[2], 0 ) == donor;
                 for ( int a = 0; a < 3; ++a )
                 {
-                    const Scalar u = speed( q, liquid, b, p, a );
-                    const Scalar dl = u - speed( q, liquid, b, left, a );
-                    const Scalar dr = speed( q, liquid, b, right, a ) - u;
+                    const Scalar u = speed( q, properties, b, p, a );
+                    const Scalar dl = u - speed( q, properties, b, left, a );
+                    const Scalar dr = speed( q, properties, b, right, a ) - u;
                     const Scalar slope =
-                        smooth && dl * dr > 0
-                            ? Kokkos::copysign(
-                                  Kokkos::min( Kokkos::fabs( dl ),
-                                               Kokkos::fabs( dr ) ),
-                                  dl )
-                            : 0;
+                        smooth && dl * dr > 0 ? math::minmod( dl, dr ) : 0;
                     const Scalar distance = 0.5 * ( ( un > 0 ? 1 : -1 ) - s );
                     fd( b, i, j, k, a + 1 ) = mass * ( u + distance * slope );
                 }
@@ -137,7 +135,7 @@ inline void advect( State& state, State& previous, Faces<4>& flux,
                 const Scalar c0 = old( b, i, j, k, 0 );
                 const Scalar indicator = c0 >= 0.5 ? 1 : 0;
                 const Scalar multiplier =
-                    liquid.density( indicator ) / liquid.density( c0 );
+                    properties.density( indicator ) / properties.density( c0 );
                 for ( int m = 0; m < 4; ++m )
                 {
                     const Scalar compression =
@@ -170,10 +168,10 @@ inline void advect( State& state, State& previous, Faces<4>& flux,
   Form tangential derivatives from the two adjacent cell stencils. Reflux
   the traction before applying its divergence to the advected momentum.
 */
-inline void diffuse( State& state, Faces<4>& flux, const Mesh& mesh,
-                     Liquid liquid, Scalar dt )
+inline void diffuse( MixtureState& state, Faces<4>& flux, const Mesh& mesh,
+                     PhaseProperties properties, Scalar dt )
 {
-    if ( liquid.mu_gas == 0 && liquid.mu_liquid == 0 )
+    if ( properties.mu_gas == 0 && properties.mu_liquid == 0 )
         return;
     fillBoundary( state, mesh, true );
     const auto q = state.view();
@@ -188,26 +186,26 @@ inline void diffuse( State& state, Faces<4>& flux, const Mesh& mesh,
                 int l[3] = { i, j, k }, r[3] = { i, j, k };
                 --l[d];
                 const Scalar ml =
-                    liquid.viscosity( q( b, l[0], l[1], l[2], 0 ) );
-                const Scalar mr = liquid.viscosity( q( b, i, j, k, 0 ) );
+                    properties.viscosity( q( b, l[0], l[1], l[2], 0 ) );
+                const Scalar mr = properties.viscosity( q( b, i, j, k, 0 ) );
                 const Scalar mu = ml + mr > 0 ? 2 * ml * mr / ( ml + mr ) : 0;
                 fd( b, i, j, k, 0 ) = 0;
                 for ( int a = 0; a < 3; ++a )
                 {
-                    const Scalar normal = ( speed( q, liquid, b, r, a ) -
-                                            speed( q, liquid, b, l, a ) ) /
+                    const Scalar normal = ( speed( q, properties, b, r, a ) -
+                                            speed( q, properties, b, l, a ) ) /
                                           h( b, d );
                     Scalar cross = normal;
                     if ( a != d )
                     {
                         ++l[a];
                         ++r[a];
-                        const Scalar plus = speed( q, liquid, b, l, d ) +
-                                            speed( q, liquid, b, r, d );
+                        const Scalar plus = speed( q, properties, b, l, d ) +
+                                            speed( q, properties, b, r, d );
                         l[a] -= 2;
                         r[a] -= 2;
-                        const Scalar minus = speed( q, liquid, b, l, d ) +
-                                             speed( q, liquid, b, r, d );
+                        const Scalar minus = speed( q, properties, b, l, d ) +
+                                             speed( q, properties, b, r, d );
                         ++l[a];
                         ++r[a];
                         cross = 0.25 * ( plus - minus ) / h( b, a );
@@ -244,8 +242,8 @@ inline void diffuse( State& state, Faces<4>& flux, const Mesh& mesh,
   Keep the per-axis slab width constraint as well.
 */
 inline Scalar stableStep( const Mesh& mesh, const Faces<1>& velocity,
-                          const Liquid& liquid, Scalar cfl, Scalar limit,
-                          Faces<4>* flux = nullptr )
+                          const PhaseProperties& properties, Scalar cfl,
+                          Scalar limit, Faces<4>* flux = nullptr )
 {
     const auto w = faceViews( velocity );
     const auto h = mesh.blockCellSizes();
@@ -303,17 +301,18 @@ inline Scalar stableStep( const Mesh& mesh, const Faces<1>& velocity,
                    mesh.globalGrid()->comm() );
     rate = limits[0];
     const Scalar dx = mesh.cellSize( static_cast<int>( limits[1] ), 0 );
-    const Scalar nu = std::max( liquid.mu_liquid / liquid.rho_liquid,
-                                liquid.mu_gas / liquid.rho_gas );
+    const Scalar nu = std::max( properties.mu_liquid / properties.rho_liquid,
+                                properties.mu_gas / properties.rho_gas );
     if ( rate > 0 )
         limit = std::min( limit, cfl / rate );
     if ( nu > 0 )
         limit = std::min( limit, dx * dx / ( 12 * nu ) );
-    if ( liquid.sigma > 0 )
+    if ( properties.sigma > 0 )
         limit = std::min(
             limit,
-            0.5 * std::sqrt( ( liquid.rho_gas + liquid.rho_liquid ) * dx * dx *
-                             dx / ( 2 * physics::pi * liquid.sigma ) ) );
+            0.5 *
+                std::sqrt( ( properties.rho_gas + properties.rho_liquid ) * dx *
+                           dx * dx / ( 2 * physics::pi * properties.sigma ) ) );
     return limit;
 }
 } // namespace vof

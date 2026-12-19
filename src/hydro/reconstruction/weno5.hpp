@@ -1,13 +1,3 @@
-#ifndef HELIOSK_HYDRO_RECONSTRUCTION_WENO5_HPP
-#define HELIOSK_HYDRO_RECONSTRUCTION_WENO5_HPP
-
-#include "reconstruction.hpp"
-
-namespace heliosk
-{
-namespace hydro
-{
-
 //---------------------------------------------------------------------------//
 /*!
   \file weno5.hpp
@@ -37,86 +27,68 @@ namespace hydro
   The mirrored right stencil reuses identical coefficient formulas, so a
   single one-sided procedure reconstructs both face states.
 */
+#ifndef HELIOSK_HYDRO_RECONSTRUCTION_WENO5_HPP
+#define HELIOSK_HYDRO_RECONSTRUCTION_WENO5_HPP
 
-namespace detail
+#include "hydro/reconstruction/face_stencil.hpp"
+
+namespace heliosk
+{
+namespace hydro
 {
 
-//! Jiang-Shu smoothness indicators (b) and substencil polynomials (p) of
-//! the five-point third-order substencils of s[0..4].
-struct Weno5Analysis
+//! Smoothness indicators and interface values on three overlapping triplets.
+//! WENO5, TENO5, WENO6-CU and TENO6 share these quadratic polynomials.
+struct QuadraticSubstencils
 {
     Scalar b0, b1, b2;
     Scalar p0, p1, p2;
+
+    KOKKOS_INLINE_FUNCTION explicit QuadraticSubstencils(
+        const Scalar* s ) noexcept
+    {
+        b0 = ( 13.0 / 12.0 ) * ( s[0] - 2.0 * s[1] + s[2] ) *
+                 ( s[0] - 2.0 * s[1] + s[2] ) +
+             0.25 * ( s[0] - 4.0 * s[1] + 3.0 * s[2] ) *
+                 ( s[0] - 4.0 * s[1] + 3.0 * s[2] );
+        b1 = ( 13.0 / 12.0 ) * ( s[1] - 2.0 * s[2] + s[3] ) *
+                 ( s[1] - 2.0 * s[2] + s[3] ) +
+             0.25 * ( s[1] - s[3] ) * ( s[1] - s[3] );
+        b2 = ( 13.0 / 12.0 ) * ( s[2] - 2.0 * s[3] + s[4] ) *
+                 ( s[2] - 2.0 * s[3] + s[4] ) +
+             0.25 * ( 3.0 * s[2] - 4.0 * s[3] + s[4] ) *
+                 ( 3.0 * s[2] - 4.0 * s[3] + s[4] );
+
+        p0 =
+            ( 1.0 / 3.0 ) * s[0] - ( 7.0 / 6.0 ) * s[1] + ( 11.0 / 6.0 ) * s[2];
+        p1 =
+            -( 1.0 / 6.0 ) * s[1] + ( 5.0 / 6.0 ) * s[2] + ( 1.0 / 3.0 ) * s[3];
+        p2 = ( 1.0 / 3.0 ) * s[2] + ( 5.0 / 6.0 ) * s[3] - ( 1.0 / 6.0 ) * s[4];
+    }
 };
-
-KOKKOS_INLINE_FUNCTION static Weno5Analysis
-weno5_analysis( const Scalar* s ) noexcept
-{
-    Weno5Analysis w;
-    w.b0 = ( 13.0 / 12.0 ) * ( s[0] - 2.0 * s[1] + s[2] ) *
-               ( s[0] - 2.0 * s[1] + s[2] ) +
-           0.25 * ( s[0] - 4.0 * s[1] + 3.0 * s[2] ) *
-               ( s[0] - 4.0 * s[1] + 3.0 * s[2] );
-    w.b1 = ( 13.0 / 12.0 ) * ( s[1] - 2.0 * s[2] + s[3] ) *
-               ( s[1] - 2.0 * s[2] + s[3] ) +
-           0.25 * ( s[1] - s[3] ) * ( s[1] - s[3] );
-    w.b2 = ( 13.0 / 12.0 ) * ( s[2] - 2.0 * s[3] + s[4] ) *
-               ( s[2] - 2.0 * s[3] + s[4] ) +
-           0.25 * ( 3.0 * s[2] - 4.0 * s[3] + s[4] ) *
-               ( 3.0 * s[2] - 4.0 * s[3] + s[4] );
-
-    w.p0 = ( 1.0 / 3.0 ) * s[0] - ( 7.0 / 6.0 ) * s[1] + ( 11.0 / 6.0 ) * s[2];
-    w.p1 = -( 1.0 / 6.0 ) * s[1] + ( 5.0 / 6.0 ) * s[2] + ( 1.0 / 3.0 ) * s[3];
-    w.p2 = ( 1.0 / 3.0 ) * s[2] + ( 5.0 / 6.0 ) * s[3] - ( 1.0 / 6.0 ) * s[4];
-    return w;
-}
-
-} // namespace detail
 
 //---------------------------------------------------------------------------//
 //! Fifth-order WENO-JS reconstruction (Jiang & Shu 1996).
-struct Weno5JS final : Interpolator<Weno5JS>
+struct Weno5JS final : FaceStencil<5>
 {
-    static constexpr int S = 5;
     static constexpr Scalar eps = 1.0e-6;
 
-    KOKKOS_INLINE_FUNCTION static constexpr int stencilSize_impl() noexcept
+    KOKKOS_INLINE_FUNCTION static void
+    reconstructFace( const Scalar* s_left, const Scalar* s_right,
+                     Scalar& q_left, Scalar& q_right ) noexcept
     {
-        return S;
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr std::array<int, S>
-    offsetsL_impl() noexcept
-    {
-        return { -3, -2, -1, 0, +1 };
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr std::array<int, S>
-    offsetsR_impl() noexcept
-    {
-        return { +2, +1, 0, -1, -2 };
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr int requiredNumGhost_impl() noexcept
-    {
-        return 3;
-    }
-
-    KOKKOS_INLINE_FUNCTION static void impl_face( const Scalar* sL,
-                                                  const Scalar* sR, Scalar& qL,
-                                                  Scalar& qR ) noexcept
-    {
-        qL = side( sL );
-        qR = side( sR );
+        q_left = reconstructSide( s_left );
+        q_right = reconstructSide( s_right );
     }
 
   private:
     // One-sided nonlinear reconstruction. The three consecutive triplets
     // of s[0..4] are the substencils; the shift-invariant Jiang-Shu
     // smoothness indicators apply to each triplet alike.
-    KOKKOS_INLINE_FUNCTION static Scalar side( const Scalar* s ) noexcept
+    KOKKOS_INLINE_FUNCTION static Scalar
+    reconstructSide( const Scalar* s ) noexcept
     {
-        const detail::Weno5Analysis w = detail::weno5_analysis( s );
+        const QuadraticSubstencils w( s );
 
         const Scalar a0 = 0.1 / ( ( eps + w.b0 ) * ( eps + w.b0 ) );
         const Scalar a1 = 0.6 / ( ( eps + w.b1 ) * ( eps + w.b1 ) );
@@ -129,45 +101,23 @@ struct Weno5JS final : Interpolator<Weno5JS>
 
 //---------------------------------------------------------------------------//
 //! Fifth-order WENO-Z reconstruction (Borges et al. 2008).
-struct Weno5Z final : Interpolator<Weno5Z>
+struct Weno5Z final : FaceStencil<5>
 {
-    static constexpr int S = 5;
     static constexpr Scalar eps = 1.0e-6;
 
-    KOKKOS_INLINE_FUNCTION static constexpr int stencilSize_impl() noexcept
+    KOKKOS_INLINE_FUNCTION static void
+    reconstructFace( const Scalar* s_left, const Scalar* s_right,
+                     Scalar& q_left, Scalar& q_right ) noexcept
     {
-        return S;
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr std::array<int, S>
-    offsetsL_impl() noexcept
-    {
-        return { -3, -2, -1, 0, +1 };
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr std::array<int, S>
-    offsetsR_impl() noexcept
-    {
-        return { +2, +1, 0, -1, -2 };
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr int requiredNumGhost_impl() noexcept
-    {
-        return 3;
-    }
-
-    KOKKOS_INLINE_FUNCTION static void impl_face( const Scalar* sL,
-                                                  const Scalar* sR, Scalar& qL,
-                                                  Scalar& qR ) noexcept
-    {
-        qL = side( sL );
-        qR = side( sR );
+        q_left = reconstructSide( s_left );
+        q_right = reconstructSide( s_right );
     }
 
   private:
-    KOKKOS_INLINE_FUNCTION static Scalar side( const Scalar* s ) noexcept
+    KOKKOS_INLINE_FUNCTION static Scalar
+    reconstructSide( const Scalar* s ) noexcept
     {
-        const detail::Weno5Analysis w = detail::weno5_analysis( s );
+        const QuadraticSubstencils w( s );
 
         const Scalar tau = Kokkos::abs( w.b2 - w.b0 );
 

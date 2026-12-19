@@ -1,11 +1,20 @@
-#ifndef HELIOSK_RIEMANN_HLL_HPP
-#define HELIOSK_RIEMANN_HLL_HPP
+//---------------------------------------------------------------------------//
+/*! \file hll.hpp
+    \brief HLL and HLLE two-wave Riemann fluxes.
 
-#include "../../model/model.hpp"
-#include "lowmach.hpp"
-#include "riemann.hpp"
-#include "types.hpp"
-#include "wavespeed/wavespeed.hpp"
+    Inside the wave fan the HLL flux is
+    F = (SR FL - SL FR + phi SL SR (UR - UL)) / (SR - SL).
+    The optional low-Mach factor phi scales the dissipative jump only.
+    HLLE bounds the fan width and uses the wave-weighted normal velocity.
+*/
+#ifndef HELIOSK_HYDRO_RIEMANN_HLL_HPP
+#define HELIOSK_HYDRO_RIEMANN_HLL_HPP
+
+#include <Kokkos_Core.hpp>
+
+#include "hydro/riemann/low_mach.hpp"
+#include "hydro/riemann/riemann_solver.hpp"
+#include "hydro/riemann/wave_speed/signal_speeds.hpp"
 
 namespace heliosk
 {
@@ -13,78 +22,81 @@ namespace riemann
 {
 
 //---------------------------------------------------------------------------//
-/*!
-  \file hll.hpp
-  \brief HLL two-wave Riemann solver.
-
-  Integrating conservation over the two-wave fan gives
-  F_HLL = (SR FL - SL FR + SL SR (UR-UL)) / (SR-SL), with pure upwinding
-  outside the fan.
-
-  The optional LowMach policy scales the signal speeds entering the
-  dissipative jump term by its Mach-dependent factor phi, which leaves the
-  wave-weighted central part unchanged and reduces the acoustic dissipation
-  at low Mach (scaling both speeds uniformly by phi is algebraically the
-  same operation).
-*/
-template <model::PhysicalModel Model, class Wave, class LowMach = LowMachOff>
+template <model::PhysicalModel Model, class Wave, class LowMach, bool Einfeldt>
     requires WaveSpeedEstimate<Wave, Model>
-struct HLL final : Riemann<HLL<Model, Wave, LowMach>>
+struct TwoWaveFlux final
 {
     using ModelType = Model;
     using Params = typename Model::Params;
     using WaveSpeedType = Wave;
 
-    KOKKOS_INLINE_FUNCTION static void impl( const Params& params,
-                                             const Scalar* PL, const Scalar* PR,
-                                             int dir, Scalar* F ) noexcept
+    KOKKOS_INLINE_FUNCTION static void solve( const Params& params,
+                                              const Scalar* left,
+                                              const Scalar* right, int dir,
+                                              Scalar* flux ) noexcept
     {
-        Scalar un;
-        impl( params, PL, PR, dir, F, un );
+        Scalar normal_velocity;
+        solve( params, left, right, dir, flux, normal_velocity );
     }
 
-    KOKKOS_INLINE_FUNCTION static void impl( const Params& params,
-                                             const Scalar* PL, const Scalar* PR,
-                                             int dir, Scalar* F,
-                                             Scalar& un_face ) noexcept
+    KOKKOS_INLINE_FUNCTION static void
+    solve( const Params& params, const Scalar* left, const Scalar* right,
+           int dir, Scalar* flux, Scalar& normal_velocity ) noexcept
     {
+        Scalar speed_left, speed_right;
+        Wave::estimate( left, right, dir, speed_left, speed_right, params );
+        const Scalar u_left = left[Model::PrimitiveIndex::u + dir];
+        const Scalar u_right = right[Model::PrimitiveIndex::u + dir];
+        if ( speed_left >= 0.0 || speed_right <= 0.0 )
+        {
+            const bool from_left = speed_left >= 0.0;
+            normal_velocity = from_left ? u_left : u_right;
+            Model::fluxFromPrim( from_left ? left : right, dir, flux, params );
+            return;
+        }
+
         constexpr int ncons = Model::ncons();
-        Scalar qL[ncons], qR[ncons], FL[ncons], FR[ncons];
-        Model::primToCons( PL, qL, params );
-        Model::primToCons( PR, qR, params );
-        Model::fluxFromPrim( PL, dir, FL, params );
-        Model::fluxFromPrim( PR, dir, FR, params );
-        Scalar SL, SR;
-        Wave::estimate( PL, PR, dir, SL, SR, params );
-        const Scalar vnL = PL[Model::PIdx::u + dir];
-        const Scalar vnR = PR[Model::PIdx::u + dir];
-        un_face = 0.5 * ( vnL + vnR );
-        if ( SL >= 0.0 )
-        {
-            un_face = vnL;
-            for ( int m = 0; m < ncons; ++m )
-                F[m] = FL[m];
-            return;
-        }
-        if ( SR <= 0.0 )
-        {
-            un_face = vnR;
-            for ( int m = 0; m < ncons; ++m )
-                F[m] = FR[m];
-            return;
-        }
-        const Scalar inv = 1.0 / ( SR - SL );
+        Scalar state_left[ncons], state_right[ncons];
+        Scalar flux_left[ncons], flux_right[ncons];
+        Model::primToCons( left, state_left, params );
+        Model::primToCons( right, state_right, params );
+        Model::fluxFromPrim( left, dir, flux_left, params );
+        Model::fluxFromPrim( right, dir, flux_right, params );
+
+        const Scalar width = speed_right - speed_left;
         const Scalar phi =
             LowMach::template scaling<typename Wave::SoundSpeedType, Model>(
-                PL, PR, dir, params );
+                left, right, dir, params );
+        Scalar inverse_width, dissipation;
+        if constexpr ( Einfeldt )
+        {
+            inverse_width =
+                1.0 / ( Kokkos::fabs( width ) > 1.e-14 ? width : 1.e-14 );
+            dissipation = phi * speed_left * speed_right;
+            normal_velocity =
+                ( speed_right * u_left - speed_left * u_right ) * inverse_width;
+        }
+        else
+        {
+            inverse_width = 1.0 / width;
+            dissipation = phi * speed_right * speed_left;
+            normal_velocity = 0.5 * ( u_left + u_right );
+        }
         for ( int m = 0; m < ncons; ++m )
-            F[m] = ( SR * FL[m] - SL * FR[m] +
-                     phi * SR * SL * ( qR[m] - qL[m] ) ) *
-                   inv;
+            flux[m] =
+                ( speed_right * flux_left[m] - speed_left * flux_right[m] +
+                  dissipation * ( state_right[m] - state_left[m] ) ) *
+                inverse_width;
     }
 };
+
+template <class Model, class Wave, class LowMach = LowMachOff>
+using HLL = TwoWaveFlux<Model, Wave, LowMach, false>;
+
+template <class Model, class Wave, class LowMach = LowMachOff>
+using HLLE = TwoWaveFlux<Model, Wave, LowMach, true>;
 
 } // namespace riemann
 } // namespace heliosk
 
-#endif // end HELIOSK_RIEMANN_HLL_HPP
+#endif // end HELIOSK_HYDRO_RIEMANN_HLL_HPP

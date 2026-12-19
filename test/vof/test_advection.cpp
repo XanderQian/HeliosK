@@ -64,25 +64,25 @@ TEST_CASE( "A translating sphere conserves phase volume, momentum and uniform "
 {
     Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 1, 1, 1 }, { 32, 32, 32 },
                { true, true, true }, 4, 0, { 8, 8, 8 } );
-    const Liquid liquid{ 10000, 1, 0, 0, 0 };
+    const PhaseProperties properties{ 10000, 1, 0, 0, 0 };
     InitialCondition drop;
     drop.center = { 0.803, 0.52, 0.49 };
     drop.radius = 0.1875;
     drop.velocity = { 1, -0.5, 0.25 };
-    State state( "translating", mesh.localGrid() ),
+    MixtureState state( "translating", mesh.localGrid() ),
         previous( "old", mesh.localGrid() );
     Faces<4> flux( mesh.localGrid() );
     Faces<1> velocity( mesh.localGrid() );
     const auto w = faceViews( velocity );
     for ( int d = 0; d < 3; ++d )
         Kokkos::deep_copy( w[d], drop.velocity[d] );
-    initialize( state, mesh, liquid, drop );
+    initialize( state, mesh, properties, drop );
     const Scalar h = mesh.cellSize( 0 );
     const Scalar dt = 0.25 * h;
     constexpr int steps =
         12; // Two complete permutations of the six sweep orders.
     for ( int step = 0; step < steps; ++step )
-        advect( state, previous, flux, velocity, mesh, liquid, dt, step );
+        advect( state, previous, flux, velocity, mesh, properties, dt, step );
 
     const auto q = state.view();
     Scalar integral[6]{}; // volume, three momenta, shape error, wrapped volume
@@ -101,9 +101,9 @@ TEST_CASE( "A translating sphere conserves phase volume, momentum and uniform "
             {
                 const Scalar momentum = q( b, i, j, k, d + 1 );
                 integral[d + 1] += momentum * dv;
-                error[1] = std::max( error[1],
-                                     std::abs( momentum / liquid.density( c ) -
-                                               drop.velocity[d] ) );
+                error[1] = std::max(
+                    error[1], std::abs( momentum / properties.density( c ) -
+                                        drop.velocity[d] ) );
                 x[d] -= drop.center[d] + steps * dt * drop.velocity[d];
                 x[d] = ( x[d] - std::round( x[d] ) ) / drop.radius;
             }
@@ -118,9 +118,10 @@ TEST_CASE( "A translating sphere conserves phase volume, momentum and uniform "
     const Scalar volume = 4 * physics::pi * std::pow( drop.radius, 3 ) / 3;
     REQUIRE( integral[0] == Catch::Approx( volume ).epsilon( 1.e-11 ) );
     for ( int d = 0; d < 3; ++d )
-        REQUIRE( integral[d + 1] ==
-                 Catch::Approx( liquid.density( volume ) * drop.velocity[d] )
-                     .epsilon( 1.e-11 ) );
+        REQUIRE(
+            integral[d + 1] ==
+            Catch::Approx( properties.density( volume ) * drop.velocity[d] )
+                .epsilon( 1.e-11 ) );
     REQUIRE( integral[4] / volume < 0.15 );
     REQUIRE( integral[5] / volume > 0.05 );
     REQUIRE( error[0] == 0 );
@@ -134,8 +135,9 @@ TEST_CASE( "A pure phase carries steady shear and damps by the discrete "
 {
     Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 1, 1, 1 }, { 16, 16, 16 },
                { true, true, true }, 4, 0, { 8, 8, 8 } );
-    const Liquid liquid{ 10, 1, 0.5, 0.2, 0 };
-    State state( "shear", mesh.localGrid() ), old( "old", mesh.localGrid() );
+    const PhaseProperties properties{ 10, 1, 0.5, 0.2, 0 };
+    MixtureState state( "shear", mesh.localGrid() ),
+        old( "old", mesh.localGrid() );
     Faces<4> flux( mesh.localGrid() );
     Faces<1> velocity( mesh.localGrid() );
     const auto q = state.view();
@@ -146,8 +148,8 @@ TEST_CASE( "A pure phase carries steady shear and damps by the discrete "
     const Scalar dt = h * h / ( 12 * 0.2 );
     for ( Scalar c : { 0., 1. } )
     {
-        const Scalar rho = liquid.density( c );
-        const Scalar nu = liquid.viscosity( c ) / rho;
+        const Scalar rho = properties.density( c );
+        const Scalar nu = properties.viscosity( c ) / rho;
         Kokkos::deep_copy( q, Scalar( 0 ) );
         advection_test::cells( mesh,
                                [&]( int b, int i, int j, int k, Vector x )
@@ -159,10 +161,10 @@ TEST_CASE( "A pure phase carries steady shear and damps by the discrete "
                                    w[0]( b, i, j, k, 0 ) = ux;
                                    w[0]( b, i + 1, j, k, 0 ) = ux;
                                } );
-        REQUIRE( stableStep( mesh, velocity, liquid, 0.5, 1 ) ==
+        REQUIRE( stableStep( mesh, velocity, properties, 0.5, 1 ) ==
                  Catch::Approx( dt ) );
-        advect( state, old, flux, velocity, mesh, liquid, dt, 0 );
-        diffuse( state, flux, mesh, liquid, dt );
+        advect( state, old, flux, velocity, mesh, properties, dt, 0 );
+        diffuse( state, flux, mesh, properties, dt );
         const Scalar factor =
             1 - 4 * nu * dt / ( h * h ) *
                     std::pow( std::sin( physics::pi * h ), 2 );
@@ -197,7 +199,7 @@ TEST_CASE( "The finest blocks constrain the global transport and capillary "
         const auto faces = faceViews( rest );
         for ( int d = 0; d < 3; ++d )
             Kokkos::deep_copy( faces[d], Scalar( 0 ) );
-        const Liquid viscous{ 10, 1, 10, 0, 0 };
+        const PhaseProperties viscous{ 10, 1, 10, 0, 0 };
         REQUIRE( stableStep( mesh, rest, viscous, 0.4, 1, &flux ) ==
                  Catch::Approx( 1. / ( 16 * 16 * 12 ) ) );
     }
@@ -208,24 +210,25 @@ TEST_CASE( "The finest blocks constrain the global transport and capillary "
     mesh.adapt( flags, 0 );
     Faces<1> velocity( mesh.localGrid() );
     const auto w = faceViews( velocity );
-    Liquid liquid{ 10, 1, 0, 0, 0 };
+    PhaseProperties properties{ 10, 1, 0, 0, 0 };
     for ( int d = 0; d < 3; ++d )
         Kokkos::deep_copy( w[d], Scalar( 0 ) );
     const Scalar h = 1. / 32;
     const Scalar cfl = 0.4;
-    REQUIRE( stableStep( mesh, velocity, liquid, cfl, 2 ) == 2 );
+    REQUIRE( stableStep( mesh, velocity, properties, cfl, 2 ) == 2 );
     Kokkos::deep_copy( w[0], Scalar( 2 ) );
     Kokkos::deep_copy( w[1], Scalar( -1 ) );
     Kokkos::deep_copy( w[2], Scalar( 0.5 ) );
     const Scalar transport = cfl * h / 3.5;
-    REQUIRE( stableStep( mesh, velocity, liquid, cfl, 2 ) ==
+    REQUIRE( stableStep( mesh, velocity, properties, cfl, 2 ) ==
              Catch::Approx( transport ) );
-    REQUIRE( stableStep( mesh, velocity, liquid, cfl, transport / 2 ) ==
+    REQUIRE( stableStep( mesh, velocity, properties, cfl, transport / 2 ) ==
              transport / 2 );
-    liquid.sigma = 100;
+    properties.sigma = 100;
     const Scalar capillary =
-        0.5 * std::sqrt( 11 * h * h * h / ( 2 * physics::pi * liquid.sigma ) );
-    REQUIRE( stableStep( mesh, velocity, liquid, cfl, 2 ) ==
+        0.5 *
+        std::sqrt( 11 * h * h * h / ( 2 * physics::pi * properties.sigma ) );
+    REQUIRE( stableStep( mesh, velocity, properties, cfl, 2 ) ==
              Catch::Approx( capillary ) );
 }
 
@@ -236,8 +239,8 @@ TEST_CASE( "Fine ghosts split a mixed parent PLIC up to block and wall corners",
     Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 1, 1, 1 }, { 16, 16, 16 },
                { false, false, false }, 4, 1, { 8, 8, 8 } );
     advection_test::refineRightHalf( mesh );
-    const Liquid liquid{ 10000, 1, 0, 0, 0 };
-    State state( "plane", mesh.localGrid() );
+    const PhaseProperties properties{ 10000, 1, 0, 0, 0 };
+    MixtureState state( "plane", mesh.localGrid() );
     const auto q = state.view();
     const auto h = mesh.blockCellSizes();
     const auto low = mesh.blockLowCorners();
@@ -253,10 +256,10 @@ TEST_CASE( "Fine ghosts split a mixed parent PLIC up to block and wall corners",
                                const Scalar c = std::clamp(
                                    0.5 + ( cut - x[0] ) / h( b, 0 ), 0., 1. );
                                q( b, i, j, k, 0 ) = c;
-                               q( b, i, j, k, 1 ) = liquid.density( c );
+                               q( b, i, j, k, 1 ) = properties.density( c );
                                q( b, i, j, k, 2 ) = q( b, i, j, k, 3 ) = 0;
                            } );
-    fillBoundary( state, mesh, true, PhaseTransfer{ liquid } );
+    fillBoundary( state, mesh, true, PhaseTransfer{ properties } );
     int count = 0;
     Scalar error = 0;
     for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
@@ -268,7 +271,7 @@ TEST_CASE( "Fine ghosts split a mixed parent PLIC up to block and wall corners",
                         const Scalar exact = i == g - 2 ? 1 : 0.5;
                         const Scalar c = q( b, i, j, k, 0 );
                         const Scalar u =
-                            q( b, i, j, k, 1 ) / liquid.density( exact );
+                            q( b, i, j, k, 1 ) / properties.density( exact );
                         if ( !std::isfinite( c + u ) )
                             error = 1;
                         error = std::max( { error, std::abs( c - exact ),
@@ -290,8 +293,9 @@ TEST_CASE( "An oblique liquid sheet crosses mixed coarse-fine faces in both "
     Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 1, 1, 1 }, { 16, 16, 16 },
                { true, true, true }, 4, 1, { 8, 8, 8 } );
     advection_test::refineRightHalf( mesh );
-    const Liquid liquid{ 10000, 1, 0, 0, 0 };
-    State state( "sheet", mesh.localGrid() ), old( "old", mesh.localGrid() );
+    const PhaseProperties properties{ 10000, 1, 0, 0, 0 };
+    MixtureState state( "sheet", mesh.localGrid() ),
+        old( "old", mesh.localGrid() );
     Faces<4> flux( mesh.localGrid() );
     Faces<1> velocity( mesh.localGrid() );
     const auto w = faceViews( velocity );
@@ -320,12 +324,14 @@ TEST_CASE( "An oblique liquid sheet crosses mixed coarse-fine faces in both "
                                    q( b, i, j, k, 0 ) = c;
                                    for ( int d = 0; d < 3; ++d )
                                        q( b, i, j, k, d + 1 ) =
-                                           liquid.density( c ) * u[d];
+                                           properties.density( c ) * u[d];
                                } );
-        const Scalar dt = stableStep( mesh, velocity, liquid, 0.4, 1, &flux );
+        const Scalar dt =
+            stableStep( mesh, velocity, properties, 0.4, 1, &flux );
         REQUIRE( dt == Catch::Approx( 0.4 / ( 32 * 1.75 ) ) );
         for ( int step = 0; step < steps; ++step )
-            advect( state, old, flux, velocity, mesh, liquid, dt, step, true );
+            advect( state, old, flux, velocity, mesh, properties, dt, step,
+                    true );
 
         Scalar integral[5]{}; // Liquid volume, momenta and shape error.
         Scalar error[2]{};    // Bounds and velocity.
@@ -343,7 +349,8 @@ TEST_CASE( "An oblique liquid sheet crosses mixed coarse-fine faces in both "
                     const Scalar m = q( b, i, j, k, d + 1 );
                     integral[d + 1] += m * dv;
                     error[1] = std::max(
-                        error[1], std::abs( m / liquid.density( c ) - u[d] ) );
+                        error[1],
+                        std::abs( m / properties.density( c ) - u[d] ) );
                     x[d] -= steps * dt * u[d];
                 }
                 integral[4] += std::abs( c - sheet( x, dx ) ) * dv;
@@ -355,7 +362,7 @@ TEST_CASE( "An oblique liquid sheet crosses mixed coarse-fine faces in both "
         REQUIRE( integral[0] == Catch::Approx( width ).epsilon( 1.e-11 ) );
         for ( int d = 0; d < 3; ++d )
             REQUIRE( integral[d + 1] ==
-                     Catch::Approx( liquid.density( width ) * u[d] )
+                     Catch::Approx( properties.density( width ) * u[d] )
                          .epsilon( 1.e-11 ) );
         REQUIRE( integral[4] < 0.04 );
         REQUIRE( error[0] == 0 );
@@ -370,7 +377,7 @@ TEST_CASE( "A zero net coarse face speed still admits subface inflow",
     Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 1, 1, 1 }, { 16, 16, 16 },
                { true, true, true }, 4, 1, { 8, 8, 8 } );
     advection_test::refineRightHalf( mesh );
-    const Liquid liquid{ 10000, 1, 0, 0, 0 };
+    const PhaseProperties properties{ 10000, 1, 0, 0, 0 };
     Faces<4> flux( mesh.localGrid() );
     Faces<1> velocity( mesh.localGrid() );
     const auto w = faceViews( velocity );
@@ -388,9 +395,9 @@ TEST_CASE( "A zero net coarse face speed still admits subface inflow",
         } );
     // The coarse cell receives a full y flux plus 1/2 on half its x face.
     const Scalar dt = 0.4 / 16;
-    REQUIRE( stableStep( mesh, velocity, liquid, 0.4, 1 ) ==
+    REQUIRE( stableStep( mesh, velocity, properties, 0.4, 1 ) ==
              Catch::Approx( dt ) );
-    REQUIRE( stableStep( mesh, velocity, liquid, 0.4, 1, &flux ) ==
+    REQUIRE( stableStep( mesh, velocity, properties, 0.4, 1, &flux ) ==
              Catch::Approx( dt / 1.25 ) );
 }
 

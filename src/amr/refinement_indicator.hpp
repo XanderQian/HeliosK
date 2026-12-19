@@ -1,25 +1,3 @@
-#ifndef HELIOSK_AMR_REFINEMENT_INDICATOR_HPP
-#define HELIOSK_AMR_REFINEMENT_INDICATOR_HPP
-
-#include <Cabana_Grid.hpp>
-#include <Kokkos_Core.hpp>
-
-#include <algorithm>
-#include <cstddef>
-#include <vector>
-
-#include "amr/amr_config.hpp"
-#include "field/field.hpp"
-#include "hydro/positivity.hpp"
-#include "ibm/cut_cell_mesh.hpp"
-#include "model/euler_model.hpp"
-#include "types.hpp"
-
-namespace heliosk
-{
-namespace amr
-{
-
 //---------------------------------------------------------------------------//
 /*!
   \file refinement_indicator.hpp
@@ -32,9 +10,27 @@ namespace amr
       chi(q) = |q_+ - 2 q_0 + q_-| /
                ( |q_+ - q_0| + |q_0 - q_-| + eps * (|q_+| + 2|q_0| + |q_-|) )
 */
-namespace impl
-{
+#ifndef HELIOSK_AMR_REFINEMENT_INDICATOR_HPP
+#define HELIOSK_AMR_REFINEMENT_INDICATOR_HPP
 
+#include <Cabana_Grid.hpp>
+#include <Kokkos_Core.hpp>
+
+#include <algorithm>
+#include <cstddef>
+#include <vector>
+
+#include "amr/amr_config.hpp"
+#include "hydro/positivity.hpp"
+#include "ibm/cut_cell_mesh.hpp"
+#include "math/precision.hpp"
+#include "mesh/field.hpp"
+#include "model/euler_model.hpp"
+
+namespace heliosk
+{
+namespace amr
+{
 KOKKOS_INLINE_FUNCTION Scalar lohner1D( const Scalar qm, const Scalar q0,
                                         const Scalar qp,
                                         const Scalar eps ) noexcept
@@ -51,13 +47,12 @@ KOKKOS_INLINE_FUNCTION Scalar lohner1D( const Scalar qm, const Scalar q0,
 template <class ModelType, class ExecutionSpace, class ViewType,
           class LevelsView, class FlagsView, class BlockClassView,
           class BlockToCutView, class AlphaView, std::size_t NSD>
-struct LohnerBlockEvaluator
+struct LohnerIndicator
 {
     static constexpr int ncons = ModelType::ncons();
     static constexpr int nprim = ModelType::nprim();
-    using PIdx = typename ModelType::PIdx;
-    using member_type =
-        typename Kokkos::TeamPolicy<ExecutionSpace>::member_type;
+    using PrimitiveIndex = typename ModelType::PrimitiveIndex;
+    using BlockTeam = typename Kokkos::TeamPolicy<ExecutionSpace>::member_type;
 
     ViewType u;
     LevelsView levels;
@@ -75,30 +70,22 @@ struct LohnerBlockEvaluator
     Scalar refine_thr = Scalar( 0.0 );
     Scalar derefine_thr = Scalar( 0.0 );
 
-    KOKKOS_INLINE_FUNCTION void evalPrim( const int lid, const int i,
-                                          const int j, const int k, Scalar& rho,
-                                          Scalar& p ) const noexcept
+    KOKKOS_INLINE_FUNCTION void densityAndPressure( const int lid, const int i,
+                                                    const int j, const int k,
+                                                    Scalar& rho,
+                                                    Scalar& p ) const noexcept
     {
         Scalar C[ncons];
         Scalar P[nprim];
-        if constexpr ( NSD == 3 )
-        {
-            for ( int m = 0; m < ncons; ++m )
-                C[m] = u( lid, i, j, k, m );
-        }
-        else
-        {
-            (void)k;
-            for ( int m = 0; m < ncons; ++m )
-                C[m] = u( lid, i, j, m );
-        }
+        for ( int m = 0; m < ncons; ++m )
+            C[m] = mesh::component( u, lid, i, j, k, m );
         ModelType::consToPrim( C, P, params );
-        rho = P[PIdx::rho];
-        p = P[PIdx::p];
+        rho = P[PrimitiveIndex::rho];
+        p = P[PrimitiveIndex::p];
     }
 
-    KOKKOS_INLINE_FUNCTION Scalar evalCellChi( const int lid,
-                                               const int c ) const noexcept
+    KOKKOS_INLINE_FUNCTION Scalar cellIndicator( const int lid,
+                                                 const int c ) const noexcept
     {
         const int nx = bc[0];
         const int ny = bc[1];
@@ -127,7 +114,7 @@ struct LohnerBlockEvaluator
 
         Scalar rho0 = Scalar( 0.0 );
         Scalar p0 = Scalar( 0.0 );
-        evalPrim( lid, i, j, k, rho0, p0 );
+        densityAndPressure( lid, i, j, k, rho0, p0 );
 
         Scalar chi = Scalar( 0.0 );
         for ( int axis = 0; axis < static_cast<int>( NSD ); ++axis )
@@ -141,32 +128,24 @@ struct LohnerBlockEvaluator
             Scalar pm = Scalar( 0.0 );
             Scalar rhp = Scalar( 0.0 );
             Scalar pp = Scalar( 0.0 );
-            evalPrim( lid, i - di, j - dj, k - dk, rhm, pm );
-            evalPrim( lid, i + di, j + dj, k + dk, rhp, pp );
+            densityAndPressure( lid, i - di, j - dj, k - dk, rhm, pm );
+            densityAndPressure( lid, i + di, j + dj, k + dk, rhp, pp );
             const Scalar cr = lohner1D( rhm, rho0, rhp, eps );
             const Scalar cp = lohner1D( pm, p0, pp, eps );
             if ( cr > chi )
                 chi = cr;
             if ( cp > chi )
                 chi = cp;
-            if constexpr ( requires { ModelType::has_level_set; } )
+            if constexpr ( model::ConservativeLevelSet<ModelType> )
             {
-                Scalar center, minus, plus;
-                if constexpr ( NSD == 3 )
-                {
-                    center = u( lid, i, j, k, ModelType::CIdx::alpha );
-                    minus = u( lid, i - di, j - dj, k - dk,
-                               ModelType::CIdx::alpha );
-                    plus = u( lid, i + di, j + dj, k + dk,
-                              ModelType::CIdx::alpha );
-                }
-                else
-                {
-                    center = u( lid, i, j, ModelType::CIdx::alpha );
-                    minus = u( lid, i - di, j - dj, ModelType::CIdx::alpha );
-                    plus = u( lid, i + di, j + dj, ModelType::CIdx::alpha );
-                }
-                const Scalar ca = lohner1D( minus, center, plus, eps );
+                constexpr int alpha_index = ModelType::ConservedIndex::alpha;
+                const Scalar ca =
+                    lohner1D( mesh::component( u, lid, i - di, j - dj, k - dk,
+                                               alpha_index ),
+                              mesh::component( u, lid, i, j, k, alpha_index ),
+                              mesh::component( u, lid, i + di, j + dj, k + dk,
+                                               alpha_index ),
+                              eps );
                 if ( ca > chi )
                     chi = ca;
             }
@@ -174,80 +153,43 @@ struct LohnerBlockEvaluator
         return chi;
     }
 
-    struct CellChiReducer
-    {
-        const LohnerBlockEvaluator* eval = nullptr;
-        int lid = 0;
-
-        KOKKOS_INLINE_FUNCTION void operator()( const int c,
-                                                Scalar& lmax ) const noexcept
-        {
-            const Scalar val = eval->evalCellChi( lid, c );
-            if ( val > lmax )
-                lmax = val;
-        }
-    };
-
-    struct FlagWriter
-    {
-        const LohnerBlockEvaluator* eval = nullptr;
-        int lid = 0;
-        Scalar max_chi = Scalar( 0.0 );
-
-        KOKKOS_INLINE_FUNCTION void operator()() const noexcept
-        {
-            const Scalar clamped =
-                ( max_chi > Scalar( 0.0 ) ) ? max_chi : Scalar( 0.0 );
-            const int lvl = eval->levels( lid );
-            if ( clamped > eval->refine_thr && lvl < eval->max_lvl )
-                eval->flags( lid ) =
-                    static_cast<int>( Cabana::Grid::RefineFlag::Refine );
-            else if ( clamped < eval->derefine_thr && lvl > 0 )
-                eval->flags( lid ) =
-                    static_cast<int>( Cabana::Grid::RefineFlag::Derefine );
-            else
-                eval->flags( lid ) =
-                    static_cast<int>( Cabana::Grid::RefineFlag::Keep );
-        }
-    };
-
-    struct PureSolidFlagWriter
-    {
-        const LohnerBlockEvaluator* eval = nullptr;
-        int lid = 0;
-
-        KOKKOS_INLINE_FUNCTION void operator()() const noexcept
-        {
-            eval->flags( lid ) =
-                ( eval->levels( lid ) > 0 )
-                    ? static_cast<int>( Cabana::Grid::RefineFlag::Derefine )
-                    : static_cast<int>( Cabana::Grid::RefineFlag::Keep );
-        }
-    };
-
     KOKKOS_INLINE_FUNCTION void
-    operator()( const member_type& team ) const noexcept
+    operator()( const BlockTeam& team ) const noexcept
     {
+        using Flag = Cabana::Grid::RefineFlag;
         const int lid = team.league_rank();
-        if ( has_ibm && block_classes( lid ) ==
-                            static_cast<int>( ibm::BlockClass::PureSolid ) )
+        const bool solid =
+            has_ibm && block_classes( lid ) ==
+                           static_cast<int>( ibm::BlockClass::PureSolid );
+        Scalar maximum = 0;
+        if ( !solid )
         {
-            Kokkos::single( Kokkos::PerTeam( team ),
-                            PureSolidFlagWriter{ this, lid } );
-            return;
+            const int cells = bc[0] * bc[1] * bc[2];
+            Kokkos::parallel_reduce(
+                Kokkos::TeamThreadRange( team, cells ),
+                [&]( const int cell, Scalar& largest )
+                {
+                    const Scalar chi = cellIndicator( lid, cell );
+                    if ( chi > largest )
+                        largest = chi;
+                },
+                Kokkos::Max<Scalar>( maximum ) );
         }
-        const int ncells =
-            ( NSD == 3 ) ? ( bc[0] * bc[1] * bc[2] ) : ( bc[0] * bc[1] );
-        Scalar max_chi = Scalar( 0.0 );
-        Kokkos::parallel_reduce( Kokkos::TeamThreadRange( team, ncells ),
-                                 CellChiReducer{ this, lid },
-                                 Kokkos::Max<Scalar>( max_chi ) );
         Kokkos::single( Kokkos::PerTeam( team ),
-                        FlagWriter{ this, lid, max_chi } );
+                        [&]
+                        {
+                            const int level = levels( lid );
+                            const Scalar chi = maximum > 0 ? maximum : 0;
+                            Flag flag = Flag::Keep;
+                            if ( !solid && chi > refine_thr && level < max_lvl )
+                                flag = Flag::Refine;
+                            else if ( ( solid || chi < derefine_thr ) &&
+                                      level > 0 )
+                                flag = Flag::Derefine;
+                            flags( lid ) = static_cast<int>( flag );
+                        } );
     }
 };
-
-} // namespace impl
 
 //---------------------------------------------------------------------------//
 using hydro::isAdmissibleState;
@@ -259,8 +201,8 @@ using hydro::isAdmissibleState;
   halo pack functors capture the predicate by value.
 */
 template <class ModelType>
-    requires model::UsesEulerFlux<ModelType>::value
-struct AdmissibleStatePred
+    requires model::EulerFluxModel<ModelType>
+struct AdmissibleProlongation
 {
     typename ModelType::Params params;
 
@@ -273,17 +215,17 @@ struct AdmissibleStatePred
 //---------------------------------------------------------------------------//
 //! Evaluate per-local-block Lohner refinement flags across density & pressure.
 template <class ModelType, class MeshType, class FieldType>
-    requires model::UsesEulerFlux<ModelType>::value
+    requires model::EulerFluxModel<ModelType>
 std::vector<Cabana::Grid::RefineFlag> evaluateLohnerFlags(
     const MeshType& mesh, const FieldType& state,
     const typename ModelType::Params& params, const AmrConfig& cfg,
     const ibm::CutCellMesh<Scalar, FieldType::num_space_dim,
-                           typename FieldType::memory_space>* cut_mesh =
+                           typename FieldType::FieldMemory>* cut_mesh =
         nullptr )
 {
     constexpr std::size_t NSD = FieldType::num_space_dim;
-    using mem_space = typename FieldType::memory_space;
-    using exec_space = typename FieldType::execution_space;
+    using FieldMemory = typename FieldType::FieldMemory;
+    using ExecutionSpace = typename FieldType::ExecutionSpace;
     using RefineFlag = Cabana::Grid::RefineFlag;
 
     const auto& ggrid = *mesh.globalGrid();
@@ -294,22 +236,21 @@ std::vector<Cabana::Grid::RefineFlag> evaluateLohnerFlags(
         return flags;
 
     auto d_u = state.view();
-    auto d_levels = mesh.template blockLevels<mem_space>();
-    Kokkos::View<int*, mem_space> d_flags( "amr_lohner_flags", nlocal );
+    auto d_levels = mesh.template blockLevels<FieldMemory>();
+    Kokkos::View<int*, FieldMemory> d_flags( "amr_lohner_flags", nlocal );
 
     const bool has_ibm = ( cut_mesh != nullptr && cut_mesh->isActive() );
-    using cut_mesh_t = ibm::CutCellMesh<Scalar, NSD, mem_space>;
-    using block_class_view_t = Kokkos::View<int*, mem_space>;
-    using block_to_cut_view_t = Kokkos::View<int*, mem_space>;
-    using alpha_view_t = typename cut_mesh_t::scalar_cell_view;
+    using CutCells = ibm::CutCellMesh<Scalar, NSD, FieldMemory>;
+    using BlockClasses = Kokkos::View<int*, FieldMemory>;
+    using CutBlockIndices = Kokkos::View<int*, FieldMemory>;
+    using FluidFractions = typename CutCells::CellScalars;
 
     const auto& shape = ggrid.shape();
-    using evaluator_t =
-        impl::LohnerBlockEvaluator<ModelType, exec_space, decltype( d_u ),
-                                   decltype( d_levels ), decltype( d_flags ),
-                                   block_class_view_t, block_to_cut_view_t,
-                                   alpha_view_t, NSD>;
-    evaluator_t evaluator;
+    using BlockIndicator =
+        LohnerIndicator<ModelType, ExecutionSpace, decltype( d_u ),
+                        decltype( d_levels ), decltype( d_flags ), BlockClasses,
+                        CutBlockIndices, FluidFractions, NSD>;
+    BlockIndicator evaluator;
     evaluator.u = d_u;
     evaluator.levels = d_levels;
     evaluator.flags = d_flags;
@@ -335,7 +276,7 @@ std::vector<Cabana::Grid::RefineFlag> evaluateLohnerFlags(
 
     Kokkos::parallel_for(
         "amr_lohner_flags",
-        Kokkos::TeamPolicy<exec_space>( nlocal, Kokkos::AUTO ), evaluator );
+        Kokkos::TeamPolicy<ExecutionSpace>( nlocal, Kokkos::AUTO ), evaluator );
 
     auto h_flags =
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), d_flags );
@@ -357,28 +298,29 @@ void markMaterialInterface( const MeshType& mesh, const FieldType& state,
                             std::vector<Cabana::Grid::RefineFlag>& flags )
 {
     constexpr auto NSD = FieldType::num_space_dim;
-    using exec_space = typename FieldType::execution_space;
-    using mem_space = typename FieldType::memory_space;
+    using ExecutionSpace = typename FieldType::ExecutionSpace;
+    using FieldMemory = typename FieldType::FieldMemory;
     const int count = mesh.numLocalBlocks();
     if ( mesh.maxLevel() == 0 || count == 0 )
         return;
     const auto u = state.view();
     const auto shape = mesh.blockCells();
     const int ng = mesh.haloWidth();
-    constexpr bool sharp = requires { ModelType::has_sharp_interface; };
+    constexpr bool sharp = model::SharpInterface<ModelType>;
     constexpr int component = []
     {
-        if constexpr ( requires { ModelType::has_sharp_interface; } )
-            return ModelType::CIdx::phi;
+        if constexpr ( model::SharpInterface<ModelType> )
+            return ModelType::ConservedIndex::phi;
         else
-            return ModelType::CIdx::alpha;
+            return ModelType::ConservedIndex::alpha;
     }();
     const int nx = shape[0] + 2 * ng, ny = shape[1] + 2 * ng;
     const int nz = NSD == 3 ? shape[NSD - 1] + 2 * ng : 1;
-    const auto spacing = mesh.template blockCellSizes<mem_space>();
-    Kokkos::View<int*, mem_space> band( "material_interface_band", count );
+    const auto spacing = mesh.template blockCellSizes<FieldMemory>();
+    Kokkos::View<int*, FieldMemory> band( "material_interface_band", count );
     Kokkos::parallel_for(
-        "mark_material_interface", Kokkos::RangePolicy<exec_space>( 0, count ),
+        "mark_material_interface",
+        Kokkos::RangePolicy<ExecutionSpace>( 0, count ),
         KOKKOS_LAMBDA( int b ) {
             Scalar low = sharp ? 1.0e100 : 1.0, high = sharp ? -1.0e100 : 0.0;
             for ( int i = 0; i < nx; ++i )
@@ -386,7 +328,7 @@ void markMaterialInterface( const MeshType& mesh, const FieldType& state,
                     for ( int k = 0; k < nz; ++k )
                     {
                         const Scalar alpha =
-                            field::component( u, b, i, j, k, component );
+                            mesh::component( u, b, i, j, k, component );
                         low = Kokkos::fmin( low, alpha );
                         high = Kokkos::fmax( high, alpha );
                     }

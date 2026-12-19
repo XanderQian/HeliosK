@@ -1,15 +1,15 @@
+//---------------------------------------------------------------------------//
+/*! \file ray.hpp
+    \brief Migratable ray particles and device-resident adaptive leaf addresses.
+ */
 #ifndef HELIOSK_LASER_RAY_HPP
 #define HELIOSK_LASER_RAY_HPP
 
-#include "types.hpp"
+#include "math/precision.hpp"
 #include <Cabana_Core.hpp>
 #include <Kokkos_Core.hpp>
 #include <algorithm>
 #include <vector>
-
-/*! \file ray.hpp
-    \brief Migratable ray particles and device-resident adaptive leaf addresses.
- */
 namespace heliosk
 {
 namespace laser

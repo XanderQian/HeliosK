@@ -1,3 +1,8 @@
+//---------------------------------------------------------------------------//
+/*!
+  \file analytic_geometry.hpp
+  \brief Device queries for particle clouds and analytic immersed boundaries.
+*/
 #ifndef HELIOSK_IBM_ANALYTIC_GEOMETRY_HPP
 #define HELIOSK_IBM_ANALYTIC_GEOMETRY_HPP
 
@@ -10,19 +15,12 @@
 
 #include "ibm/bounding_volume_hierarchy.hpp"
 #include "ibm/ibm_config.hpp"
-#include "types.hpp"
+#include "math/precision.hpp"
 
 namespace heliosk
 {
 namespace ibm
 {
-
-//---------------------------------------------------------------------------//
-/*!
-  \file analytic_geometry.hpp
-  \brief Device queries for particle clouds and analytic immersed boundaries.
-*/
-
 //---------------------------------------------------------------------------//
 //! Bounded N-spheres indexed by their axis-aligned bounds.
 template <std::size_t NumDim,
@@ -32,19 +30,18 @@ class ParticleCloud
   public:
     static constexpr std::size_t num_space_dim = NumDim;
     static constexpr int dim_int = static_cast<int>( NumDim );
-    using memory_space = MemorySpace;
-    using execution_space = typename MemorySpace::execution_space;
-    using bvh_type = impl::BoundingVolumeHierarchy<dim_int, MemorySpace>;
-    using box_type = typename bvh_type::box_type;
-    using point_type = typename bvh_type::point_type;
+    using FieldMemory = MemorySpace;
+    using ExecutionSpace = typename MemorySpace::execution_space;
+    using SphereHierarchy = BoundingVolumeHierarchy<dim_int, MemorySpace>;
+    using Bounds = typename SphereHierarchy::Bounds;
+    using Point = typename SphereHierarchy::Point;
 
     struct Sphere
     {
-        point_type center;
+        Point center;
         Scalar radius;
 
-        KOKKOS_INLINE_FUNCTION Scalar
-        centerDistance( const point_type& p ) const
+        KOKKOS_INLINE_FUNCTION Scalar centerDistance( const Point& p ) const
         {
             Scalar sum = 0;
             for ( int d = 0; d < dim_int; ++d )
@@ -55,7 +52,7 @@ class ParticleCloud
             return Kokkos::sqrt( sum );
         }
 
-        KOKKOS_INLINE_FUNCTION bool cuts( const box_type& box ) const
+        KOKKOS_INLINE_FUNCTION bool cuts( const Bounds& box ) const
         {
             // A box entirely inside the solid does not touch its surface.
             const Scalar r2 = radius * radius;
@@ -88,7 +85,7 @@ class ParticleCloud
         _spheres = Kokkos::View<Sphere*, MemorySpace>( "ibm_particles",
                                                        particles.size() );
         auto host = Kokkos::create_mirror_view( _spheres );
-        std::vector<box_type> bounds( particles.size() );
+        std::vector<Bounds> bounds( particles.size() );
         for ( std::size_t i = 0; i < particles.size(); ++i )
         {
             const auto& s = particles[i];
@@ -116,9 +113,9 @@ class ParticleCloud
         const auto spheres = _spheres;
         Kokkos::parallel_for(
             "ibm_particle_distance",
-            Kokkos::RangePolicy<execution_space>( 0, points.extent( 0 ) ),
+            Kokkos::RangePolicy<ExecutionSpace>( 0, points.extent( 0 ) ),
             KOKKOS_LAMBDA( const int q ) {
-                point_type p{};
+                Point p{};
                 for ( int d = 0; d < dim_int; ++d )
                     p[d] = points( q, d );
                 Scalar best;
@@ -152,16 +149,15 @@ class ParticleCloud
         const auto spheres = _spheres;
         Kokkos::parallel_for(
             "ibm_particle_intersections",
-            Kokkos::RangePolicy<execution_space>( 0,
-                                                  boxes_min_max.extent( 0 ) ),
+            Kokkos::RangePolicy<ExecutionSpace>( 0, boxes_min_max.extent( 0 ) ),
             KOKKOS_LAMBDA( const int q ) {
-                box_type box{};
+                Bounds box{};
                 for ( int d = 0; d < dim_int; ++d )
                 {
                     box.low[d] = boxes_min_max( q, d );
                     box.high[d] = boxes_min_max( q, dim_int + d );
                 }
-                if ( tree.visit( [&]( const box_type& bounds )
+                if ( tree.visit( [&]( const Bounds& bounds )
                                  { return box.intersects( bounds ); },
                                  [&]( int i )
                                  { return spheres( i ).cuts( box ); } ) )
@@ -171,7 +167,7 @@ class ParticleCloud
 
   private:
     Kokkos::View<Sphere*, MemorySpace> _spheres;
-    bvh_type _tree;
+    SphereHierarchy _tree;
 };
 
 //---------------------------------------------------------------------------//
@@ -183,8 +179,8 @@ class AnalyticShapes
   public:
     static constexpr std::size_t num_space_dim = NumDim;
     static constexpr int dim_int = static_cast<int>( NumDim );
-    using memory_space = MemorySpace;
-    using execution_space = typename MemorySpace::execution_space;
+    using FieldMemory = MemorySpace;
+    using ExecutionSpace = typename MemorySpace::execution_space;
 
     struct DeviceBox
     {
@@ -312,10 +308,10 @@ class AnalyticShapes
         const int ncyl = _num_cylinders;
         const int ninv = _num_inverted_spheres;
 
-        execution_space exec{};
+        ExecutionSpace exec{};
         Kokkos::parallel_for(
             "analytic_shapes_sdf",
-            Kokkos::RangePolicy<execution_space>( exec, 0, npts ),
+            Kokkos::RangePolicy<ExecutionSpace>( exec, 0, npts ),
             KOKKOS_LAMBDA( const int q ) {
                 Scalar best_phi = Scalar( 1.0e30 );
                 Scalar best_n[dim_int]{};
@@ -539,10 +535,10 @@ class AnalyticShapes
                                 "analytic_box_norms" ),
             nboxes );
 
-        execution_space exec{};
+        ExecutionSpace exec{};
         Kokkos::parallel_for(
             "analytic_pack_centers",
-            Kokkos::RangePolicy<execution_space>( exec, 0, nboxes ),
+            Kokkos::RangePolicy<ExecutionSpace>( exec, 0, nboxes ),
             KOKKOS_LAMBDA( const int q ) {
                 for ( int d = 0; d < dim_int; ++d )
                 {
@@ -556,7 +552,7 @@ class AnalyticShapes
 
         Kokkos::parallel_for(
             "analytic_check_lipschitz",
-            Kokkos::RangePolicy<execution_space>( exec, 0, nboxes ),
+            Kokkos::RangePolicy<ExecutionSpace>( exec, 0, nboxes ),
             KOKKOS_LAMBDA( const int q ) {
                 Scalar h2 = Scalar( 0.0 );
                 for ( int d = 0; d < dim_int; ++d )

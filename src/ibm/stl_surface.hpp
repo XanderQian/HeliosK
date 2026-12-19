@@ -1,3 +1,14 @@
+//---------------------------------------------------------------------------//
+/*!
+  \file stl_surface.hpp
+  \brief STL surface loader, pseudonormal SDF evaluator, and box queries.
+
+  Loads ASCII/Binary STL files on host, welds coincident vertices into a
+  manifold connectivity graph, precomputes face, edge, and angle-weighted vertex
+  pseudonormals (Baerentzen & Aanaes 2005), and transfers triangles to Kokkos
+  device memory. A single spatial index accelerates closest-point, ray and
+  box queries. Open surfaces can use three-ray parity voting for the sign.
+*/
 #ifndef HELIOSK_IBM_STL_SURFACE_HPP
 #define HELIOSK_IBM_STL_SURFACE_HPP
 
@@ -13,24 +24,12 @@
 
 #include "ibm/bounding_volume_hierarchy.hpp"
 #include "ibm/ibm_config.hpp"
-#include "types.hpp"
+#include "math/precision.hpp"
 
 namespace heliosk
 {
 namespace ibm
 {
-
-//---------------------------------------------------------------------------//
-/*!
-  \file stl_surface.hpp
-  \brief STL surface loader, pseudonormal SDF evaluator, and box queries.
-
-  Loads ASCII/Binary STL files on host, welds coincident vertices into a
-  manifold connectivity graph, precomputes face, edge, and angle-weighted vertex
-  pseudonormals (Baerentzen & Aanaes 2005), and transfers triangles to Kokkos
-  device memory. A single spatial index accelerates closest-point, ray and
-  box queries. Open surfaces can use three-ray parity voting for the sign.
-*/
 struct WeldedTriangleMesh
 {
     int num_triangles = 0;
@@ -56,8 +55,6 @@ WeldedTriangleMesh buildWeldedTriangleMesh(
     const std::vector<std::array<Scalar, 9>>& raw_triangles );
 
 //---------------------------------------------------------------------------//
-namespace impl
-{
 
 template <class Coord>
 KOKKOS_INLINE_FUNCTION void closestPointAndZoneOnTriangle(
@@ -163,11 +160,10 @@ KOKKOS_INLINE_FUNCTION void closestPointAndZoneOnTriangle(
 //---------------------------------------------------------------------------//
 struct Triangle
 {
-    using point_type = BoundingBox<3>::point_type;
-    point_type a, b, c;
+    using Point = BoundingBox<3>::Point;
+    Point a, b, c;
 
-    KOKKOS_INLINE_FUNCTION Scalar distance( const point_type& p,
-                                            point_type& closest,
+    KOKKOS_INLINE_FUNCTION Scalar distance( const Point& p, Point& closest,
                                             int& zone ) const
     {
         closestPointAndZoneOnTriangle( p[0], p[1], p[2], a[0], a[1], a[2], b[0],
@@ -187,9 +183,9 @@ struct Triangle
 //! Positive ray with unit component along its projection axis.
 struct ParityRay
 {
-    using point_type = Triangle::point_type;
-    point_type origin;
-    point_type direction;
+    using Point = Triangle::Point;
+    Point origin;
+    Point direction;
     int axis;
 
     KOKKOS_INLINE_FUNCTION bool intersects( const BoundingBox<3>& box ) const
@@ -340,8 +336,6 @@ boxIntersectsTriangle3D( const BoundingBox<3>& box,
     return true;
 }
 
-} // namespace impl
-
 //---------------------------------------------------------------------------//
 /*!
   \brief Device-accelerated STL triangle mesh for signed distance and box
@@ -351,10 +345,10 @@ template <class MemorySpace = Kokkos::DefaultExecutionSpace::memory_space>
 class StlSurface
 {
   public:
-    using memory_space = MemorySpace;
-    using execution_space = typename MemorySpace::execution_space;
-    using box_type = impl::BoundingBox<3>;
-    using point_type = box_type::point_type;
+    using FieldMemory = MemorySpace;
+    using ExecutionSpace = typename MemorySpace::execution_space;
+    using Bounds = BoundingBox<3>;
+    using Point = Bounds::Point;
 
     StlSurface() = default;
 
@@ -412,11 +406,10 @@ class StlSurface
 
         Kokkos::parallel_for(
             "stl_signed_distance",
-            Kokkos::RangePolicy<execution_space>( 0, npts ),
+            Kokkos::RangePolicy<ExecutionSpace>( 0, npts ),
             KOKKOS_LAMBDA( const int q ) {
-                const point_type p{ points( q, 0 ), points( q, 1 ),
-                                    points( q, 2 ) };
-                point_type closest{};
+                const Point p{ points( q, 0 ), points( q, 1 ), points( q, 2 ) };
+                Point closest{};
                 int zone = 0;
                 Scalar dist;
                 const int t = tree.nearest(
@@ -425,7 +418,7 @@ class StlSurface
                     dist );
                 // Recover the closest feature of the winning triangle.
                 triangles( t ).distance( p, closest, zone );
-                point_type normal{};
+                Point normal{};
                 Scalar dot = 0;
                 for ( int d = 0; d < 3; ++d )
                 {
@@ -444,15 +437,15 @@ class StlSurface
                 bool inside = dot < 0;
                 if ( use_rays )
                 {
-                    const point_type directions[3] = { { 1, 0.137, 0.293 },
-                                                       { 0.271, 1, 0.191 },
-                                                       { 0.163, 0.317, 1 } };
+                    const Point directions[3] = { { 1, 0.137, 0.293 },
+                                                  { 0.271, 1, 0.191 },
+                                                  { 0.163, 0.317, 1 } };
                     int votes = 0;
                     for ( int k = 0; k < 3; ++k )
                     {
-                        const impl::ParityRay ray{ p, directions[k], k };
+                        const ParityRay ray{ p, directions[k], k };
                         bool odd = false;
-                        tree.visit( [&]( const box_type& box )
+                        tree.visit( [&]( const Bounds& box )
                                     { return ray.intersects( box ); },
                                     [&]( int i )
                                     {
@@ -491,7 +484,7 @@ class StlSurface
             if ( npts == 0 || _num_triangles == 0 )
                 return;
 
-            execution_space exec{};
+            ExecutionSpace exec{};
             Kokkos::View<Scalar* [3], MemorySpace> pts3(
                 Kokkos::view_alloc( Kokkos::WithoutInitializing,
                                     "stl_slice_pts3" ),
@@ -503,7 +496,7 @@ class StlSurface
             const Scalar z0 = _slice_z;
             Kokkos::parallel_for(
                 "stl_lift_2d_points",
-                Kokkos::RangePolicy<execution_space>( exec, 0, npts ),
+                Kokkos::RangePolicy<ExecutionSpace>( exec, 0, npts ),
                 KOKKOS_LAMBDA( const int q ) {
                     pts3( q, 0 ) = points( q, 0 );
                     pts3( q, 1 ) = points( q, 1 );
@@ -514,7 +507,7 @@ class StlSurface
 
             Kokkos::parallel_for(
                 "stl_project_2d_normals",
-                Kokkos::RangePolicy<execution_space>( exec, 0, npts ),
+                Kokkos::RangePolicy<ExecutionSpace>( exec, 0, npts ),
                 KOKKOS_LAMBDA( const int q ) {
                     const Scalar nx = norms3( q, 0 );
                     const Scalar ny = norms3( q, 1 );
@@ -550,9 +543,9 @@ class StlSurface
 
         Kokkos::parallel_for(
             "stl_box_intersections",
-            Kokkos::RangePolicy<execution_space>( 0, nboxes ),
+            Kokkos::RangePolicy<ExecutionSpace>( 0, nboxes ),
             KOKKOS_LAMBDA( const int q ) {
-                box_type box{};
+                Bounds box{};
                 for ( std::size_t d = 0; d < NSD; ++d )
                 {
                     box.low[d] = boxes_min_max( q, d );
@@ -563,11 +556,11 @@ class StlSurface
                     box.low[2] = z0 - slab_eps;
                     box.high[2] = z0 + slab_eps;
                 }
-                if ( tree.visit( [&]( const box_type& bounds )
+                if ( tree.visit( [&]( const Bounds& bounds )
                                  { return box.intersects( bounds ); },
                                  [&]( int i )
                                  {
-                                     return impl::boxIntersectsTriangle3D(
+                                     return boxIntersectsTriangle3D(
                                          box, triangles( i ) );
                                  } ) )
                     hits( q ) = 1;
@@ -592,8 +585,8 @@ class StlSurface
         if ( _num_triangles == 0 )
             return;
 
-        _triangles = Kokkos::View<impl::Triangle*, MemorySpace>(
-            "stl_triangles", _num_triangles );
+        _triangles = Kokkos::View<Triangle*, MemorySpace>( "stl_triangles",
+                                                           _num_triangles );
         _face_normals = Kokkos::View<Scalar* [3], MemorySpace>(
             "stl_face_normals", _num_triangles );
         _edge_normals = Kokkos::View<Scalar* [3][3], MemorySpace>(
@@ -606,13 +599,13 @@ class StlSurface
         auto h_en = Kokkos::create_mirror_view( _edge_normals );
         auto h_vn = Kokkos::create_mirror_view( _vertex_normals );
 
-        std::vector<box_type> bounds( _num_triangles );
+        std::vector<Bounds> bounds( _num_triangles );
         for ( int t = 0; t < _num_triangles; ++t )
         {
             const Scalar* v = &mesh.vertices[9 * t];
-            h_tri( t ) = impl::Triangle{ { v[0], v[1], v[2] },
-                                         { v[3], v[4], v[5] },
-                                         { v[6], v[7], v[8] } };
+            h_tri( t ) = Triangle{ { v[0], v[1], v[2] },
+                                   { v[3], v[4], v[5] },
+                                   { v[6], v[7], v[8] } };
             for ( int d = 0; d < 3; ++d )
             {
                 bounds[t].low[d] = std::min( { v[d], v[3 + d], v[6 + d] } );
@@ -645,11 +638,11 @@ class StlSurface
     std::array<Scalar, 3> _bounds_min{};
     std::array<Scalar, 3> _bounds_max{};
 
-    Kokkos::View<impl::Triangle*, MemorySpace> _triangles;
+    Kokkos::View<Triangle*, MemorySpace> _triangles;
     Kokkos::View<Scalar* [3], MemorySpace> _face_normals;
     Kokkos::View<Scalar* [3][3], MemorySpace> _edge_normals;
     Kokkos::View<Scalar* [3][3], MemorySpace> _vertex_normals;
-    impl::BoundingVolumeHierarchy<3, MemorySpace> _tree;
+    BoundingVolumeHierarchy<3, MemorySpace> _tree;
 };
 
 } // namespace ibm

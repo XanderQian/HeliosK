@@ -19,7 +19,7 @@
 
 已有依赖和配置时，执行 `cmake --build build/cpu-mpi --parallel 4` 即可。并行编译任务数与运行时 MPI 进程数独立设置。
 
-若从全新检出开始，请先确保命令行有 Apple 开发工具、Make、Git、curl、sha256sum、CMake 3.28 或更高版本和同一套 Open MPI 的 `mpicxx`、`mpiexec`。以下命令从仓库根目录执行。各依赖安装在仓库的 `extern_libs/install/`。脚本默认仍用 Ninja 和 OpenMP，这里显式选择 Unix Makefiles 和 Serial。初次运行会下载源代码，`KOKKOS_UPDATE=0` 会保留已下载的 Git 检出。
+若从全新检出开始，请先确保命令行有支持 C++23 的 Apple 开发工具、Make、Git、curl、sha256sum、CMake 3.28 或更高版本和同一套 Open MPI 的 `mpicxx`、`mpiexec`。以下命令从仓库根目录执行。各依赖安装在仓库的 `extern_libs/install/`。脚本默认仍用 Ninja 和 OpenMP，这里显式选择 Unix Makefiles 和 Serial。初次运行会下载源代码，`KOKKOS_UPDATE=0` 会保留已下载的 Git 检出。
 
 ```bash
 env -u CONDA_PREFIX CMAKE_GENERATOR="Unix Makefiles" JOBS=4 \
@@ -66,7 +66,7 @@ ctest --test-dir build/cpu-mpi -R '^(mpi_smoke|mpi_solver|laser_mpi)$' \
 
 独立的 AMR 检查排除了浸入边界（IBM），7 个用例全部通过。CTest 中的 `mpi_smoke` 和 `laser_mpi` 通过，覆盖面更广的 `mpi_solver` 在每个进程上通过 35/37 个用例，因以下两项返回失败。
 
-- [切割单元分类与网格锁定](../../test/ibm/test_cut_cell_mesh.cpp#L23)
-- [STL、球体和 Silo 输出的联合算例](../../test/ibm/test_ibm_euler.cpp#L361)
+- [切割单元分类与网格锁定](../../test/ibm/test_cut_cell_mesh.cpp)
+- [STL、球体和 Silo 输出的联合算例](../../test/ibm/test_euler_wall.cpp)
 
-这两个算例在单进程也会触发同一错误。它们指定每个方向 6 个单元的块。[当前 Weno7JS 配置](../../src/config.hpp#L83)需要 4 层幽灵单元，[Cabana 对可细化轴的检查](../../extern_libs/src/Cabana/grid/src/Cabana_Grid_AdaptiveMesh.hpp#L218)要求块长为偶数且至少为两倍幽灵层宽，即 8。这次保留了原始算例、求解器和检查条件。
+在当时的基线中，这两个算例在单进程下也会失败。它们在每个方向上只指定了 6 个单元的块长。[Weno7JS 重构](../../src/hydro/reconstruction/weno7.hpp)需要 4 层幽灵单元，[Cabana 的网格划分](../../extern_libs/src/Cabana/grid/src/Cabana_Grid_AdaptiveMesh.hpp)要求可细化轴的块长为偶数，且至少为幽灵层宽的两倍。当前两个测试的块长均已改为 8。

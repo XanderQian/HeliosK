@@ -1,3 +1,8 @@
+//---------------------------------------------------------------------------//
+/*!
+  \file ibm_config.hpp
+  \brief Runtime configuration structures for cut-cell immersed boundaries.
+*/
 #ifndef HELIOSK_IBM_IBM_CONFIG_HPP
 #define HELIOSK_IBM_IBM_CONFIG_HPP
 
@@ -5,18 +10,12 @@
 #include <string>
 #include <vector>
 
-#include "types.hpp"
+#include "math/precision.hpp"
 
 namespace heliosk
 {
 namespace ibm
 {
-
-//---------------------------------------------------------------------------//
-/*!
-  \file ibm_config.hpp
-  \brief Runtime configuration structures for cut-cell immersed boundaries.
-*/
 enum class ExtrapolationOrder
 {
     Constant,
@@ -43,8 +42,6 @@ struct SphereConfig
     std::array<Scalar, Dim> center{};
     Scalar radius = Scalar( 0.0 );
     bool invert = false;
-
-    SphereConfig() { center.fill( Scalar( 0.0 ) ); }
 };
 
 //---------------------------------------------------------------------------//
@@ -54,12 +51,6 @@ struct BoxConfig
     std::array<Scalar, Dim> low{};
     std::array<Scalar, Dim> high{};
     bool invert = false;
-
-    BoxConfig()
-    {
-        low.fill( Scalar( 0.0 ) );
-        high.fill( Scalar( 0.0 ) );
-    }
 };
 
 //---------------------------------------------------------------------------//

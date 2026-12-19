@@ -1,11 +1,11 @@
-#ifndef HELIOSK_LASER_SURFACE_ABSORPTION_HPP
-#define HELIOSK_LASER_SURFACE_ABSORPTION_HPP
-
 //---------------------------------------------------------------------------//
 /*!
   \file surface_absorption.hpp
   \brief First-hit optics on a spherical drop or its initial AMR PLIC surface.
 */
+#ifndef HELIOSK_LASER_SURFACE_ABSORPTION_HPP
+#define HELIOSK_LASER_SURFACE_ABSORPTION_HPP
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -13,9 +13,10 @@
 #include <vector>
 
 #include "laser/laser_source.hpp"
+#include "math/vector.hpp"
 #include "physics/physical_constants.hpp"
-#include "vof/fields.hpp"
-#include "vof/interface.hpp"
+#include "vof/mixture_fields.hpp"
+#include "vof/plic.hpp"
 
 namespace heliosk
 {
@@ -75,7 +76,7 @@ struct LiquidFacet
 };
 
 inline std::vector<LiquidFacet> liquidFacets( const vof::Mesh& mesh,
-                                              vof::State& state )
+                                              vof::MixtureState& state )
 {
     vof::fillBoundary( state, mesh, true );
     const auto q = state.view();
@@ -143,19 +144,16 @@ traceSurface( MPI_Comm comm, const Beam& beam, std::uint64_t seed,
     auto deposit = [&]( const IncidentRay& ray, Scalar distance )
     {
         vof::Vector n;
-        Scalar r2 = 0;
         for ( int d = 0; d < 3; ++d )
-        {
             n[d] = ray.origin[d] - center[d] + distance * ray.direction[d];
-            r2 += n[d] * n[d];
-        }
-        if ( !( r2 > 0 ) )
+        const Scalar length = math::norm( n );
+        if ( !( length > 0 ) )
         {
             fractions.back() += ray.weight;
             return;
         }
         for ( auto& a : n )
-            a /= std::sqrt( r2 );
+            a /= length;
         surface.deposit( fractions, n, ray.weight );
     };
 
@@ -165,9 +163,8 @@ traceSurface( MPI_Comm comm, const Beam& beam, std::uint64_t seed,
     {
         Scalar t;
         const vof::Vector origin = position( ray.origin );
-        Scalar r2 = 0;
-        for ( int d = 0; d < 3; ++d )
-            r2 += ( origin[d] - center[d] ) * ( origin[d] - center[d] );
+        const auto offset = math::difference( origin, center );
+        const Scalar r2 = math::dot( offset, offset );
         if ( surface.use_plic &&
              r2 < ( radius + margin ) * ( radius + margin ) )
             rays[count++] = ray;

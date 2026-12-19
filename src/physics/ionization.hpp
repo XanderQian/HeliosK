@@ -12,8 +12,8 @@
 
 #include <Kokkos_Core.hpp>
 
+#include "math/precision.hpp"
 #include "physics/physical_constants.hpp"
-#include "types.hpp"
 
 namespace heliosk
 {

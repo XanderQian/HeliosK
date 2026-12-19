@@ -9,8 +9,9 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "math/vector.hpp"
 #include "physics/physical_constants.hpp"
-#include "vof/fields.hpp"
+#include "vof/mixture_fields.hpp"
 
 namespace heliosk
 {
@@ -322,7 +323,7 @@ struct Impulse
     KOKKOS_INLINE_FUNCTION
     Point velocity( Point x, bool gas, Scalar band = 0 ) const
     {
-        Scalar r2 = x[0] * x[0] + x[1] * x[1] + x[2] * x[2];
+        Scalar r2 = math::dot( x, x );
         const Scalar r = Kokkos::sqrt( r2 );
         const Scalar inv = 1 / Kokkos::max( r, Scalar( 1 ) );
         if ( gas && r > 0 )
@@ -484,8 +485,7 @@ class SurfaceImpulse
         Point u{};
         if ( _degree < 2 )
             return u;
-        const Scalar r =
-            Kokkos::sqrt( x[0] * x[0] + x[1] * x[1] + x[2] * x[2] );
+        const Scalar r = math::norm( x );
         const Scalar inv = 1 / Kokkos::max( r, Scalar( 1 ) );
         if ( gas && r > 0 )
             for ( auto& component : x )
@@ -535,7 +535,7 @@ class SurfaceImpulse
     template <class Visitor>
     KOKKOS_INLINE_FUNCTION void harmonics( Point x, Visitor visit ) const
     {
-        const Scalar r2 = x[0] * x[0] + x[1] * x[1] + x[2] * x[2];
+        const Scalar r2 = math::dot( x, x );
         Harmonic real{ 1, {} }, imag{};
         int index = 0;
         for ( int m = 0; m <= _degree; ++m )
@@ -584,8 +584,8 @@ class SurfaceImpulse
 //! Initialize volume fractions and phase-weighted momenta by centroid
 //! quadrature. The solver projects the resulting velocity on the leaf mesh.
 template <class PressureImpulse>
-inline void initializePhases( State& state, const Mesh& mesh,
-                              const Liquid& liquid,
+inline void initializePhases( MixtureState& state, const Mesh& mesh,
+                              const PhaseProperties& properties,
                               const InitialCondition& initial,
                               const PressureImpulse& impulse, bool driven )
 {
@@ -603,8 +603,8 @@ inline void initializePhases( State& state, const Mesh& mesh,
     const auto low = mesh.blockLowCorners();
     const auto values = state.view();
     const int ng = mesh.haloWidth();
-    const auto rho_l = liquid.rho_liquid;
-    const auto rho_g = liquid.rho_gas;
+    const auto rho_l = properties.rho_liquid;
+    const auto rho_g = properties.rho_gas;
     const auto drop = initial;
     Kokkos::parallel_for(
         "vof_initial_condition", cellRange( mesh ),
@@ -647,25 +647,27 @@ inline void initializePhases( State& state, const Mesh& mesh,
 }
 
 //---------------------------------------------------------------------------//
-inline void initialize( State& state, const Mesh& mesh, const Liquid& liquid,
+inline void initialize( MixtureState& state, const Mesh& mesh,
+                        const PhaseProperties& properties,
                         const InitialCondition& initial )
 {
     const droplet::Impulse impulse( initial );
-    initializePhases( state, mesh, liquid, initial, impulse,
+    initializePhases( state, mesh, properties, initial, impulse,
                       impulse.degree > 0 );
 }
 
 //! A supplied surface impulse replaces the prescribed raised cosine.
-inline void initialize( State& state, const Mesh& mesh, const Liquid& liquid,
+inline void initialize( MixtureState& state, const Mesh& mesh,
+                        const PhaseProperties& properties,
                         const InitialCondition& initial,
                         const droplet::SurfaceImpulse& laser )
 {
     if ( laser.empty() )
-        return initialize( state, mesh, liquid, initial );
+        return initialize( state, mesh, properties, initial );
     droplet::checkGeometry( initial );
     if ( initial.length != 0 || initial.waves != 0 )
         throw std::invalid_argument( "Surface impulse requires a sphere" );
-    initializePhases( state, mesh, liquid, initial, laser, true );
+    initializePhases( state, mesh, properties, initial, laser, true );
 }
 
 } // namespace vof

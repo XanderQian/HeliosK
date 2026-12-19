@@ -1,3 +1,18 @@
+//---------------------------------------------------------------------------//
+/*!
+  \file mesh.hpp
+  \brief Block-based octree/quadtree structured mesh wrapper.
+
+  Wraps Cabana::Grid's AdaptiveMesh hierarchy:
+
+    1. GlobalMesh<AdaptiveMesh> - domain bounds, block tiling, refinement ratio;
+    2. GlobalGrid<AdaptiveMesh> - 2:1-balanced block forest & MPI ownership;
+    3. LocalGrid<AdaptiveMesh>  - local leaf block index spaces and geometry.
+
+  Whether max_level == 0 (single-level tiled blocks) or max_level > 0 (adaptive
+  multi-level hierarchy), the solver consumes one unified multi-block layout
+  and caches per-block device geometry views on construction and after adapt().
+*/
 #ifndef HELIOSK_MESH_MESH_HPP
 #define HELIOSK_MESH_MESH_HPP
 
@@ -17,22 +32,6 @@ namespace heliosk
 {
 namespace mesh
 {
-
-//---------------------------------------------------------------------------//
-/*!
-  \file mesh.hpp
-  \brief Block-based octree/quadtree structured mesh wrapper.
-
-  Wraps Cabana::Grid's AdaptiveMesh hierarchy:
-
-    1. GlobalMesh<AdaptiveMesh> - domain bounds, block tiling, refinement ratio;
-    2. GlobalGrid<AdaptiveMesh> - 2:1-balanced block forest & MPI ownership;
-    3. LocalGrid<AdaptiveMesh>  - local leaf block index spaces and geometry.
-
-  Whether max_level == 0 (single-level tiled blocks) or max_level > 0 (adaptive
-  multi-level hierarchy), the solver consumes one unified multi-block layout
-  and caches per-block device geometry views on construction and after adapt().
-*/
 template <class Scalar, std::size_t NumDim,
           class MeshType = Cabana::Grid::AdaptiveMesh<Scalar, NumDim>>
 class Mesh
@@ -43,17 +42,17 @@ class Mesh
                    "Mesh: requires Cabana::Grid::AdaptiveMesh" );
 
   public:
-    using scalar_type = Scalar;
-    using mesh_type = MeshType;
+    using ScalarValue = Scalar;
+    using GridMesh = MeshType;
 
     static constexpr std::size_t num_space_dim = NumDim;
 
-    using global_mesh_type = Cabana::Grid::GlobalMesh<MeshType>;
-    using global_grid_type = Cabana::Grid::GlobalGrid<MeshType>;
-    using local_grid_type = Cabana::Grid::LocalGrid<MeshType>;
-    using block_shape_type = Cabana::Grid::AdaptiveBlockShape<NumDim>;
-    using block_id_type = Cabana::Grid::AdaptiveBlockId<NumDim>;
-    using default_memory_space = Kokkos::DefaultExecutionSpace::memory_space;
+    using GlobalMesh = Cabana::Grid::GlobalMesh<MeshType>;
+    using GlobalGrid = Cabana::Grid::GlobalGrid<MeshType>;
+    using LocalGrid = Cabana::Grid::LocalGrid<MeshType>;
+    using BlockShape = Cabana::Grid::AdaptiveBlockShape<NumDim>;
+    using BlockId = Cabana::Grid::AdaptiveBlockId<NumDim>;
+    using DefaultMemory = Kokkos::DefaultExecutionSpace::memory_space;
 
     static constexpr std::array<bool, NumDim> defaultRefineDim() noexcept
     {
@@ -100,7 +99,7 @@ class Mesh
     }
 
     //! Wrap an existing Cabana::Grid::LocalGrid<AdaptiveMesh>.
-    explicit Mesh( std::shared_ptr<local_grid_type> local_grid )
+    explicit Mesh( std::shared_ptr<LocalGrid> local_grid )
         : _local_grid( std::move( local_grid ) )
     {
         if ( !_local_grid )
@@ -113,24 +112,18 @@ class Mesh
     }
 
     //-----------------------------------------------------------------------//
-    std::shared_ptr<local_grid_type> localGrid() const { return _local_grid; }
+    std::shared_ptr<LocalGrid> localGrid() const { return _local_grid; }
 
-    std::shared_ptr<global_grid_type> globalGrid() const
-    {
-        return _global_grid;
-    }
+    std::shared_ptr<GlobalGrid> globalGrid() const { return _global_grid; }
 
-    std::shared_ptr<global_mesh_type> globalMesh() const
-    {
-        return _global_mesh;
-    }
+    std::shared_ptr<GlobalMesh> globalMesh() const { return _global_mesh; }
 
     int haloWidth() const { return _local_grid->haloCellWidth(); }
     int numLocalBlocks() const { return _local_grid->numLocalBlocks(); }
     int numGlobalBlocks() const { return _global_grid->numGlobalLeaves(); }
     int maxLevel() const { return _global_grid->maxLevel(); }
 
-    const block_shape_type& blockShape() const { return _global_grid->shape(); }
+    const BlockShape& blockShape() const { return _global_grid->shape(); }
 
     const std::array<int, NumDim>& blockCells() const
     {
@@ -150,11 +143,11 @@ class Mesh
     }
 
     //! Cached device view (numLocalBlocks, NumDim) of 1/dx per local block.
-    template <class MemorySpace = default_memory_space>
+    template <class MemorySpace = DefaultMemory>
     Kokkos::View<Scalar**, Kokkos::LayoutRight, MemorySpace>
     blockInvCellSizes() const
     {
-        if constexpr ( std::is_same_v<MemorySpace, default_memory_space> )
+        if constexpr ( std::is_same_v<MemorySpace, DefaultMemory> )
         {
             return _block_inv_dx;
         }
@@ -168,11 +161,11 @@ class Mesh
     }
 
     //! Cached device view (numLocalBlocks, NumDim) of dx per local block.
-    template <class MemorySpace = default_memory_space>
+    template <class MemorySpace = DefaultMemory>
     Kokkos::View<Scalar**, Kokkos::LayoutRight, MemorySpace>
     blockCellSizes() const
     {
-        if constexpr ( std::is_same_v<MemorySpace, default_memory_space> )
+        if constexpr ( std::is_same_v<MemorySpace, DefaultMemory> )
         {
             return _block_dx;
         }
@@ -186,11 +179,11 @@ class Mesh
     }
 
     //! Cached device view (numLocalBlocks, NumDim) of block low corners.
-    template <class MemorySpace = default_memory_space>
+    template <class MemorySpace = DefaultMemory>
     Kokkos::View<Scalar**, Kokkos::LayoutRight, MemorySpace>
     blockLowCorners() const
     {
-        if constexpr ( std::is_same_v<MemorySpace, default_memory_space> )
+        if constexpr ( std::is_same_v<MemorySpace, DefaultMemory> )
         {
             return _block_low_corner;
         }
@@ -204,10 +197,10 @@ class Mesh
     }
 
     //! Cached device view (numLocalBlocks) of leaf refinement levels.
-    template <class MemorySpace = default_memory_space>
+    template <class MemorySpace = DefaultMemory>
     Kokkos::View<int*, MemorySpace> blockLevels() const
     {
-        if constexpr ( std::is_same_v<MemorySpace, default_memory_space> )
+        if constexpr ( std::is_same_v<MemorySpace, DefaultMemory> )
         {
             return _block_levels;
         }
@@ -221,11 +214,11 @@ class Mesh
     }
 
     //! Cached device mask (numLocalBlocks, 2*NumDim) for physical boundaries.
-    template <class MemorySpace = default_memory_space>
+    template <class MemorySpace = DefaultMemory>
     Kokkos::View<int**, Kokkos::LayoutRight, MemorySpace>
     physicalBoundaryMasks() const
     {
-        if constexpr ( std::is_same_v<MemorySpace, default_memory_space> )
+        if constexpr ( std::is_same_v<MemorySpace, DefaultMemory> )
         {
             return _phys_bc_masks;
         }
@@ -256,7 +249,7 @@ class Mesh
     bool adapt( const std::vector<Cabana::Grid::RefineFlag>& local_flags,
                 const int safety_zone = 1 )
     {
-        auto next_ggrid = std::make_shared<global_grid_type>( *_global_grid );
+        auto next_ggrid = std::make_shared<GlobalGrid>( *_global_grid );
         if ( !next_ggrid->adapt( local_flags, safety_zone ) )
             return false;
 
@@ -270,15 +263,15 @@ class Mesh
       \param leaves Identical global curve order on all ranks. Restore
       data for local blocks using the new grid's localBeginGid().
     */
-    void restoreLeaves( std::vector<block_id_type> leaves )
+    void restoreLeaves( std::vector<BlockId> leaves )
     {
-        replaceGrid( std::make_shared<global_grid_type>(
+        replaceGrid( std::make_shared<GlobalGrid>(
             _global_grid->comm(), _global_mesh, _global_grid->periodic(),
             std::move( leaves ) ) );
     }
 
   private:
-    void replaceGrid( std::shared_ptr<global_grid_type> next_ggrid )
+    void replaceGrid( std::shared_ptr<GlobalGrid> next_ggrid )
     {
         _global_grid = std::move( next_ggrid );
         _local_grid = Cabana::Grid::createLocalGrid(
@@ -289,17 +282,16 @@ class Mesh
     void cacheDeviceGeometry()
     {
         _block_inv_dx =
-            _local_grid->template blockInvCellSizes<default_memory_space>();
-        _block_dx =
-            _local_grid->template blockCellSizes<default_memory_space>();
+            _local_grid->template blockInvCellSizes<DefaultMemory>();
+        _block_dx = _local_grid->template blockCellSizes<DefaultMemory>();
         _block_low_corner =
-            _local_grid->template blockLowCorners<default_memory_space>();
+            _local_grid->template blockLowCorners<DefaultMemory>();
 
         const int nlocal = _global_grid->numLocalLeaves();
-        _block_levels = Kokkos::View<int*, default_memory_space>(
-            "mesh_block_levels", nlocal );
+        _block_levels =
+            Kokkos::View<int*, DefaultMemory>( "mesh_block_levels", nlocal );
         _phys_bc_masks =
-            Kokkos::View<int**, Kokkos::LayoutRight, default_memory_space>(
+            Kokkos::View<int**, Kokkos::LayoutRight, DefaultMemory>(
                 "mesh_phys_bc_masks", nlocal, 2 * NumDim );
 
         auto h_levels = Kokkos::create_mirror_view( _block_levels );
@@ -328,18 +320,16 @@ class Mesh
         Kokkos::deep_copy( _phys_bc_masks, h_masks );
     }
 
-    std::shared_ptr<global_mesh_type> _global_mesh;
-    std::shared_ptr<global_grid_type> _global_grid;
-    std::shared_ptr<local_grid_type> _local_grid;
+    std::shared_ptr<GlobalMesh> _global_mesh;
+    std::shared_ptr<GlobalGrid> _global_grid;
+    std::shared_ptr<LocalGrid> _local_grid;
 
-    Kokkos::View<Scalar**, Kokkos::LayoutRight, default_memory_space>
-        _block_inv_dx;
-    Kokkos::View<Scalar**, Kokkos::LayoutRight, default_memory_space> _block_dx;
-    Kokkos::View<Scalar**, Kokkos::LayoutRight, default_memory_space>
+    Kokkos::View<Scalar**, Kokkos::LayoutRight, DefaultMemory> _block_inv_dx;
+    Kokkos::View<Scalar**, Kokkos::LayoutRight, DefaultMemory> _block_dx;
+    Kokkos::View<Scalar**, Kokkos::LayoutRight, DefaultMemory>
         _block_low_corner;
-    Kokkos::View<int*, default_memory_space> _block_levels;
-    Kokkos::View<int**, Kokkos::LayoutRight, default_memory_space>
-        _phys_bc_masks;
+    Kokkos::View<int*, DefaultMemory> _block_levels;
+    Kokkos::View<int**, Kokkos::LayoutRight, DefaultMemory> _phys_bc_masks;
     std::array<bool, 2 * NumDim> _has_phys_bc{};
 };
 

@@ -1,7 +1,6 @@
 cmake_minimum_required(VERSION 3.28)
 project(HeliosK VERSION 0.1.0 LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -56,6 +55,19 @@ if(DEFINED ENV{CONDA_PREFIX})
 endif()
 
 find_package(Kokkos REQUIRED CONFIG)
+set(CMAKE_CXX_STANDARD 23)
+# CUDA 12 remains the toolchain for Volta. Its device compiler accepts
+# C++20 at most, even when the underlying host compiler supports C++23.
+if(Kokkos_ENABLE_CUDA)
+  include(CheckCXXSourceCompiles)
+  check_cxx_source_compiles("
+    static_assert(__cplusplus > 202002L);
+    int main() { return 0; }" HELIOSK_CUDA_CXX23)
+  if(NOT HELIOSK_CUDA_CXX23)
+    set(CMAKE_CXX_STANDARD 20)
+    message(STATUS "CUDA compiler requires C++20 compatibility")
+  endif()
+endif()
 find_package(Cabana REQUIRED CONFIG)
 find_package(Silo REQUIRED CONFIG)
 find_package(yaml-cpp REQUIRED CONFIG)
@@ -64,12 +76,12 @@ find_package(MPI REQUIRED COMPONENTS CXX)
 
 # Both solvers use the same incident light. Only the compressible solver
 # evolves total energy and can use the plasma deposition source.
-add_library(heliosk_core STATIC src/laser/input.cpp src/laser/beam.cpp)
+add_library(heliosk_core STATIC src/laser/laser_input.cpp src/laser/beam.cpp)
 if(HELIOSK_MODEL STREQUAL "ins_vof")
   if(Kokkos_ENABLE_CUDA OR Kokkos_ENABLE_HIP OR Kokkos_ENABLE_SYCL)
     message(FATAL_ERROR "ins_vof requires a host Kokkos build")
   endif()
-  target_sources(heliosk_core PRIVATE src/run/ins_vof.cpp)
+  target_sources(heliosk_core PRIVATE src/solver/incompressible_vof.cpp)
   add_executable(extract_vof_slice tools/extract_vof_slice.cpp)
   target_include_directories(extract_vof_slice SYSTEM PRIVATE "${SILO_INCLUDE_DIR}")
   target_link_libraries(extract_vof_slice PRIVATE silo)
@@ -77,9 +89,9 @@ if(HELIOSK_MODEL STREQUAL "ins_vof")
 else()
   target_sources(heliosk_core PRIVATE
     src/ibm/stl_surface.cpp
-    src/io/input.cpp
+    src/io/simulation_input.cpp
     src/laser/energy_deposition.cpp
-    src/run/solver.cpp
+    src/solver/compressible_flow.cpp
   )
 endif()
 target_include_directories(heliosk_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -95,7 +107,12 @@ target_link_libraries(
   heliosk_core
   PUBLIC Cabana::Core Kokkos::kokkos MPI::MPI_CXX silo yaml-cpp::yaml-cpp indicators::indicators
 )
-target_compile_features(heliosk_core PUBLIC cxx_std_20)
+target_compile_features(heliosk_core PUBLIC cxx_std_${CMAKE_CXX_STANDARD})
+if(Kokkos_ENABLE_CUDA AND Kokkos_CXX_COMPILER_ID STREQUAL "NVIDIA")
+  # Fixed-size vector algebra accepts constexpr std::array access on the host
+  # in addition to Kokkos::Array in device kernels.
+  target_compile_options(heliosk_core PUBLIC --expt-relaxed-constexpr)
+endif()
 target_compile_definitions(heliosk_core PUBLIC HELIOSK_DIM=${HELIOSK_DIM})
 if(HELIOSK_MODEL STREQUAL "navier_stokes")
   target_compile_definitions(heliosk_core PUBLIC HELIOSK_MODEL_NAVIER_STOKES=1)
@@ -119,14 +136,14 @@ find_package(Catch2 3 REQUIRED)
 # Build tests with the same state layout as their solver. The octree tests
 # also exercise the VOF restart path and are shared with the Euler suite.
 set(heliosk_multiphase_sources
-  test/model/test_two_phase_model.cpp test/multiphase/test_level_set.cpp
+  test/model/test_two_phase_model.cpp test/multiphase/test_conservative_level_set.cpp
   test/multiphase/test_interface_amr.cpp test/multiphase/test_reconstruction.cpp
   test/physics/test_ionization.cpp test/laser/test_metal_optics.cpp
   test/laser/test_laser_source.cpp)
 file(GLOB heliosk_vof_sources RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
   CONFIGURE_DEPENDS "test/vof/*.cpp")
 list(APPEND heliosk_vof_sources test/io/test_vof_checkpoint.cpp
-  test/equation/test_projection.cpp test/run/test_ins_vof.cpp)
+  test/solver/test_incompressible_vof.cpp)
 
 if(HELIOSK_MODEL STREQUAL "ins_vof")
   set(heliosk_test_sources ${heliosk_vof_sources} test/amr/test_octree.cpp
@@ -134,14 +151,19 @@ if(HELIOSK_MODEL STREQUAL "ins_vof")
 elseif(HELIOSK_MODEL STREQUAL "two_phase")
   set(heliosk_test_sources ${heliosk_multiphase_sources})
 elseif(HELIOSK_MODEL STREQUAL "sharp_interface")
-  set(heliosk_test_sources test/multiphase/test_sharp_interface.cpp test/io/test_silo_time.cpp)
+  set(heliosk_test_sources test/multiphase/test_ghost_fluid.cpp test/io/test_silo_time.cpp)
 else()
   file(GLOB_RECURSE heliosk_test_sources RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
     CONFIGURE_DEPENDS "test/*.cpp")
-  list(REMOVE_ITEM heliosk_test_sources ${heliosk_vof_sources} test/test_runtime.cpp
-    test/multiphase/test_sharp_interface.cpp test/io/test_silo_time.cpp)
+  list(REMOVE_ITEM heliosk_test_sources ${heliosk_vof_sources} test/solver/test_parallel_execution.cpp
+    test/multiphase/test_ghost_fluid.cpp test/io/test_silo_time.cpp)
 endif()
-add_executable(heliosk_tests test/test_runtime.cpp ${heliosk_test_sources})
+list(APPEND heliosk_test_sources test/math/test_vector.cpp test/math/test_slope_limiter.cpp)
+if(NOT HELIOSK_MODEL STREQUAL "ins_vof")
+  list(APPEND heliosk_test_sources test/model/eos/test_stiffened_gas.cpp)
+endif()
+list(REMOVE_DUPLICATES heliosk_test_sources)
+add_executable(heliosk_tests test/solver/test_parallel_execution.cpp ${heliosk_test_sources})
 target_link_libraries(heliosk_tests PRIVATE heliosk_core Catch2::Catch2WithMain)
 include(Catch)
 if(HELIOSK_MODEL STREQUAL "ins_vof")
@@ -161,20 +183,20 @@ catch_discover_tests(heliosk_tests)
 # unrelated IBM validation translation units.
 file(GLOB heliosk_laser_test_sources CONFIGURE_DEPENDS "test/laser/*.cpp")
 if(NOT HELIOSK_MODEL STREQUAL "two_phase" AND NOT HELIOSK_MODEL STREQUAL "sharp_interface")
-  add_executable(heliosk_laser_tests test/test_runtime.cpp ${heliosk_laser_test_sources}
+  add_executable(heliosk_laser_tests test/solver/test_parallel_execution.cpp ${heliosk_laser_test_sources}
     test/physics/test_ionization.cpp)
   target_link_libraries(heliosk_laser_tests PRIVATE heliosk_core Catch2::Catch2WithMain)
 endif()
 
 if(NOT HELIOSK_MODEL STREQUAL "sharp_interface")
-  add_executable(heliosk_multiphase_tests test/test_runtime.cpp ${heliosk_multiphase_sources})
+  add_executable(heliosk_multiphase_tests test/solver/test_parallel_execution.cpp ${heliosk_multiphase_sources})
   target_link_libraries(heliosk_multiphase_tests PRIVATE heliosk_core Catch2::Catch2WithMain)
 endif()
 
 # MPI smoke test of the bare heliosk binary.
 if(MPIEXEC_EXECUTABLE)
   add_test(NAME mpi_smoke COMMAND ${MPIEXEC_EXECUTABLE} -np 2 $<TARGET_FILE:heliosk>)
-  set(heliosk_mpi_test_filter "[field],[equation],[run],[io],[case],[amr],[ibm]")
+  set(heliosk_mpi_test_filter "[field],[equation],[run],[io],[case],[amr],[ibm],[boundary],[time_integrator]")
   if(HELIOSK_MODEL STREQUAL "two_phase")
     set(heliosk_mpi_test_filter "[multiphase]")
   elseif(HELIOSK_MODEL STREQUAL "sharp_interface")

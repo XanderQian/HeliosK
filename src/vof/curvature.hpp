@@ -1,15 +1,16 @@
-#ifndef HELIOSK_VOF_CURVATURE_HPP
-#define HELIOSK_VOF_CURVATURE_HPP
-
 //---------------------------------------------------------------------------//
 /*!
   \file curvature.hpp
   \brief Signed capillary curvature on a protected band of AMR leaf cells.
 */
+#ifndef HELIOSK_VOF_CURVATURE_HPP
+#define HELIOSK_VOF_CURVATURE_HPP
+
 #include <array>
 #include <stdexcept>
 
-#include "vof/fields.hpp"
+#include "math/vector.hpp"
+#include "vof/mixture_fields.hpp"
 #include "vof/paraboloid.hpp"
 
 namespace heliosk
@@ -296,10 +297,10 @@ KOKKOS_INLINE_FUNCTION Scalar surfaceCurvature( const View& q,
                     continue;
                 const auto n = plic::unitNormal(
                     plic::youngs( q, b, i + x, j + y, k + z ) );
-                const Scalar dot = plic::facetDot( normal, n );
-                if ( dot < 0.5 )
+                const Scalar cosine = math::dot( normal, n );
+                if ( cosine < 0.5 )
                     continue;
-                const Scalar cosine2 = dot * dot;
+                const Scalar cosine2 = cosine * cosine;
                 const Scalar w = stencilWeight( grade ) * 4 * f * ( 1 - f ) *
                                  cosine2 * cosine2 / d2;
                 total += w;
@@ -319,7 +320,7 @@ KOKKOS_INLINE_FUNCTION Scalar surfaceCurvature( const View& q,
   \return Local counts in history order. Pure cells on jumps are counted
   separately so that the first five bins always sum to the mixed-cell count.
 */
-inline CurvatureCounts computeCurvature( State& state, const Mesh& mesh,
+inline CurvatureCounts computeCurvature( MixtureState& state, const Mesh& mesh,
                                          Cells<1>& kappa, Cells<3>& patch )
 {
     if ( mesh.haloWidth() < 4 )

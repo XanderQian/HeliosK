@@ -5,8 +5,8 @@
 #ifndef HELIOSK_HYDRO_POSITIVITY_HPP
 #define HELIOSK_HYDRO_POSITIVITY_HPP
 
-#include "hydro/soundspeed/adiabatic.hpp"
-#include "types.hpp"
+#include "hydro/acoustics/adiabatic.hpp"
+#include "math/precision.hpp"
 #include <Kokkos_Core.hpp>
 #include <stdexcept>
 
@@ -45,10 +45,10 @@ stateError( const Scalar* u, const typename M::Params& params ) noexcept
     for ( int c = 0; c < M::ncons(); ++c )
         if ( !Kokkos::isfinite( u[c] ) )
             return StateError::Nonfinite;
-    if ( u[M::CIdx::rho] <= density_min )
+    if ( u[M::ConservedIndex::rho] <= density_min )
         return StateError::Density;
-    if constexpr ( requires { M::has_sharp_interface; } )
-        if ( u[M::CIdx::gas] <= density_min )
+    if constexpr ( model::SharpInterface<M> )
+        if ( u[M::ConservedIndex::gas] <= density_min )
             return StateError::Phase;
     if constexpr ( requires { M::validComposition( u ); } )
         if ( !M::validComposition( u ) )
@@ -58,13 +58,14 @@ stateError( const Scalar* u, const typename M::Params& params ) noexcept
     for ( int c = 0; c < M::nprim(); ++c )
         if ( !Kokkos::isfinite( p[c] ) )
             return StateError::Nonfinite;
-    if constexpr ( requires { M::has_level_set; } )
+    if constexpr ( model::ConservativeLevelSet<M> )
     {
-        if ( !M::EOSType::admissiblePressure( p[M::PIdx::alpha], p[M::PIdx::p],
-                                              params, pressure_min ) )
+        if ( !M::EOSType::admissiblePressure( p[M::PrimitiveIndex::alpha],
+                                              p[M::PrimitiveIndex::p], params,
+                                              pressure_min ) )
             return StateError::Pressure;
     }
-    else if ( p[M::PIdx::p] <= pressure_min )
+    else if ( p[M::PrimitiveIndex::p] <= pressure_min )
         return StateError::Pressure;
     if constexpr ( requires { M::validPhaseStates( p ); } )
         if ( !M::validPhaseStates( p ) )
@@ -87,7 +88,7 @@ KOKKOS_INLINE_FUNCTION Scalar limitFaceState( const Scalar* center,
                                               Scalar* face,
                                               const typename M::Params& params )
 {
-    using P = typename M::PIdx;
+    using P = typename M::PrimitiveIndex;
     Scalar theta = 1;
     for ( int c = 0; c < M::nprim(); ++c )
     {
@@ -96,12 +97,13 @@ KOKKOS_INLINE_FUNCTION Scalar limitFaceState( const Scalar* center,
             theta = 0;
             break;
         }
-        if constexpr ( requires { M::has_level_set; } )
+        if constexpr ( model::ConservativeLevelSet<M> )
         {
             // The mixture pressure bound depends on the limited alpha.
             if ( c == P::p )
                 continue;
-            if ( c == M::PIdx::alpha || c == M::PIdx::liquid_mass_fraction )
+            if ( c == M::PrimitiveIndex::alpha ||
+                 c == M::PrimitiveIndex::liquid_mass_fraction )
             {
                 // Roundoff on a pure-phase plateau must not flatten a
                 // smooth pressure or velocity profile.
@@ -121,9 +123,10 @@ KOKKOS_INLINE_FUNCTION Scalar limitFaceState( const Scalar* center,
                         Kokkos::clamp( face[c], Scalar( 0 ), Scalar( 1 ) );
             }
         }
-        if ( c == M::PIdx::rho || c == M::PIdx::p )
+        if ( c == M::PrimitiveIndex::rho || c == M::PrimitiveIndex::p )
         {
-            const Scalar bound = c == M::PIdx::rho ? density_min : pressure_min;
+            const Scalar bound =
+                c == M::PrimitiveIndex::rho ? density_min : pressure_min;
             if ( face[c] <= bound )
                 theta = Kokkos::min( theta, center[c] > bound
                                                 ? ( center[c] - bound ) /
@@ -131,7 +134,7 @@ KOKKOS_INLINE_FUNCTION Scalar limitFaceState( const Scalar* center,
                                                 : Scalar( 0 ) );
         }
     }
-    if constexpr ( requires { M::has_level_set; } )
+    if constexpr ( model::ConservativeLevelSet<M> )
     {
         // Interpolate p and alpha together. The pressure offset is a ratio
         // of affine functions of alpha, so a fixed pressure floor is unsafe.
@@ -171,11 +174,12 @@ KOKKOS_INLINE_FUNCTION Scalar limitFaceState( const Scalar* center,
     for ( int c = 0; c < M::nprim(); ++c )
         face[c] = theta == 0 ? center[c]
                              : ( 1 - theta ) * center[c] + theta * face[c];
-    if constexpr ( requires { M::has_level_set; } )
+    if constexpr ( model::ConservativeLevelSet<M> )
     {
         // Cell averages admit roundoff beyond the pure-phase endpoints.
         // Bound the two face fractions only, never the conserved cell data.
-        for ( int c = M::PIdx::liquid_mass_fraction; c <= M::PIdx::alpha; ++c )
+        for ( int c = M::PrimitiveIndex::liquid_mass_fraction;
+              c <= M::PrimitiveIndex::alpha; ++c )
             face[c] = Kokkos::clamp( face[c], Scalar( 0 ), Scalar( 1 ) );
     }
     return theta;
@@ -193,11 +197,12 @@ admissibleContribution( const Scalar* u, const Scalar* f, Scalar weight,
     Scalar trial[M::ncons()];
     for ( int c = 0; c < M::ncons(); ++c )
         trial[c] = u[c] + weight * ( f[c] - reference[c] );
-    if constexpr ( requires { M::has_level_set; } )
+    if constexpr ( model::ConservativeLevelSet<M> )
     {
-        trial[M::CIdx::alpha] =
-            u[M::CIdx::alpha] +
-            weight * ( ( f[M::CIdx::alpha] - reference[M::CIdx::alpha] ) -
+        trial[M::ConservedIndex::alpha] =
+            u[M::ConservedIndex::alpha] +
+            weight * ( ( f[M::ConservedIndex::alpha] -
+                         reference[M::ConservedIndex::alpha] ) -
                        M::volumeDilatationCoefficient( u, params ) *
                            ( speed - local_velocity ) );
         return isAdmissibleState<M>( trial, params ) &&
@@ -228,7 +233,8 @@ KOKKOS_INLINE_FUNCTION Scalar limitFlux( const Scalar* left,
     M::consToPrim( right, pr, params );
     M::fluxFromPrim( pl, dir, fl, params );
     M::fluxFromPrim( pr, dir, fr, params );
-    const Scalar vl = pl[M::PIdx::u + dir], vr = pr[M::PIdx::u + dir];
+    const Scalar vl = pl[M::PrimitiveIndex::u + dir],
+                 vr = pr[M::PrimitiveIndex::u + dir];
     if ( admissibleContribution<M>( left, flux, -beta, velocity, params, fl,
                                     vl ) &&
          admissibleContribution<M>( right, flux, beta, velocity, params, fr,

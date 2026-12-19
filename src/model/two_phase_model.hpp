@@ -14,36 +14,14 @@
 #include <string>
 #include <vector>
 
-#include "model/model.hpp"
-#include "physics/ionization.hpp"
+#include "model/conservation_laws.hpp"
+#include "model/eos/stiffened_gas.hpp"
 #include "physics/physical_constants.hpp"
 
 namespace heliosk
 {
 namespace model
 {
-
-struct StiffenedMaterial
-{
-    Scalar gamma = 1.4;
-    Scalar pressure_offset = 0.0;
-    Scalar heat_capacity = 1.0;
-    Scalar atomic_mass_A = 1.0;
-    Scalar ionization_Z = 0.0;
-    physics::IonizationModel ionization_model = physics::IonizationModel::Fixed;
-    int atomic_number = 0;
-
-    KOKKOS_INLINE_FUNCTION Scalar meanCharge( Scalar density,
-                                              Scalar temperature ) const
-    {
-        if ( ionization_model == physics::IonizationModel::Neutral )
-            return 0.0;
-        if ( ionization_model == physics::IonizationModel::ThomasFermi )
-            return physics::thomasFermiCharge( density, temperature,
-                                               atomic_mass_A, atomic_number );
-        return ionization_Z;
-    }
-};
 
 struct TwoPhaseEOS
 {
@@ -66,19 +44,9 @@ struct TwoPhaseEOS
 
     static bool valid( const Params& p ) noexcept
     {
-        for ( const auto& m : { p.liquid, p.gas } )
-        {
-            if ( !std::isfinite( m.gamma ) || m.gamma <= 1.0 ||
-                 !std::isfinite( m.pressure_offset ) ||
-                 m.pressure_offset < 0.0 || !std::isfinite( m.heat_capacity ) ||
-                 m.heat_capacity <= 0.0 || !std::isfinite( m.atomic_mass_A ) ||
-                 m.atomic_mass_A <= 0.0 || !std::isfinite( m.ionization_Z ) ||
-                 m.ionization_Z < 0.0 )
-                return false;
-            if ( m.ionization_model == physics::IonizationModel::ThomasFermi &&
-                 ( m.atomic_number < 1 || m.atomic_number > 118 ) )
-                return false;
-        }
+        if ( !eos::StiffenedGas::valid( p.liquid ) ||
+             !eos::StiffenedGas::valid( p.gas ) )
+            return false;
         if constexpr ( Dim != 2 )
             if ( p.surface_tension != 0.0 )
                 return false;
@@ -137,7 +105,7 @@ struct TwoPhaseEOS
     }
 };
 
-class TwoPhaseModel : public Model<TwoPhaseModel, TwoPhaseEOS::Params>
+class TwoPhaseModel
 {
   public:
     using EOSType = TwoPhaseEOS;
@@ -145,7 +113,7 @@ class TwoPhaseModel : public Model<TwoPhaseModel, TwoPhaseEOS::Params>
     static constexpr bool uses_euler_flux = true;
     static constexpr bool has_level_set = true;
 
-    struct PIdx
+    struct PrimitiveIndex
     {
         enum
         {
@@ -157,7 +125,7 @@ class TwoPhaseModel : public Model<TwoPhaseModel, TwoPhaseEOS::Params>
             nprim = Dim + 4
         };
     };
-    struct CIdx
+    struct ConservedIndex
     {
         enum
         {
@@ -170,76 +138,80 @@ class TwoPhaseModel : public Model<TwoPhaseModel, TwoPhaseEOS::Params>
         };
     };
 
-    KOKKOS_INLINE_FUNCTION static constexpr int ncons_impl()
+    KOKKOS_INLINE_FUNCTION static constexpr int ncons() noexcept
     {
-        return CIdx::ncons;
+        return ConservedIndex::ncons;
     }
-    KOKKOS_INLINE_FUNCTION static constexpr int nprim_impl()
+    KOKKOS_INLINE_FUNCTION static constexpr int nprim() noexcept
     {
-        return PIdx::nprim;
+        return PrimitiveIndex::nprim;
     }
     KOKKOS_INLINE_FUNCTION static Scalar getDensity( const Scalar* p )
     {
-        return p[PIdx::rho];
+        return p[PrimitiveIndex::rho];
     }
     KOKKOS_INLINE_FUNCTION static constexpr int numMass() { return 2; }
     KOKKOS_INLINE_FUNCTION static constexpr Kokkos::Array<int, 2> massIndices()
     {
-        return { CIdx::rho, CIdx::liquid_mass };
+        return { ConservedIndex::rho, ConservedIndex::liquid_mass };
     }
     KOKKOS_INLINE_FUNCTION static constexpr int numAdvected() { return 1; }
     KOKKOS_INLINE_FUNCTION static constexpr Kokkos::Array<int, 1>
     advectedIndices()
     {
-        return { CIdx::alpha };
+        return { ConservedIndex::alpha };
     }
 
     KOKKOS_INLINE_FUNCTION static void
-    primToCons_impl( const Scalar* p, Scalar* u, const Params& params )
+    primToCons( const Scalar* p, Scalar* u, const Params& params ) noexcept
     {
-        const Scalar rho = p[PIdx::rho];
-        u[CIdx::rho] = rho;
-        u[CIdx::liquid_mass] = rho * p[PIdx::liquid_mass_fraction];
-        u[CIdx::alpha] = p[PIdx::alpha];
+        const Scalar rho = p[PrimitiveIndex::rho];
+        u[ConservedIndex::rho] = rho;
+        u[ConservedIndex::liquid_mass] =
+            rho * p[PrimitiveIndex::liquid_mass_fraction];
+        u[ConservedIndex::alpha] = p[PrimitiveIndex::alpha];
         Scalar kinetic = 0.0;
         for ( std::size_t d = 0; d < Dim; ++d )
         {
-            const Scalar v = p[PIdx::u + d];
-            u[CIdx::rhou + d] = rho * v;
+            const Scalar v = p[PrimitiveIndex::u + d];
+            u[ConservedIndex::rhou + d] = rho * v;
             kinetic += 0.5 * rho * v * v;
         }
-        u[CIdx::E] =
-            EOSType::internalEnergy( p[PIdx::alpha], p[PIdx::p], params ) +
+        u[ConservedIndex::E] =
+            EOSType::internalEnergy( p[PrimitiveIndex::alpha],
+                                     p[PrimitiveIndex::p], params ) +
             kinetic;
     }
 
     KOKKOS_INLINE_FUNCTION static void
-    consToPrim_impl( const Scalar* u, Scalar* p, const Params& params )
+    consToPrim( const Scalar* u, Scalar* p, const Params& params ) noexcept
     {
-        const Scalar rho = u[CIdx::rho];
-        const Scalar alpha = u[CIdx::alpha];
-        p[PIdx::rho] = rho;
-        p[PIdx::alpha] = alpha;
-        p[PIdx::liquid_mass_fraction] = u[CIdx::liquid_mass] / rho;
+        const Scalar rho = u[ConservedIndex::rho];
+        const Scalar alpha = u[ConservedIndex::alpha];
+        p[PrimitiveIndex::rho] = rho;
+        p[PrimitiveIndex::alpha] = alpha;
+        p[PrimitiveIndex::liquid_mass_fraction] =
+            u[ConservedIndex::liquid_mass] / rho;
         Scalar kinetic = 0.0;
         for ( std::size_t d = 0; d < Dim; ++d )
         {
-            p[PIdx::u + d] = u[CIdx::rhou + d] / rho;
-            kinetic += 0.5 * u[CIdx::rhou + d] * p[PIdx::u + d];
+            p[PrimitiveIndex::u + d] = u[ConservedIndex::rhou + d] / rho;
+            kinetic +=
+                0.5 * u[ConservedIndex::rhou + d] * p[PrimitiveIndex::u + d];
         }
-        p[PIdx::p] =
-            ( u[CIdx::E] - kinetic - EOSType::offset( alpha, params ) ) /
-            EOSType::coefficient( alpha, params );
+        p[PrimitiveIndex::p] = ( u[ConservedIndex::E] - kinetic -
+                                 EOSType::offset( alpha, params ) ) /
+                               EOSType::coefficient( alpha, params );
     }
 
     KOKKOS_INLINE_FUNCTION static Scalar
     frozenSoundSpeedSquared( const Scalar* p, const Params& params )
     {
-        const Scalar alpha = p[PIdx::alpha];
+        const Scalar alpha = p[PrimitiveIndex::alpha];
         const Scalar a = EOSType::coefficient( alpha, params );
-        const Scalar shifted =
-            p[PIdx::p] + EOSType::frozenPressureOffset( alpha, params );
-        return ( a + 1.0 ) * shifted / ( a * p[PIdx::rho] );
+        const Scalar shifted = p[PrimitiveIndex::p] +
+                               EOSType::frozenPressureOffset( alpha, params );
+        return ( a + 1.0 ) * shifted / ( a * p[PrimitiveIndex::rho] );
     }
 
     //! Equilibrium acoustic speed (Wood) when phase volumes can respond to
@@ -249,13 +221,14 @@ class TwoPhaseModel : public Model<TwoPhaseModel, TwoPhaseEOS::Params>
     {
         if ( !params.compressible_volume_fraction )
             return frozenSoundSpeedSquared( p, params );
-        const Scalar alpha = p[PIdx::alpha];
+        const Scalar alpha = p[PrimitiveIndex::alpha];
         const Scalar liquid_bulk =
             params.liquid.gamma *
-            ( p[PIdx::p] + params.liquid.pressure_offset );
+            ( p[PrimitiveIndex::p] + params.liquid.pressure_offset );
         const Scalar gas_bulk =
-            params.gas.gamma * ( p[PIdx::p] + params.gas.pressure_offset );
-        return 1.0 / ( p[PIdx::rho] *
+            params.gas.gamma *
+            ( p[PrimitiveIndex::p] + params.gas.pressure_offset );
+        return 1.0 / ( p[PrimitiveIndex::rho] *
                        ( alpha / liquid_bulk + ( 1.0 - alpha ) / gas_bulk ) );
     }
 
@@ -280,33 +253,34 @@ class TwoPhaseModel : public Model<TwoPhaseModel, TwoPhaseEOS::Params>
     volumeDilatationCoefficient( const Scalar* u, const Params& params )
     {
         if ( !params.compressible_volume_fraction )
-            return u[CIdx::alpha];
-        Scalar p[PIdx::nprim];
-        consToPrim_impl( u, p, params );
-        return volumeDilatationCoefficient( p[PIdx::alpha], p[PIdx::p],
-                                            params );
+            return u[ConservedIndex::alpha];
+        Scalar p[PrimitiveIndex::nprim];
+        consToPrim( u, p, params );
+        return volumeDilatationCoefficient( p[PrimitiveIndex::alpha],
+                                            p[PrimitiveIndex::p], params );
     }
 
-    KOKKOS_INLINE_FUNCTION static void fluxFromPrim_impl( const Scalar* p,
-                                                          int dir, Scalar* f,
-                                                          const Params& params )
+    KOKKOS_INLINE_FUNCTION static void
+    fluxFromPrim( const Scalar* p, int dir, Scalar* f,
+                  const Params& params ) noexcept
     {
-        Scalar u[CIdx::ncons];
-        primToCons_impl( p, u, params );
-        const Scalar un = p[PIdx::u + dir];
-        for ( int c = 0; c < CIdx::ncons; ++c )
+        Scalar u[ConservedIndex::ncons];
+        primToCons( p, u, params );
+        const Scalar un = p[PrimitiveIndex::u + dir];
+        const Scalar pressure = p[PrimitiveIndex::p];
+        for ( int c = 0; c < ConservedIndex::ncons; ++c )
             f[c] = u[c] * un;
-        f[CIdx::rhou + dir] += p[PIdx::p];
-        f[CIdx::E] += p[PIdx::p] * un;
+        f[ConservedIndex::rhou + dir] += pressure;
+        f[ConservedIndex::E] += pressure * un;
     }
 
-    KOKKOS_INLINE_FUNCTION static void fluxFromCons_impl( const Scalar* u,
-                                                          int dir, Scalar* f,
-                                                          const Params& params )
+    KOKKOS_INLINE_FUNCTION static void
+    fluxFromCons( const Scalar* u, int dir, Scalar* f,
+                  const Params& params ) noexcept
     {
-        Scalar p[PIdx::nprim];
-        consToPrim_impl( u, p, params );
-        fluxFromPrim_impl( p, dir, f, params );
+        Scalar p[PrimitiveIndex::nprim];
+        consToPrim( u, p, params );
+        fluxFromPrim( p, dir, f, params );
     }
 
     //! Phase-aware mean charge and electron-weighted temperature. The optional
@@ -317,9 +291,10 @@ class TwoPhaseModel : public Model<TwoPhaseModel, TwoPhaseEOS::Params>
                    bool include_liquid = true )
     {
         Scalar electron[2]{}, temperature[2]{};
-        const Scalar alpha = p[PIdx::alpha];
-        const Scalar masses[2] = { u[CIdx::liquid_mass],
-                                   u[CIdx::rho] - u[CIdx::liquid_mass] };
+        const Scalar alpha = p[PrimitiveIndex::alpha];
+        const Scalar masses[2] = { u[ConservedIndex::liquid_mass],
+                                   u[ConservedIndex::rho] -
+                                       u[ConservedIndex::liquid_mass] };
         const Scalar fractions[2] = { alpha, 1.0 - alpha };
         Scalar charge = 0.0;
         for ( int phase = 0; phase < 2; ++phase )
@@ -330,7 +305,7 @@ class TwoPhaseModel : public Model<TwoPhaseModel, TwoPhaseEOS::Params>
             const auto m = phase == 0 ? params.liquid : params.gas;
             const Scalar density = masses[phase] / fractions[phase];
             temperature[phase] =
-                ( p[PIdx::p] + m.pressure_offset ) /
+                ( p[PrimitiveIndex::p] + m.pressure_offset ) /
                 ( ( m.gamma - 1.0 ) * density * m.heat_capacity );
             const Scalar z_phase = m.meanCharge( density, temperature[phase] );
             electron[phase] = z_phase * masses[phase] /
@@ -350,8 +325,9 @@ class TwoPhaseModel : public Model<TwoPhaseModel, TwoPhaseEOS::Params>
 
     KOKKOS_INLINE_FUNCTION static bool validComposition( const Scalar* u )
     {
-        const Scalar rho = u[CIdx::rho], mass = u[CIdx::liquid_mass];
-        const Scalar alpha = u[CIdx::alpha];
+        const Scalar rho = u[ConservedIndex::rho],
+                     mass = u[ConservedIndex::liquid_mass];
+        const Scalar alpha = u[ConservedIndex::alpha];
         // Total and liquid mass are evolved conservatively as separate
         // components. Long double-precision integrations accumulate a tiny
         // difference in pure liquid; allow relative roundoff without clipping
@@ -371,18 +347,21 @@ class TwoPhaseModel : public Model<TwoPhaseModel, TwoPhaseEOS::Params>
     {
         constexpr Scalar margin = 64 * Kokkos::epsilon_v<Scalar>;
         constexpr Scalar da = volume_fraction_tolerance - margin;
-        const Scalar a = trial[CIdx::alpha];
-        if ( ( a < -da && a < u[CIdx::alpha] ) ||
-             ( a > 1 + da && a > u[CIdx::alpha] ) )
+        const Scalar a = trial[ConservedIndex::alpha];
+        if ( ( a < -da && a < u[ConservedIndex::alpha] ) ||
+             ( a > 1 + da && a > u[ConservedIndex::alpha] ) )
             return false;
 
-        const Scalar rho = trial[CIdx::rho], mass = trial[CIdx::liquid_mass];
+        const Scalar rho = trial[ConservedIndex::rho],
+                     mass = trial[ConservedIndex::liquid_mass];
         const Scalar dm = ( mass_fraction_tolerance - margin ) * rho;
         if ( mass < -dm )
-            return mass / rho >= u[CIdx::liquid_mass] / u[CIdx::rho];
+            return mass / rho >=
+                   u[ConservedIndex::liquid_mass] / u[ConservedIndex::rho];
         if ( mass - rho > dm )
             return ( mass - rho ) / rho <=
-                   ( u[CIdx::liquid_mass] - u[CIdx::rho] ) / u[CIdx::rho];
+                   ( u[ConservedIndex::liquid_mass] - u[ConservedIndex::rho] ) /
+                       u[ConservedIndex::rho];
         return true;
     }
 

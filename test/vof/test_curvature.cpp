@@ -9,9 +9,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include "equation/projection.hpp"
 #include "vof/advection.hpp"
 #include "vof/curvature.hpp"
+#include "vof/pressure_projection.hpp"
 
 namespace heliosk
 {
@@ -27,16 +27,17 @@ TEST_CASE( "An inviscid capillary wave accelerates toward equilibrium and "
     constexpr Scalar h = 1. / nx;
     constexpr Scalar depth = ( nz / 2 + 0.5 ) * h;
     constexpr Scalar wave_number = 2 * physics::pi;
-    const Liquid liquid{ 10, 1, 0, 0, 1 };
+    const PhaseProperties properties{ 10, 1, 0, 0, 1 };
     Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 1, ny * h, nz * h },
                { nx, ny, nz }, { true, true, false }, 4, 0, { 8, 8, 8 } );
-    State state( "wave", mesh.localGrid() ), old( "old", mesh.localGrid() );
+    MixtureState state( "wave", mesh.localGrid() ),
+        old( "old", mesh.localGrid() );
     Cells<1> pressure( "pressure", mesh.localGrid() ),
         kappa( "curvature", mesh.localGrid() );
     Cells<3> patch( "wave_geometry", mesh.localGrid() );
     Faces<1> velocity( mesh.localGrid() );
     Faces<4> flux( mesh.localGrid() );
-    Projection projection( mesh );
+    PressureProjection projection( mesh );
     const auto q = state.view();
     const auto w = faceViews( velocity );
     const auto low = mesh.blockLowCorners();
@@ -74,21 +75,22 @@ TEST_CASE( "An inviscid capillary wave accelerates toward equilibrium and "
     // Zero normal velocity at the two lids gives coth(k H) for the added
     // inertia of each phase. The linear mode satisfies a'' = -omega^2 a.
     const Scalar inertia =
-        liquid.rho_liquid / std::tanh( wave_number * depth ) +
-        liquid.rho_gas / std::tanh( wave_number * ( nz * h - depth ) );
-    const Scalar omega2 = liquid.sigma * std::pow( wave_number, 3 ) / inertia;
+        properties.rho_liquid / std::tanh( wave_number * depth ) +
+        properties.rho_gas / std::tanh( wave_number * ( nz * h - depth ) );
+    const Scalar omega2 =
+        properties.sigma * std::pow( wave_number, 3 ) / inertia;
     const Scalar dt =
-        0.45 * std::sqrt( ( liquid.rho_liquid + liquid.rho_gas ) * h * h * h /
-                          ( 2 * physics::pi * liquid.sigma ) );
+        0.45 * std::sqrt( ( properties.rho_liquid + properties.rho_gas ) * h *
+                          h * h / ( 2 * physics::pi * properties.sigma ) );
     constexpr Scalar tolerance = 1.e-12;
     Scalar acceleration = 0;
     Scalar height = amplitude;
     for ( int step = 0; step < steps; ++step )
     {
         computeCurvature( state, mesh, kappa, patch );
-        projection.project( state, pressure, kappa, velocity, liquid, dt,
+        projection.project( state, pressure, kappa, velocity, properties, dt,
                             tolerance, 1000 );
-        advect( state, old, flux, velocity, mesh, liquid, dt, step );
+        advect( state, old, flux, velocity, mesh, properties, dt, step );
 
         Scalar sums[3]{}; // Liquid volume, height and vertical velocity modes.
         Scalar defect = 0;
@@ -182,7 +184,7 @@ TEST_CASE(
 {
     Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 1, 1, 1 }, { 16, 16, 16 },
                { true, true, false }, 4, 0, { 8, 8, 8 } );
-    State state( "planar_sheet", mesh.localGrid() );
+    MixtureState state( "planar_sheet", mesh.localGrid() );
     Cells<1> kappa( "curvature", mesh.localGrid() );
     Cells<3> patch( "patch", mesh.localGrid() );
     const auto q = state.view();

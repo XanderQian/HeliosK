@@ -1,11 +1,11 @@
-#ifndef HELIOSK_VOF_FRAGMENTS_HPP
-#define HELIOSK_VOF_FRAGMENTS_HPP
-
 //---------------------------------------------------------------------------//
 /*!
   \file fragments.hpp
   \brief Three-dimensional face-connected liquid components on AMR leaves.
 */
+#ifndef HELIOSK_VOF_FRAGMENTS_HPP
+#define HELIOSK_VOF_FRAGMENTS_HPP
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -22,7 +22,7 @@
 #include <mpi.h>
 
 #include "physics/physical_constants.hpp"
-#include "vof/fields.hpp"
+#include "vof/mixture_fields.hpp"
 
 namespace heliosk
 {
@@ -41,9 +41,9 @@ namespace vof
   Each rank labels its blocks locally. Only one set of moments per component
   per block and occupied boundary-cell labels are gathered on the root rank.
 */
-inline void writeFragments( std::ostream& output, const State& state,
-                            const Mesh& mesh, const Liquid& liquid, Scalar time,
-                            int step, bool first_frame = false )
+inline void writeFragments( std::ostream& output, const MixtureState& state,
+                            const Mesh& mesh, const PhaseProperties& properties,
+                            Scalar time, int step, bool first_frame = false )
 {
     using Index = std::array<int, 3>;
     struct Portion
@@ -97,7 +97,7 @@ inline void writeFragments( std::ostream& output, const State& state,
                 const auto p = coordinates( cell );
                 const Scalar c = v( b, g + p[0], g + p[1], g + p[2], 0 );
                 const Scalar volume = c * dx[0] * dx[1] * dx[2];
-                const Scalar rho = liquid.density( c );
+                const Scalar rho = properties.density( c );
                 ++part.cells;
                 part.volume += volume;
                 bool boundary = false;

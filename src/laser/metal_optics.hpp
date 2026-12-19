@@ -10,7 +10,7 @@
 
 #include <Kokkos_Core.hpp>
 
-#include "types.hpp"
+#include "math/precision.hpp"
 
 namespace heliosk
 {

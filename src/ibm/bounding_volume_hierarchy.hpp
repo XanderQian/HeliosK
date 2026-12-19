@@ -14,21 +14,19 @@
 
 #include <Kokkos_Core.hpp>
 
-#include "types.hpp"
+#include "math/precision.hpp"
 
 namespace heliosk
 {
 namespace ibm
-{
-namespace impl
 {
 //---------------------------------------------------------------------------//
 //! Closed axis-aligned bounds shared by particle and triangle queries.
 template <int NumDim>
 struct BoundingBox
 {
-    using point_type = Kokkos::Array<Scalar, NumDim>;
-    point_type low, high;
+    using Point = Kokkos::Array<Scalar, NumDim>;
+    Point low, high;
 
     KOKKOS_INLINE_FUNCTION bool intersects( const BoundingBox& other ) const
     {
@@ -38,7 +36,7 @@ struct BoundingBox
         return true;
     }
 
-    KOKKOS_INLINE_FUNCTION Scalar distanceSquared( const point_type& p ) const
+    KOKKOS_INLINE_FUNCTION Scalar distanceSquared( const Point& p ) const
     {
         Scalar sum = 0;
         for ( int d = 0; d < NumDim; ++d )
@@ -63,14 +61,14 @@ template <int NumDim, class MemorySpace>
 class BoundingVolumeHierarchy
 {
   public:
-    using box_type = BoundingBox<NumDim>;
-    using point_type = typename box_type::point_type;
+    using Bounds = BoundingBox<NumDim>;
+    using Point = typename Bounds::Point;
 
-    void build( const std::vector<box_type>& boxes )
+    void build( const std::vector<Bounds>& boxes )
     {
         if ( boxes.empty() )
         {
-            _nodes = node_view{};
+            _nodes = Nodes{};
             return;
         }
         if ( boxes.size() > std::numeric_limits<int>::max() / 2 )
@@ -80,9 +78,9 @@ class BoundingVolumeHierarchy
         const int n = static_cast<int>( boxes.size() );
         std::vector<int> ids( n );
         std::iota( ids.begin(), ids.end(), 0 );
-        _nodes = node_view(
-            Kokkos::view_alloc( Kokkos::WithoutInitializing, "ibm_bvh" ),
-            2 * n - 1 );
+        _nodes =
+            Nodes( Kokkos::view_alloc( Kokkos::WithoutInitializing, "ibm_bvh" ),
+                   2 * n - 1 );
         auto host = Kokkos::create_mirror_view( _nodes );
         buildSubtree( host, boxes, ids, 0, n, 0 );
         Kokkos::deep_copy( _nodes, host );
@@ -116,7 +114,7 @@ class BoundingVolumeHierarchy
     */
     template <class Distance>
     KOKKOS_INLINE_FUNCTION int
-    nearest( const point_type& p, const Distance& distance, Scalar& best ) const
+    nearest( const Point& p, const Distance& distance, Scalar& best ) const
     {
         best = std::numeric_limits<Scalar>::max();
         int result = -1;
@@ -165,18 +163,18 @@ class BoundingVolumeHierarchy
 
     struct Node
     {
-        box_type box;
+        Bounds box;
         int primitive;
         int end; //!< One past the last node in this subtree.
     };
 
   private:
-    using node_view = Kokkos::View<Node*, MemorySpace>;
-    node_view _nodes;
+    using Nodes = Kokkos::View<Node*, MemorySpace>;
+    Nodes _nodes;
 
     template <class HostView>
     static int buildSubtree( const HostView& nodes,
-                             const std::vector<box_type>& boxes,
+                             const std::vector<Bounds>& boxes,
                              std::vector<int>& ids, int first, int last, int i )
     {
         auto& node = nodes( i );
@@ -218,7 +216,6 @@ class BoundingVolumeHierarchy
     }
 };
 
-} // namespace impl
 } // namespace ibm
 } // namespace heliosk
 

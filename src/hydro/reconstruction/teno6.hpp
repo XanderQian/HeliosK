@@ -1,13 +1,3 @@
-#ifndef HELIOSK_HYDRO_RECONSTRUCTION_TENO6_HPP
-#define HELIOSK_HYDRO_RECONSTRUCTION_TENO6_HPP
-
-#include "reconstruction.hpp"
-
-namespace heliosk
-{
-namespace hydro
-{
-
 //---------------------------------------------------------------------------//
 /*!
   \file teno6.hpp
@@ -33,44 +23,32 @@ namespace hydro
   coefficient formulas, so a single one-sided procedure reconstructs both
   face states.
 */
-template <bool Adaptive>
-struct Teno6Family final : Interpolator<Teno6Family<Adaptive>>
+#ifndef HELIOSK_HYDRO_RECONSTRUCTION_TENO6_HPP
+#define HELIOSK_HYDRO_RECONSTRUCTION_TENO6_HPP
+
+#include "hydro/reconstruction/weno6cu.hpp"
+
+namespace heliosk
 {
-    static constexpr int S = 6;
+namespace hydro
+{
+
+template <bool Adaptive>
+struct Teno6Family final : FaceStencil<6>
+{
     static constexpr Scalar eps = 1.0e-30;
 
-    KOKKOS_INLINE_FUNCTION static constexpr int stencilSize_impl() noexcept
+    KOKKOS_INLINE_FUNCTION static void
+    reconstructFace( const Scalar* s_left, const Scalar* s_right,
+                     Scalar& q_left, Scalar& q_right ) noexcept
     {
-        return S;
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr std::array<int, S>
-    offsetsL_impl() noexcept
-    {
-        return { -3, -2, -1, 0, +1, +2 };
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr std::array<int, S>
-    offsetsR_impl() noexcept
-    {
-        return { +2, +1, 0, -1, -2, -3 };
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr int requiredNumGhost_impl() noexcept
-    {
-        return 3;
-    }
-
-    KOKKOS_INLINE_FUNCTION static void impl_face( const Scalar* sL,
-                                                  const Scalar* sR, Scalar& qL,
-                                                  Scalar& qR ) noexcept
-    {
-        qL = side( sL );
-        qR = side( sR );
+        q_left = reconstructSide( s_left );
+        q_right = reconstructSide( s_right );
     }
 
   private:
-    KOKKOS_INLINE_FUNCTION static Scalar side( const Scalar* s ) noexcept
+    KOKKOS_INLINE_FUNCTION static Scalar
+    reconstructSide( const Scalar* s ) noexcept
     {
         constexpr Scalar ct = Adaptive ? 1.0e-5 : 1.0e-7;
         constexpr Scalar d0 = Adaptive ? 0.0855682281039113 : 0.050;
@@ -78,37 +56,8 @@ struct Teno6Family final : Interpolator<Teno6Family<Adaptive>>
         constexpr Scalar d2 = Adaptive ? 0.1727270875843552 : 0.300;
         constexpr Scalar d3 = Adaptive ? 0.3122729124156450 : 0.200;
 
-        Scalar b0, b1, b2;
-        {
-            const Scalar d2nd = s[0] - 2.0 * s[1] + s[2];
-            const Scalar d1st = s[0] - 4.0 * s[1] + 3.0 * s[2];
-            b0 = ( 13.0 / 12.0 ) * d2nd * d2nd + 0.25 * d1st * d1st;
-        }
-        {
-            const Scalar d2nd = s[1] - 2.0 * s[2] + s[3];
-            const Scalar d1st = s[1] - s[3];
-            b1 = ( 13.0 / 12.0 ) * d2nd * d2nd + 0.25 * d1st * d1st;
-        }
-        {
-            const Scalar d2nd = s[2] - 2.0 * s[3] + s[4];
-            const Scalar d1st = 3.0 * s[2] - 4.0 * s[3] + s[4];
-            b2 = ( 13.0 / 12.0 ) * d2nd * d2nd + 0.25 * d1st * d1st;
-        }
-        const Scalar bfull =
-            ( 1.0 / 10080.0 / 12.0 ) *
-            ( 271779.0 * s[0] * s[0] +
-              s[0] * ( -2380800.0 * s[1] + 4086352.0 * s[2] - 3462252.0 * s[3] +
-                       1458762.0 * s[4] - 245620.0 * s[5] ) +
-              s[1] *
-                  ( 5653317.0 * s[1] - 20427884.0 * s[2] + 17905032.0 * s[3] -
-                    7727988.0 * s[4] + 1325006.0 * s[5] ) +
-              s[2] * ( 19510972.0 * s[2] - 35817664.0 * s[3] +
-                       15929912.0 * s[4] - 2792660.0 * s[5] ) +
-              s[3] *
-                  ( 17195652.0 * s[3] - 15880404.0 * s[4] + 2863984.0 * s[5] ) +
-              s[4] * ( 3824847.0 * s[4] - 1429976.0 * s[5] ) +
-              139633.0 * s[5] * s[5] );
-
+        const auto [b0, b1, b2, p0, p1, p2] = QuadraticSubstencils( s );
+        const Scalar bfull = sixPointSmoothness( s );
         const Scalar b3 =
             ( 1.0 / 240.0 ) *
             ( s[2] * ( 2107.0 * s[2] - 9402.0 * s[3] + 7042.0 * s[4] -
@@ -116,12 +65,6 @@ struct Teno6Family final : Interpolator<Teno6Family<Adaptive>>
               s[3] * ( 11003.0 * s[3] - 17246.0 * s[4] + 4642.0 * s[5] ) +
               s[4] * ( 7043.0 * s[4] - 3882.0 * s[5] ) + 547.0 * s[5] * s[5] );
 
-        const Scalar p0 =
-            ( 1.0 / 3.0 ) * s[0] - ( 7.0 / 6.0 ) * s[1] + ( 11.0 / 6.0 ) * s[2];
-        const Scalar p1 =
-            -( 1.0 / 6.0 ) * s[1] + ( 5.0 / 6.0 ) * s[2] + ( 1.0 / 3.0 ) * s[3];
-        const Scalar p2 =
-            ( 1.0 / 3.0 ) * s[2] + ( 5.0 / 6.0 ) * s[3] - ( 1.0 / 6.0 ) * s[4];
         const Scalar p3 = 0.25 * s[2] + ( 13.0 / 12.0 ) * s[3] -
                           ( 5.0 / 12.0 ) * s[4] + ( 1.0 / 12.0 ) * s[5];
 

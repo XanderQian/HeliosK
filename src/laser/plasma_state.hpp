@@ -1,33 +1,24 @@
+//---------------------------------------------------------------------------//
+/*! \file plasma_state.hpp
+    \brief Single-temperature material/propagation states and limited cell
+   reconstruction. */
 #ifndef HELIOSK_LASER_PLASMA_STATE_HPP
 #define HELIOSK_LASER_PLASMA_STATE_HPP
 
 #include "laser/laser_config.hpp"
-#include "multiphase/level_set.hpp"
+#include "math/slope_limiter.hpp"
+#include "mesh/field.hpp"
+#include "multiphase/conservative_level_set.hpp"
 #include "physics/physical_constants.hpp"
 #include <Kokkos_Core.hpp>
 #include <limits>
 #include <mpi.h>
 #include <sstream>
 #include <stdexcept>
-
-/*! \file plasma_state.hpp
-    \brief Single-temperature material/propagation states and limited cell
-   reconstruction. */
 namespace heliosk
 {
 namespace laser
 {
-//! Rank-specialized access kept outside device lambdas for nvcc compatibility.
-template <class View>
-KOKKOS_INLINE_FUNCTION typename View::reference_type
-cellValue( const View& v, int b, int i, int j, int k, int c )
-{
-    if constexpr ( Dim == 3 )
-        return v( b, i, j, k, c );
-    else
-        return v( b, i, j, c );
-}
-
 struct PlasmaState
 {
     Scalar electron_density;
@@ -42,16 +33,16 @@ KOKKOS_INLINE_FUNCTION bool
 admissiblePlasmaState( const Scalar* u, const Scalar* p,
                        const typename Model::Params& eos )
 {
-    const Scalar rho = u[Model::CIdx::rho];
-    const Scalar pressure = p[Model::PIdx::p];
+    const Scalar rho = u[Model::ConservedIndex::rho];
+    const Scalar pressure = p[Model::PrimitiveIndex::p];
     if ( !Kokkos::isfinite( rho ) || rho < 0 || !Kokkos::isfinite( pressure ) )
         return false;
-    if constexpr ( requires { Model::has_level_set; } )
+    if constexpr ( model::ConservativeLevelSet<Model> )
     {
         if ( rho > 0 )
         {
-            const Scalar alpha = p[Model::PIdx::alpha];
-            const Scalar liquid = u[Model::CIdx::liquid_mass];
+            const Scalar alpha = p[Model::PrimitiveIndex::alpha];
+            const Scalar liquid = u[Model::ConservedIndex::liquid_mass];
             return Model::validComposition( u ) &&
                    Model::EOSType::admissiblePressure( alpha, pressure, eos,
                                                        hydro::pressure_min ) &&
@@ -77,26 +68,16 @@ KOKKOS_INLINE_FUNCTION PlasmaState plasmaState( Scalar rho, Scalar pressure,
              c.ionization_Z };
 }
 
-KOKKOS_INLINE_FUNCTION Scalar minmod( Scalar a, Scalar b, Scalar c )
-{
-    if ( a * b <= 0.0 || a * c <= 0.0 )
-        return 0.0;
-    return Kokkos::copysign(
-        Kokkos::fmin( Kokkos::abs( a ),
-                      Kokkos::fmin( Kokkos::abs( b ), Kokkos::abs( c ) ) ),
-        a );
-}
-
 template <class Space>
 struct PlasmaField
 {
-    using view_type = Kokkos::View<Scalar***, Kokkos::LayoutRight, Space>;
-    view_type values;
+    using PlasmaValues = Kokkos::View<Scalar***, Kokkos::LayoutRight, Space>;
+    PlasmaValues values;
     //! Full material electron state for output; ray propagation may be
     //! gas-only.
-    view_type material;
+    PlasmaValues material;
     //! Liquid indicator and negative distance gradient for surface incidence.
-    view_type liquid;
+    PlasmaValues liquid;
     Kokkos::Array<int, 3> extent{ 0, 0, 1 };
     int ng = 0;
 
@@ -108,22 +89,22 @@ struct PlasmaField
 
 //! Hydro ghosts must already have been exchanged, including physical fills.
 template <class Model, class State, class Mesh>
-PlasmaField<typename State::memory_space> buildPlasmaField(
+PlasmaField<typename State::FieldMemory> buildPlasmaField(
     const State& state, const Mesh& mesh, const typename Model::Params& eos,
     const PlasmaConfig& material, const MetalOptics& metal_optics = {} )
 {
-    using space = typename State::memory_space;
-    using exec = typename State::execution_space;
-    PlasmaField<space> p;
+    using PlasmaMemory = typename State::FieldMemory;
+    using ExecutionSpace = typename State::ExecutionSpace;
+    PlasmaField<PlasmaMemory> p;
     p.ng = mesh.haloWidth();
     for ( std::size_t d = 0; d < Dim; ++d )
         p.extent[d] = mesh.blockCells()[d] + 2 * p.ng;
     const int count = p.extent[0] * p.extent[1] * p.extent[2];
-    p.values = typename PlasmaField<space>::view_type(
+    p.values = typename PlasmaField<PlasmaMemory>::PlasmaValues(
         "laser_plasma", mesh.numLocalBlocks(), count, 3 + 2 * Dim );
-    p.material = typename PlasmaField<space>::view_type(
+    p.material = typename PlasmaField<PlasmaMemory>::PlasmaValues(
         "laser_material", mesh.numLocalBlocks(), count, 3 );
-    p.liquid = typename PlasmaField<space>::view_type(
+    p.liquid = typename PlasmaField<PlasmaMemory>::PlasmaValues(
         "laser_liquid", mesh.numLocalBlocks(), count, 1 + Dim );
     Kokkos::deep_copy( p.values, 0.0 );
     Kokkos::deep_copy( p.liquid, 0.0 );
@@ -132,11 +113,11 @@ PlasmaField<typename State::memory_space> buildPlasmaField(
     const auto full = p.material;
     const auto liquid = p.liquid;
     const auto extent = p.extent;
-    Kokkos::View<int, space> invalid( "laser_invalid_plasma" );
+    Kokkos::View<int, PlasmaMemory> invalid( "laser_invalid_plasma" );
     Kokkos::deep_copy( invalid, 0 );
     Kokkos::parallel_for(
         "laser_plasma_state",
-        Kokkos::RangePolicy<exec>( 0, mesh.numLocalBlocks() * count ),
+        Kokkos::RangePolicy<ExecutionSpace>( 0, mesh.numLocalBlocks() * count ),
         KOKKOS_LAMBDA( int q ) {
             // NVCC requires capture before the first if constexpr.
             (void)liquid;
@@ -144,13 +125,14 @@ PlasmaField<typename State::memory_space> buildPlasmaField(
             const int b = q / count, n = q % count;
             const int i = n % extent[0], j = ( n / extent[0] ) % extent[1];
             const int k = n / ( extent[0] * extent[1] );
-            Scalar conserved[Model::CIdx::ncons], prim[Model::PIdx::nprim]{};
-            for ( int c = 0; c < Model::CIdx::ncons; ++c )
-                conserved[c] = cellValue( u, b, i, j, k, c );
-            const Scalar rho = conserved[Model::CIdx::rho];
+            Scalar conserved[Model::ConservedIndex::ncons],
+                prim[Model::PrimitiveIndex::nprim]{};
+            for ( int c = 0; c < Model::ConservedIndex::ncons; ++c )
+                conserved[c] = mesh::component( u, b, i, j, k, c );
+            const Scalar rho = conserved[Model::ConservedIndex::rho];
             if ( rho > 0.0 )
                 Model::consToPrim( conserved, prim, eos );
-            const Scalar pressure = prim[Model::PIdx::p];
+            const Scalar pressure = prim[Model::PrimitiveIndex::p];
             if ( !admissiblePlasmaState<Model>( conserved, prim, eos ) )
             {
                 Kokkos::atomic_add( &invalid(), 1 );
@@ -172,10 +154,11 @@ PlasmaField<typename State::memory_space> buildPlasmaField(
             full( b, n, 0 ) = s.electron_density;
             full( b, n, 1 ) = s.electron_temperature;
             full( b, n, 2 ) = s.effective_charge;
-            if constexpr ( requires { Model::has_level_set; } )
+            if constexpr ( model::ConservativeLevelSet<Model> )
             {
                 liquid( b, n, 0 ) = Kokkos::fmin(
-                    1.0, Kokkos::fmax( 0.0, prim[Model::PIdx::alpha] ) );
+                    1.0,
+                    Kokkos::fmax( 0.0, prim[Model::PrimitiveIndex::alpha] ) );
                 if ( metal_optics.enabled )
                 {
                     // Diffuse liquid tails are not a physical plasma corona.
@@ -214,14 +197,14 @@ PlasmaField<typename State::memory_space> buildPlasmaField(
                     const int i = n % p.extent[0];
                     const int j = ( n / p.extent[0] ) % p.extent[1];
                     const int k = n / ( p.extent[0] * p.extent[1] );
-                    Scalar conserved[Model::CIdx::ncons],
-                        prim[Model::PIdx::nprim]{};
-                    for ( int c = 0; c < Model::CIdx::ncons; ++c )
-                        conserved[c] = cellValue( host, b, i, j, k, c );
-                    const Scalar rho = conserved[Model::CIdx::rho];
+                    Scalar conserved[Model::ConservedIndex::ncons],
+                        prim[Model::PrimitiveIndex::nprim]{};
+                    for ( int c = 0; c < Model::ConservedIndex::ncons; ++c )
+                        conserved[c] = mesh::component( host, b, i, j, k, c );
+                    const Scalar rho = conserved[Model::ConservedIndex::rho];
                     if ( rho > 0.0 )
                         Model::consToPrim( conserved, prim, eos );
-                    const Scalar pressure = prim[Model::PIdx::p];
+                    const Scalar pressure = prim[Model::PrimitiveIndex::p];
                     if ( !admissiblePlasmaState<Model>( conserved, prim, eos ) )
                     {
                         bool owned = true;
@@ -235,9 +218,10 @@ PlasmaField<typename State::memory_space> buildPlasmaField(
                              << " cell=(" << i << ',' << j << ',' << k << ')'
                              << ( owned ? " owned" : " halo" ) << " rho=" << rho
                              << " p=" << pressure
-                             << " E=" << conserved[Model::CIdx::E];
-                        if constexpr ( requires { Model::has_level_set; } )
-                            text << " alpha=" << prim[Model::PIdx::alpha]
+                             << " E=" << conserved[Model::ConservedIndex::E];
+                        if constexpr ( model::ConservativeLevelSet<Model> )
+                            text << " alpha="
+                                 << prim[Model::PrimitiveIndex::alpha]
                                  << " p+p_inf_liquid="
                                  << pressure + eos.liquid.pressure_offset
                                  << " p+p_inf_gas="
@@ -256,10 +240,10 @@ PlasmaField<typename State::memory_space> buildPlasmaField(
             detail );
     }
 
-    const auto dx = mesh.template blockCellSizes<space>();
+    const auto dx = mesh.template blockCellSizes<PlasmaMemory>();
     Kokkos::parallel_for(
         "laser_plasma_slopes",
-        Kokkos::RangePolicy<exec>( 0, mesh.numLocalBlocks() * count ),
+        Kokkos::RangePolicy<ExecutionSpace>( 0, mesh.numLocalBlocks() * count ),
         KOKKOS_LAMBDA( int q ) {
             // NVCC requires capture before the first if constexpr.
             (void)metal_optics;
@@ -270,7 +254,7 @@ PlasmaField<typename State::memory_space> buildPlasmaField(
             const int coord[3] = { n % extent[0], ( n / extent[0] ) % extent[1],
                                    n / ( extent[0] * extent[1] ) };
             const int stride[3] = { 1, extent[0], extent[0] * extent[1] };
-            if constexpr ( requires { Model::has_level_set; } )
+            if constexpr ( model::ConservativeLevelSet<Model> )
                 if ( metal_optics.enabled )
                     for ( std::size_t d = 0; d < Dim; ++d )
                         if ( coord[d] > 0 && coord[d] + 1 < extent[d] )
@@ -293,10 +277,10 @@ PlasmaField<typename State::memory_space> buildPlasmaField(
                         const Scalar left = v( b, n - stride[d], f );
                         const Scalar right = v( b, n + stride[d], f );
                         const Scalar center = v( b, n, f );
-                        slope[d] =
-                            minmod( ( right - left ) / ( 2.0 * dx( b, d ) ),
-                                    2.0 * ( center - left ) / dx( b, d ),
-                                    2.0 * ( right - center ) / dx( b, d ) );
+                        slope[d] = math::minmod(
+                            ( right - left ) / ( 2.0 * dx( b, d ) ),
+                            2.0 * ( center - left ) / dx( b, d ),
+                            2.0 * ( right - center ) / dx( b, d ) );
                     }
                     excursion += 0.5 * Kokkos::abs( slope[d] ) * dx( b, d );
                 }

@@ -21,8 +21,8 @@ namespace checkpoint_test
 //---------------------------------------------------------------------------//
 //! Give all coordinates, components and both boundary planes distinct values.
 template <bool Initialize>
-bool matches( const Mesh& mesh, const State& state, const Cells<1>& pressure,
-              const Faces<1>& velocity )
+bool matches( const Mesh& mesh, const MixtureState& state,
+              const Cells<1>& pressure, const Faces<1>& velocity )
 {
     const auto q = state.view(), p = pressure.view();
     const auto w = faceViews( velocity );
@@ -75,13 +75,13 @@ TEST_CASE( "VOF restart preserves projected fields across MPI decompositions",
     long long stamp =
         std::chrono::steady_clock::now().time_since_epoch().count();
     MPI_Bcast( &stamp, 1, MPI_LONG_LONG_INT, 0, MPI_COMM_WORLD );
-    Input cfg{};
+    DropletInput cfg{};
     cfg.directory = "vof_checkpoint_" + std::to_string( stamp );
     cfg.high = { 2, 2, 3 };
     cfg.cells = { 16, 16, 24 };
     cfg.blocks = { 8, 8, 12 };
     cfg.periodic = { true, false, true };
-    cfg.liquid = { 1000, 1, 0.1, 0.01, 1 };
+    cfg.properties = { 1000, 1, 0.1, 0.01, 1 };
     cfg.end = 1;
     cfg.max_steps = 100;
     Mesh mesh( MPI_COMM_WORLD, cfg.low, cfg.high, cfg.cells, cfg.periodic, 4, 1,
@@ -91,7 +91,7 @@ TEST_CASE( "VOF restart preserves projected fields across MPI decompositions",
     if ( mesh.globalGrid()->localBeginGid() == 0 && !flags.empty() )
         flags.front() = Cabana::Grid::RefineFlag::Refine;
     REQUIRE( mesh.adapt( flags, 0 ) );
-    State state( "q", mesh.localGrid() );
+    MixtureState state( "q", mesh.localGrid() );
     Cells<1> pressure( "pressure", mesh.localGrid() );
     Faces<1> velocity( mesh.localGrid() );
     checkpoint_test::matches<true>( mesh, state, pressure, velocity );
@@ -111,14 +111,14 @@ TEST_CASE( "VOF restart preserves projected fields across MPI decompositions",
     for ( int b = 0; b < single.numLocalBlocks(); ++b )
         REQUIRE( mesh.globalGrid()->globalLeaf( b ) ==
                  single.globalGrid()->localLeaf( b ) );
-    State copy( "copy", single.localGrid() );
+    MixtureState copy( "copy", single.localGrid() );
     Cells<1> p( "p", single.localGrid() );
     Faces<1> w( single.localGrid() );
     checkpoint::transferFields<true>( cfg.restart, single, copy, p, w );
     REQUIRE( checkpoint_test::matches<false>( single, copy, p, w ) );
 
     auto invalid = cfg;
-    invalid.liquid.sigma *= 2;
+    invalid.properties.sigma *= 2;
     REQUIRE_THROWS_AS( checkpoint::restoreMesh( mesh, invalid ),
                        std::invalid_argument );
     invalid = cfg;

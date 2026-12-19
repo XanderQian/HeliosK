@@ -130,11 +130,11 @@ TEST_CASE( "StlSurface loads ASCII/Binary STL, welds vertices, and computes "
         REQUIRE( surf.numUniqueVertices() == 8 );
         REQUIRE( surf.isWatertight() );
 
-        using mem_space = StlSurface<>::memory_space;
+        using FieldMemory = StlSurface<>::FieldMemory;
         // Test exterior face, interior, edge, and vertex Voronoi zones in 3D.
-        Kokkos::View<Scalar* [3], mem_space> pts( "pts", 5 );
-        Kokkos::View<Scalar*, mem_space> phi( "phi", 5 );
-        Kokkos::View<Scalar* [3], mem_space> norms( "norms", 5 );
+        Kokkos::View<Scalar* [3], FieldMemory> pts( "pts", 5 );
+        Kokkos::View<Scalar*, FieldMemory> phi( "phi", 5 );
+        Kokkos::View<Scalar* [3], FieldMemory> norms( "norms", 5 );
         auto hp = Kokkos::create_mirror_view( pts );
         hp( 0, 0 ) = 0.50;
         hp( 0, 1 ) = 0.50;
@@ -172,9 +172,9 @@ TEST_CASE( "StlSurface loads ASCII/Binary STL, welds vertices, and computes "
 
         // Test box intersection: disjoint, crossing face, and strictly
         // enclosed.
-        Kokkos::View<Scalar**, Kokkos::LayoutRight, mem_space> boxes( "boxes",
-                                                                      3, 6 );
-        Kokkos::View<int*, mem_space> hits( "hits", 3 );
+        Kokkos::View<Scalar**, Kokkos::LayoutRight, FieldMemory> boxes( "boxes",
+                                                                        3, 6 );
+        Kokkos::View<int*, FieldMemory> hits( "hits", 3 );
         auto hb = Kokkos::create_mirror_view( boxes );
         // Box 0: disjoint exterior
         hb( 0, 0 ) = 0.0;
@@ -206,9 +206,9 @@ TEST_CASE( "StlSurface loads ASCII/Binary STL, welds vertices, and computes "
         REQUIRE( hh( 2 ) == 1 );
 
         // Test dimension-generic slice/3D SDF query.
-        Kokkos::View<Scalar* [Dim], mem_space> qd( "qd", 2 );
-        Kokkos::View<Scalar*, mem_space> phi_d( "phi_d", 2 );
-        Kokkos::View<Scalar* [Dim], mem_space> norms_d( "norms_d", 2 );
+        Kokkos::View<Scalar* [Dim], FieldMemory> qd( "qd", 2 );
+        Kokkos::View<Scalar*, FieldMemory> phi_d( "phi_d", 2 );
+        Kokkos::View<Scalar* [Dim], FieldMemory> norms_d( "norms_d", 2 );
         auto hqd = Kokkos::create_mirror_view( qd );
         hqd( 0, 0 ) = 0.50;
         hqd( 0, 1 ) = 0.50;
@@ -235,10 +235,10 @@ TEST_CASE( "StlSurface loads ASCII/Binary STL, welds vertices, and computes "
         StlSurface<> open_surf( open_cfg );
         REQUIRE_FALSE( open_surf.isWatertight() );
 
-        using mem_space = StlSurface<>::memory_space;
-        Kokkos::View<Scalar* [3], mem_space> pts( "open_pts", 2 );
-        Kokkos::View<Scalar*, mem_space> phi( "open_phi", 2 );
-        Kokkos::View<Scalar* [3], mem_space> norms( "open_norms", 2 );
+        using FieldMemory = StlSurface<>::FieldMemory;
+        Kokkos::View<Scalar* [3], FieldMemory> pts( "open_pts", 2 );
+        Kokkos::View<Scalar*, FieldMemory> phi( "open_phi", 2 );
+        Kokkos::View<Scalar* [3], FieldMemory> norms( "open_norms", 2 );
         auto hp = Kokkos::create_mirror_view( pts );
         hp( 0, 0 ) = 0.50;
         hp( 0, 1 ) = 0.50;
@@ -310,8 +310,8 @@ TEST_CASE(
 TEST_CASE( "Parity ray counts a shared edge once in either winding",
            "[ibm][stl]" )
 {
-    using heliosk::ibm::impl::ParityRay;
-    using heliosk::ibm::impl::Triangle;
+    using heliosk::ibm::ParityRay;
+    using heliosk::ibm::Triangle;
     const Triangle a{ { 0, 0, 1 }, { 1, 0, 1 }, { 1, 1, 1 } };
     const Triangle b{ { 0, 0, 1 }, { 1, 1, 1 }, { 0, 1, 1 } };
     const ParityRay ray{ { 0.25, 0.375, 0 }, { 0.25, 0.125, 1 }, 2 };
