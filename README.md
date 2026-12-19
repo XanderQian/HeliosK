@@ -6,6 +6,20 @@ adaptive mesh refinement (AMR). Applications include laser heating of plasmas an
 
 [Build and test](docs/guide.md) · [Examples](examples/) · [Gallery](docs/gallery.md) · [Lasers](docs/guide.md#laser-coupling)
 
+<table>
+  <tr valign="top">
+    <td align="center" width="33%">
+      <a href="docs/gallery.md#laser-heating"><img src="assets/laser-droplet-preview.png" alt="Laser rays and power deposited along the illuminated edge of a plasma target"><br>Laser heating</a>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/gallery.md#mach-3-flow-past-a-cylinder"><img src="assets/cylinder-mach3-preview.png" alt="Density across the detached bow shock and wake of a cylinder"><br>Mach 3 bow shock</a>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/gallery.md#kelvinhelmholtz-instability"><img src="assets/kh-preview.png" alt="Density showing two vortices rolling up in the upper shear layer"><br>Kelvin–Helmholtz</a>
+    </td>
+  </tr>
+</table>
+
 ## Quick start
 
 Build the default 3D Euler solver and run the Sod shock tube on two MPI ranks.
