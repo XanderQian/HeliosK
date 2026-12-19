@@ -14,7 +14,7 @@ namespace ibm
 //---------------------------------------------------------------------------//
 /*!
   \file wall_riemann.hpp
-  \brief Closed-form exact 1D solid-wall Riemann solver for ideal gas Euler.
+  \brief Rigid-wall pressure and viscous traction for a stationary solid.
 
   Evaluates the exact interface pressure p* from the local 1D symmetric Riemann
   problem normal to an impermeable rigid wall (unit normal n_wall pointing from
@@ -88,6 +88,53 @@ struct ExactWallRiemann
         flux_out[CIdx::E] = p_star * vn_wall;
     }
 };
+
+//---------------------------------------------------------------------------//
+/*!
+  \brief First-order wall distance for a cut volume with conservative mixing.
+
+  Approximate the fluid portion by a slab of thickness alpha * h_n, with
+  h_n the grid spacing along the normal in the cell metric. A small donor
+  shares a state with its fluid neighbor, so use the centroid of the slab
+  plus one full neighbor. This is exact for an axis-aligned planar wall
+  with one full recipient and stays finite for a vanishing donor volume.
+*/
+template <std::size_t NSD>
+KOKKOS_INLINE_FUNCTION Scalar inverseWallDistance(
+    const Scalar* normal, const Kokkos::Array<Scalar, NSD>& inv_dx,
+    Scalar alpha, bool mixed ) noexcept
+{
+    Scalar metric = 0;
+    for ( std::size_t d = 0; d < NSD; ++d )
+    {
+        const Scalar nd = normal[d] * inv_dx[d];
+        metric += nd * nd;
+    }
+    const Scalar thickness = mixed ? 1 + alpha : alpha;
+    return 2 * Kokkos::sqrt( metric ) / thickness;
+}
+
+//! The wall normal points into the fluid, so viscous traction enters the
+//! volume RHS as -tau.n. A fixed adiabatic wall does no work and passes no
+//! heat.
+template <class ModelType>
+    requires model::IsViscousModel<ModelType>::value
+KOKKOS_INLINE_FUNCTION void
+addWallTraction( const Scalar* primitive, const Scalar* normal,
+                 Scalar inv_distance, const typename ModelType::Params& params,
+                 Scalar* flux ) noexcept
+{
+    // No slip fixes all tangential derivatives at zero on the wall.
+    Scalar gradient[Dim][Dim];
+    for ( std::size_t i = 0; i < Dim; ++i )
+        for ( std::size_t j = 0; j < Dim; ++j )
+            gradient[i][j] =
+                primitive[ModelType::PIdx::u + i] * normal[j] * inv_distance;
+    for ( std::size_t i = 0; i < Dim; ++i )
+        for ( std::size_t j = 0; j < Dim; ++j )
+            flux[ModelType::CIdx::rhou + i] -=
+                ModelType::viscousStress( gradient, j, i, params ) * normal[j];
+}
 
 } // namespace ibm
 } // namespace heliosk

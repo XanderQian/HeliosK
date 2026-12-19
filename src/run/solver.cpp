@@ -493,7 +493,8 @@ Scalar Solver::computeDt( const Scalar cfl ) const
     if ( _params.enabled )
     {
         const Scalar dt_parabolic = ParabolicCFL<ModelType>::computeDt(
-            _state, _mesh, _params, cfl, _cut_mesh.get() );
+            _state, _mesh, _params, cfl, _cut_mesh.get(),
+            _ibm_cfg.mix_threshold );
         const Scalar dt =
             dt_hyperbolic < dt_parabolic ? dt_hyperbolic : dt_parabolic;
         return _laser ? _laser->limitDt( _state, _mesh, _time, dt ) : dt;

@@ -136,8 +136,32 @@ boundary:
 
 The thermal conductivity is `mu * cp / Pr`. Set `prandtl: 0` to disable heat
 conduction. No-slip faces support `noslip_adiabatic` and `noslip_isothermal`.
-The solver applies both acoustic and diffusive time-step limits. Viscous
-fluxes at immersed cut-cell boundaries are unsupported.
+The solver applies both acoustic and diffusive time-step limits.
+
+### Viscous immersed boundaries
+
+Run the [Mach 3 cylinder at Re = 1000](../examples/cylinder_ns_mach3.yaml)
+with a 2D `navier_stokes` build. The cylinder diameter is 1 and the
+freestream density and speed are 1.4 and 3, so the dynamic viscosity is
+`1.4 * 3 / 1000 = 0.0042`. The case follows the initial transient with
+one level of mesh refinement.
+
+In 2D and 3D, combine `ibm.enable: true` and a supported geometry with
+positive shear viscosity to impose a **stationary, adiabatic, no-slip**
+immersed wall. The wall exchanges momentum through pressure and viscous
+stress. Its mass flux, mechanical power and normal heat flux are zero.
+Viscous work and heat conduction across open fluid faces remain active.
+Turning off viscosity restores the Euler slip wall. Moving and isothermal
+wall settings apply only to the outer domain faces.
+
+Wall traction uses a first-order normal velocity gradient. The wall distance
+is estimated from the fluid fraction and normal grid spacing. For a cell
+below `ibm.mix_threshold` with a mixing recipient, the estimate includes
+one full neighboring cell. An isolated small cell retains its own volume
+and can impose a much smaller diffusive time step. This approximation is
+most accurate for a planar wall aligned with the grid. Refine near curved
+walls and check resolution sensitivity before using wall stresses for
+quantitative drag.
 
 ## Positivity in compressible runs
 

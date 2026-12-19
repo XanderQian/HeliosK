@@ -1,0 +1,50 @@
+# Impulsively started flow past a fixed, adiabatic cylinder.
+# D = 1, rho_inf = 1.4, U_inf = 3, mu = 0.0042 give Re_D = 1000.
+case: mach3_flow
+
+mesh:
+  low: [-2.0, -2.0]
+  high: [6.0, 2.0]
+  ncells: [128, 64]
+  periodic: [false, false]
+
+eos:
+  gamma: 1.4
+
+viscosity:
+  enable: true
+  shear: 0.0042
+  bulk: 0.0
+  prandtl: 0.71
+
+boundary:
+  x_lo: fixed_value
+  x_lo_prim: [1.4, 3.0, 0.0, 1.0]
+  x_hi: zero_gradient
+  y_lo: zero_gradient
+  y_hi: zero_gradient
+
+amr:
+  enable: true
+  max_level: 1
+  block_cells: [16, 16]
+  regrid_interval: 10
+
+ibm:
+  enable: true
+  mix_threshold: 0.5
+  extrapolation_order: linear
+  spheres:
+    - center: [0.0, 0.0]
+      radius: 0.5
+
+time:
+  cfl: 0.3
+  max_time: 0.1
+  max_steps: 500
+
+output:
+  dir: output/cylinder_ns_mach3
+  prefix: cyl_ns
+  plot_interval: 50
+  num_groups: 1

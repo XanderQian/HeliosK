@@ -875,15 +875,6 @@ SimulationInput parseNode( const YAML::Node& root )
         }
     }
 
-#ifdef HELIOSK_MODEL_NAVIER_STOKES
-    if ( cfg.eos_params.enabled && cfg.ibm.hasGeometry() )
-    {
-        throw std::runtime_error(
-            "viscous Navier-Stokes fluxes are not yet implemented for "
-            "cut-cell IBM geometries" );
-    }
-#endif
-
     cfg.laser = laser::parseLaserInput( root, cfg.eos_params.gamma );
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
     if ( cfg.ibm.hasGeometry() || cfg.laser.enabled )
