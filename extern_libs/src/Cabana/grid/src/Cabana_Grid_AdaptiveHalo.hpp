@@ -1130,11 +1130,15 @@ class AdaptiveHalo
                             default coarse-to-fine interpolation.
       \param fill_level_bc  Callback (int level) invoked right after interior
                             ghosts at that level are ready.
+      \param interior       Optional owned-only computation, called once
+                            while first-phase messages are pending, or never
+                            if this rank has no such messages.
     */
     template <class AdmissiblePred, class LevelBcFn>
-    void exchangeWithBoundaries( ArrayType& array,
-                                 AdmissiblePred&& is_admissible,
-                                 LevelBcFn&& fill_level_bc ) const
+    void
+    exchangeWithBoundaries( ArrayType& array, AdmissiblePred&& is_admissible,
+                            LevelBcFn&& fill_level_bc,
+                            const std::function<void()>& interior = {} ) const
     {
         // Device-resident execution: the full exchange runs as kernel
         // sequences on the array's own memory space with zero bulk
@@ -1144,7 +1148,7 @@ class AdaptiveHalo
         auto dev_view = array.view();
 
         executePlanDevice( _dev_phase1, _phase1_plan, dev_view, is_admissible,
-                           3100 );
+                           3100, interior );
         fill_level_bc( 0 );
 
         for ( int lvl = 1; lvl <= _max_level; ++lvl )
@@ -1296,8 +1300,8 @@ class AdaptiveHalo
     template <class DeviceViewType, class AdmissiblePred>
     void executePlanDevice( const device_plan_type& dp,
                             const RankExchangePlan& plan, DeviceViewType& u,
-                            AdmissiblePred&& is_admissible,
-                            const int mpi_tag ) const
+                            AdmissiblePred&& is_admissible, const int mpi_tag,
+                            const std::function<void()>& interior = {} ) const
     {
         using exec_space = typename device_memory_space::execution_space;
         constexpr std::size_t NSD = num_space_dim;
@@ -1383,8 +1387,14 @@ class AdaptiveHalo
         }
 
         if ( !reqs.empty() )
+        {
+            // Launch independent work before the host enters MPI progress.
+            // No callback is supplied for the dependent prolongation passes.
+            if ( interior )
+                interior();
             MPI_Waitall( static_cast<int>( reqs.size() ), reqs.data(),
                          MPI_STATUSES_IGNORE );
+        }
 
         // Move received data back to device in the staged case.
         if ( !direct && dp.recv_scalars > 0 )

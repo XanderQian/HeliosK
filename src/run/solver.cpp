@@ -445,14 +445,15 @@ void Solver::validateState( const field_type& state, const char* operation,
     throw hydro::InadmissibleStep( message );
 }
 
-void Solver::prepareGhosts( field_type& u ) const
+void Solver::prepareGhosts( field_type& u,
+                            const std::function<void()>& interior ) const
 {
     // Device-copyable predicate: params held by value so halo pack kernels
     // can invoke it on any execution space.
     const amr::AdmissibleStatePred<ModelType> is_admissible{ _params };
     auto fill_level_bc = [this, &u]( const int level )
     { _boundaries.fillPhysicalBoundaries( _mesh, u, _params, level ); };
-    u.fillGhosts( is_admissible, fill_level_bc );
+    u.fillGhosts( is_admissible, fill_level_bc, interior );
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
     int bad = multiphase::sharp::extendPhaseStates( u, _mesh, _params );
     int global_bad = 0;
@@ -633,9 +634,9 @@ void Solver::evolve( const Scalar t_end, const Scalar cfl,
         else
 #endif
         {
-            prepareGhosts( stage_state );
             if ( _laser && _laser->config().hydro_scheme == "pcm_hlle" )
             {
+                prepareGhosts( stage_state );
                 using robust_wave =
                     riemann::RoeAverage<ModelType, SoundSpeedType>;
                 using robust_flux = riemann::HLLE<ModelType, robust_wave>;
@@ -643,8 +644,32 @@ void Solver::evolve( const Scalar t_end, const Scalar cfl,
                     rhs_out, stage_state, _face_flux, _mesh, _params, step_dt );
             }
             else
+            {
+                // The regular Euler stencil reads only owned cells on the
+                // interior. Material extension and IBM ghosts have additional
+                // dependencies and retain their established ordering.
+                auto remaining = equation::FaceRegion::All;
+#if !defined( HELIOSK_MODEL_TWO_PHASE ) &&                                     \
+    !defined( HELIOSK_MODEL_SHARP_INTERFACE )
+                if constexpr ( !Kokkos::SpaceAccessibility<
+                                   Kokkos::HostSpace, MemorySpace>::accessible )
+                    prepareGhosts(
+                        stage_state,
+                        [&]
+                        {
+                            equation::computeEulerFlux<
+                                ModelType, ReconstructorType, RiemannType>(
+                                _face_flux, stage_state, _params,
+                                equation::FaceRegion::Interior );
+                            remaining = equation::FaceRegion::Boundary;
+                        } );
+                else
+#endif
+                    prepareGhosts( stage_state );
                 equation::computeRHS<ModelType, ReconstructorType, RiemannType>(
-                    rhs_out, stage_state, _face_flux, _mesh, _params, step_dt );
+                    rhs_out, stage_state, _face_flux, _mesh, _params, step_dt,
+                    remaining );
+            }
         }
         validateState( stage_state, "forward Euler", ++stage_number, &rhs_out,
                        step_dt );

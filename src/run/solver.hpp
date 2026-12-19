@@ -1,6 +1,7 @@
 #ifndef HELIOSK_RUN_SOLVER_HPP
 #define HELIOSK_RUN_SOLVER_HPP
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -95,7 +96,8 @@ class Solver
     PositivityCounts positivityCounts() const;
 
     //! Synchronize sibling/cross-rank ghosts and physical boundaries on u.
-    void prepareGhosts( field_type& u ) const;
+    void prepareGhosts( field_type& u,
+                        const std::function<void()>& interior = {} ) const;
 
     //! Prepare ghosts and extrapolate solid-wall ghost layers for RHS.
     void prepareStateForRhs( field_type& u ) const;

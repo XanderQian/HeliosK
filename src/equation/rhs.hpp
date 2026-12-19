@@ -30,7 +30,7 @@ template <class ModelType, class ReconstructorType, class RiemannType,
 void computeRHS( CellFieldType& rhs, const CellFieldType& state,
                  FaceFlux<CellFieldType, NumExtra>& face_flux,
                  const MeshType& mesh, const typename ModelType::Params& params,
-                 Scalar dt = 0 )
+                 Scalar dt = 0, FaceRegion remaining = FaceRegion::All )
 {
     static_assert( model::UsesEulerFlux<ModelType>::value,
                    "computeRHS: no RHS implementation for ModelType" );
@@ -58,7 +58,7 @@ void computeRHS( CellFieldType& rhs, const CellFieldType& state,
         }
         else
             computeEulerFlux<ModelType, ReconstructorType, RiemannType>(
-                face_flux, state, params );
+                face_flux, state, params, remaining );
 
         // Diffusive fluxes share the hyperbolic face storage and must therefore
         // be computed before coarse-fine flux synchronization. That makes the

@@ -1,6 +1,7 @@
 #ifndef HELIOSK_FIELD_FIELD_HPP
 #define HELIOSK_FIELD_FIELD_HPP
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -126,12 +127,13 @@ class Field
     //! Multi-resolution ghost synchronization interleaved with per-level
     //! physical boundary fills and prolongation slope admissibility check.
     template <class AdmissiblePred, class LevelBcFn>
-    void fillGhosts( AdmissiblePred&& is_admissible, LevelBcFn&& fill_level_bc )
+    void fillGhosts( AdmissiblePred&& is_admissible, LevelBcFn&& fill_level_bc,
+                     const std::function<void()>& interior = {} )
     {
         ensureHalo();
         _halo->exchangeWithBoundaries(
             *_array, std::forward<AdmissiblePred>( is_admissible ),
-            std::forward<LevelBcFn>( fill_level_bc ) );
+            std::forward<LevelBcFn>( fill_level_bc ), interior );
     }
 
   private:

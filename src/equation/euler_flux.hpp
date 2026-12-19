@@ -2,6 +2,7 @@
 #define HELIOSK_EQUATION_EULER_FLUX_HPP
 
 #include <stdexcept>
+#include <utility>
 
 #include <Cabana_Grid.hpp>
 #include <Kokkos_Core.hpp>
@@ -50,6 +51,17 @@ struct EulerFace
     typename Model::Params params;
     Counts counts;
 
+    // Resolve the offsets at compile time so device code never indexes
+    // std::array and the shared stencil can stay in registers.
+    template <std::size_t... S>
+    static constexpr auto stencil( std::index_sequence<S...> )
+    {
+        constexpr int g = Reconstruction::requiredNumGhost();
+        return Kokkos::Array<int, 2 * sizeof...( S )>{
+            ( g + Reconstruction::offsetsL()[S] )...,
+            ( g + Reconstruction::offsetsR()[S] )... };
+    }
+
     KOKKOS_INLINE_FUNCTION void operator()( int b, int i, int j,
                                             int k = 0 ) const
     {
@@ -57,8 +69,7 @@ struct EulerFace
         constexpr int nprim = Model::nprim();
         constexpr int radius = Reconstruction::requiredNumGhost();
         constexpr int size = Reconstruction::stencilSize();
-        constexpr auto left = Reconstruction::offsetsL();
-        constexpr auto right = Reconstruction::offsetsR();
+        constexpr auto offsets = stencil( std::make_index_sequence<size>{} );
         Scalar primitive[2 * radius][nprim];
         for ( int s = 0; s < 2 * radius; ++s )
         {
@@ -76,8 +87,8 @@ struct EulerFace
             Scalar sl[size], sr[size];
             for ( int s = 0; s < size; ++s )
             {
-                sl[s] = primitive[radius + left[s]][c];
-                sr[s] = primitive[radius + right[s]][c];
+                sl[s] = primitive[offsets[s]][c];
+                sr[s] = primitive[offsets[size + s]][c];
             }
             Reconstruction::reconstructFace( sl, sr, pl[c], pr[c] );
         }
