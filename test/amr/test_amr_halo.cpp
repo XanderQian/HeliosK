@@ -47,8 +47,13 @@ TEST_CASE( "AdaptiveMesh Halo reproduces smooth linear profiles across 3 "
     std::array<bool, Dim> periodic{};
     periodic.fill( true );
 
+    using Order = Cabana::Grid::AdaptiveBlockOrder;
+    auto order = Order::Morton;
+    SECTION( "Morton partitions" ) {}
+    SECTION( "Hilbert partitions" ) { order = Order::Hilbert; }
     Mesh<Scalar, Dim> mesh( MPI_COMM_WORLD, low, high, ncells, periodic, ng, 2,
-                            block_hint );
+                            block_hint, Mesh<Scalar, Dim>::defaultRefineDim(),
+                            order );
 
     // Refine center blocks twice -> levels 0, 1, 2.
     for ( int pass = 0; pass < 2; ++pass )

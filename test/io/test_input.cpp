@@ -150,6 +150,12 @@ time:
   max_time: 0.1
 )" );
     REQUIRE_FALSE( def_cfg.amr.enabled );
+    using Order = Cabana::Grid::AdaptiveBlockOrder;
+    REQUIRE( def_cfg.amr.order == Order::Morton );
+    REQUIRE_THROWS_AS(
+        parseInputString(
+            "case: sod\ntime: {max_time: 0.1}\namr: {order: invalid}\n" ),
+        std::invalid_argument );
 
     const std::string amr_yaml = ( heliosk::Dim == 3 ) ? R"(
 case: sod
@@ -163,6 +169,7 @@ time:
   max_time: 0.1
 amr:
   enable: true
+  order: hilbert
   max_level: 2
   block_cells: [16, 1, 1]
   regrid_interval: 4
@@ -182,6 +189,7 @@ time:
   max_time: 0.1
 amr:
   enable: true
+  order: hilbert
   max_level: 2
   block_cells: [16, 1]
   regrid_interval: 4
@@ -191,6 +199,7 @@ amr:
 )";
     const auto amr_cfg = parseInputString( amr_yaml );
     REQUIRE( amr_cfg.amr.enabled );
+    REQUIRE( amr_cfg.amr.order == Order::Hilbert );
     REQUIRE( amr_cfg.amr.max_level == 2 );
     REQUIRE( amr_cfg.amr.block_cells[0] == 16 );
     REQUIRE( amr_cfg.amr.regrid_interval == 4 );
