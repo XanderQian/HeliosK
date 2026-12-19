@@ -1,20 +1,3 @@
-#ifndef HELIOSK_MODEL_EULER_MODEL_HPP
-#define HELIOSK_MODEL_EULER_MODEL_HPP
-
-#include <string>
-#include <type_traits>
-#include <vector>
-
-#include <Kokkos_Core.hpp>
-
-#include "model.hpp"
-#include "types.hpp"
-
-namespace heliosk
-{
-namespace model
-{
-
 //---------------------------------------------------------------------------//
 /*!
   \file euler_model.hpp
@@ -25,13 +8,26 @@ namespace model
   P = (rho, u, p). The equation of state supplies the thermal relation
   between rho e, rho and p.
 
-  \tparam Gas  Equation of state type. Must provide static device functions
-               internalEnergy( rho, p, params ) -> rho e and
-               pressure( rho, rhoe, params ) -> p, plus a trivially copyable
-               Params type.
+  \tparam Gas  Single-phase equation of state.
 */
-template <class Gas>
-class EulerModel : public Model<EulerModel<Gas>, typename Gas::Params>
+#ifndef HELIOSK_MODEL_EULER_MODEL_HPP
+#define HELIOSK_MODEL_EULER_MODEL_HPP
+
+#include <string>
+#include <vector>
+
+#include <Kokkos_Core.hpp>
+
+#include "math/precision.hpp"
+#include "model/conservation_laws.hpp"
+
+namespace heliosk
+{
+namespace model
+{
+
+template <eos::EquationOfState Gas>
+class EulerModel
 {
   public:
     using EOSType = Gas;
@@ -43,7 +39,7 @@ class EulerModel : public Model<EulerModel<Gas>, typename Gas::Params>
 
     //! Primitive component indices. Velocities form the contiguous block
     //! [u, u+Dim).
-    struct PIdx
+    struct PrimitiveIndex
     {
         enum
         {
@@ -56,7 +52,7 @@ class EulerModel : public Model<EulerModel<Gas>, typename Gas::Params>
 
     //! Conservative component indices. Momenta form the contiguous block
     //! [rhou, rhou+Dim).
-    struct CIdx
+    struct ConservedIndex
     {
         enum
         {
@@ -85,19 +81,19 @@ class EulerModel : public Model<EulerModel<Gas>, typename Gas::Params>
             return { "rho", "rhou", "rhov", "rhow", "E" };
     }
 
-    KOKKOS_INLINE_FUNCTION static constexpr int ncons_impl() noexcept
+    KOKKOS_INLINE_FUNCTION static constexpr int ncons() noexcept
     {
-        return CIdx::ncons;
+        return ConservedIndex::ncons;
     }
 
-    KOKKOS_INLINE_FUNCTION static constexpr int nprim_impl() noexcept
+    KOKKOS_INLINE_FUNCTION static constexpr int nprim() noexcept
     {
-        return PIdx::nprim;
+        return PrimitiveIndex::nprim;
     }
 
     KOKKOS_INLINE_FUNCTION static Scalar getDensity( const Scalar* P ) noexcept
     {
-        return P[PIdx::rho];
+        return P[PrimitiveIndex::rho];
     }
 
     //! Number of mass-like conservative components, each advected with the
@@ -109,89 +105,81 @@ class EulerModel : public Model<EulerModel<Gas>, typename Gas::Params>
     KOKKOS_INLINE_FUNCTION static constexpr Kokkos::Array<int, 1>
     massIndices() noexcept
     {
-        return { static_cast<int>( CIdx::rho ) };
+        return { static_cast<int>( ConservedIndex::rho ) };
     }
 
     //-----------------------------------------------------------------------//
     // U = (rho, rho u, E), E = rho e + rho |u|^2 / 2.
     // The EOS supplies rho e from density and pressure.
     KOKKOS_INLINE_FUNCTION static void
-    primToCons_impl( const Scalar* P, Scalar* C, const Params& params ) noexcept
+    primToCons( const Scalar* P, Scalar* C, const Params& params ) noexcept
     {
-        const Scalar rho = P[PIdx::rho];
-        C[CIdx::rho] = rho;
+        const Scalar rho = P[PrimitiveIndex::rho];
+        C[ConservedIndex::rho] = rho;
         Scalar kinetic = 0.0;
         for ( std::size_t d = 0; d < Dim; ++d )
         {
-            const Scalar u = P[PIdx::u + d];
-            C[CIdx::rhou + d] = rho * u;
+            const Scalar u = P[PrimitiveIndex::u + d];
+            C[ConservedIndex::rhou + d] = rho * u;
             kinetic += 0.5 * rho * u * u;
         }
-        C[CIdx::E] = Gas::internalEnergy( rho, P[PIdx::p], params ) + kinetic;
+        C[ConservedIndex::E] =
+            Gas::internalEnergy( rho, P[PrimitiveIndex::p], params ) + kinetic;
     }
 
     //-----------------------------------------------------------------------//
     // u = (rho u)/rho, rho e = E - |rho u|^2/(2 rho).
     // Pressure follows from the thermal energy, not total energy.
     KOKKOS_INLINE_FUNCTION static void
-    consToPrim_impl( const Scalar* C, Scalar* P, const Params& params ) noexcept
+    consToPrim( const Scalar* C, Scalar* P, const Params& params ) noexcept
     {
-        const Scalar rho = C[CIdx::rho];
-        P[PIdx::rho] = rho;
+        const Scalar rho = C[ConservedIndex::rho];
+        P[PrimitiveIndex::rho] = rho;
         Scalar kinetic = 0.0;
         for ( std::size_t d = 0; d < Dim; ++d )
         {
-            const Scalar u = C[CIdx::rhou + d] / rho;
-            P[PIdx::u + d] = u;
+            const Scalar u = C[ConservedIndex::rhou + d] / rho;
+            P[PrimitiveIndex::u + d] = u;
             kinetic += 0.5 * rho * u * u;
         }
-        P[PIdx::p] = Gas::pressure( rho, C[CIdx::E] - kinetic, params );
+        P[PrimitiveIndex::p] =
+            Gas::pressure( rho, C[ConservedIndex::E] - kinetic, params );
     }
 
     //-----------------------------------------------------------------------//
     // F_n = (rho u_n, rho u_n u + p n, (E + p) u_n).
     // Pressure transports momentum normally and does work at rate p u_n.
     KOKKOS_INLINE_FUNCTION static void
-    fluxFromPrim_impl( const Scalar* P, int dir, Scalar* F,
-                       const Params& params ) noexcept
+    fluxFromPrim( const Scalar* P, int dir, Scalar* F,
+                  const Params& params ) noexcept
     {
-        const Scalar rho = P[PIdx::rho];
-        const Scalar p = P[PIdx::p];
-        const Scalar un = P[PIdx::u + dir];
+        const Scalar rho = P[PrimitiveIndex::rho];
+        const Scalar p = P[PrimitiveIndex::p];
+        const Scalar un = P[PrimitiveIndex::u + dir];
         Scalar kinetic = 0.0;
-        F[CIdx::rho] = rho * un;
+        F[ConservedIndex::rho] = rho * un;
         for ( std::size_t d = 0; d < Dim; ++d )
         {
-            const Scalar u = P[PIdx::u + d];
+            const Scalar u = P[PrimitiveIndex::u + d];
             kinetic += 0.5 * rho * u * u;
-            F[CIdx::rhou + d] =
-                rho * un * u + ( d == (std::size_t)dir ? p : 0.0 );
+            F[ConservedIndex::rhou + d] =
+                rho * un * u +
+                ( d == static_cast<std::size_t>( dir ) ? p : 0.0 );
         }
-        F[CIdx::E] =
+        F[ConservedIndex::E] =
             ( Gas::internalEnergy( rho, p, params ) + kinetic + p ) * un;
     }
 
     //-----------------------------------------------------------------------//
     // F_n(U) = F_n(P(U)); p = p(rho, E - rho |u|^2/2).
     KOKKOS_INLINE_FUNCTION static void
-    fluxFromCons_impl( const Scalar* C, int dir, Scalar* F,
-                       const Params& params ) noexcept
+    fluxFromCons( const Scalar* C, int dir, Scalar* F,
+                  const Params& params ) noexcept
     {
-        Scalar P[PIdx::nprim];
-        consToPrim_impl( C, P, params );
-        fluxFromPrim_impl( P, dir, F, params );
+        Scalar P[PrimitiveIndex::nprim];
+        consToPrim( C, P, params );
+        fluxFromPrim( P, dir, F, params );
     }
-};
-
-//! Euler model trait.
-template <class>
-struct IsEulerModel : std::false_type
-{
-};
-
-template <class E>
-struct IsEulerModel<EulerModel<E>> : std::true_type
-{
 };
 
 } // namespace model

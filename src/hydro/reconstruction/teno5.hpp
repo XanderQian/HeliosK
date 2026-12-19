@@ -1,14 +1,3 @@
-#ifndef HELIOSK_HYDRO_RECONSTRUCTION_TENO5_HPP
-#define HELIOSK_HYDRO_RECONSTRUCTION_TENO5_HPP
-
-#include "reconstruction.hpp"
-#include "weno5.hpp"
-
-namespace heliosk
-{
-namespace hydro
-{
-
 //---------------------------------------------------------------------------//
 /*!
   \file teno5.hpp
@@ -37,49 +26,37 @@ namespace hydro
   The mirrored right stencil reuses identical coefficient formulas, so a
   single one-sided procedure reconstructs both face states.
 */
+#ifndef HELIOSK_HYDRO_RECONSTRUCTION_TENO5_HPP
+#define HELIOSK_HYDRO_RECONSTRUCTION_TENO5_HPP
+
+#include "hydro/reconstruction/face_stencil.hpp"
+#include "hydro/reconstruction/weno5.hpp"
+
+namespace heliosk
+{
+namespace hydro
+{
 
 //---------------------------------------------------------------------------//
 //! Fifth-order TENO reconstruction with classical optimal weights.
-struct Teno5 final : Interpolator<Teno5>
+struct Teno5 final : FaceStencil<5>
 {
-    static constexpr int S = 5;
     static constexpr Scalar eps = 1.0e-12;
     static constexpr Scalar ct = 1.0e-5;
 
-    KOKKOS_INLINE_FUNCTION static constexpr int stencilSize_impl() noexcept
+    KOKKOS_INLINE_FUNCTION static void
+    reconstructFace( const Scalar* s_left, const Scalar* s_right,
+                     Scalar& q_left, Scalar& q_right ) noexcept
     {
-        return S;
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr std::array<int, S>
-    offsetsL_impl() noexcept
-    {
-        return { -3, -2, -1, 0, +1 };
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr std::array<int, S>
-    offsetsR_impl() noexcept
-    {
-        return { +2, +1, 0, -1, -2 };
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr int requiredNumGhost_impl() noexcept
-    {
-        return 3;
-    }
-
-    KOKKOS_INLINE_FUNCTION static void impl_face( const Scalar* sL,
-                                                  const Scalar* sR, Scalar& qL,
-                                                  Scalar& qR ) noexcept
-    {
-        qL = side( sL );
-        qR = side( sR );
+        q_left = reconstructSide( s_left );
+        q_right = reconstructSide( s_right );
     }
 
   private:
-    KOKKOS_INLINE_FUNCTION static Scalar side( const Scalar* s ) noexcept
+    KOKKOS_INLINE_FUNCTION static Scalar
+    reconstructSide( const Scalar* s ) noexcept
     {
-        const detail::Weno5Analysis w = detail::weno5_analysis( s );
+        const QuadraticSubstencils w( s );
 
         const Scalar tau = Kokkos::abs( w.b2 - w.b0 );
 
@@ -120,50 +97,28 @@ struct Teno5 final : Interpolator<Teno5>
   weights d = {0.05, 0.55, 0.40}.
 */
 template <bool Adaptive>
-struct Teno5Family final : Interpolator<Teno5Family<Adaptive>>
+struct Teno5Family final : FaceStencil<5>
 {
-    static constexpr int S = 5;
     static constexpr Scalar eps = 1.0e-30;
     static constexpr Scalar ct = 1.0e-5;
 
-    KOKKOS_INLINE_FUNCTION static constexpr int stencilSize_impl() noexcept
+    KOKKOS_INLINE_FUNCTION static void
+    reconstructFace( const Scalar* s_left, const Scalar* s_right,
+                     Scalar& q_left, Scalar& q_right ) noexcept
     {
-        return S;
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr std::array<int, S>
-    offsetsL_impl() noexcept
-    {
-        return { -3, -2, -1, 0, +1 };
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr std::array<int, S>
-    offsetsR_impl() noexcept
-    {
-        return { +2, +1, 0, -1, -2 };
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr int requiredNumGhost_impl() noexcept
-    {
-        return 3;
-    }
-
-    KOKKOS_INLINE_FUNCTION static void impl_face( const Scalar* sL,
-                                                  const Scalar* sR, Scalar& qL,
-                                                  Scalar& qR ) noexcept
-    {
-        qL = side( sL );
-        qR = side( sR );
+        q_left = reconstructSide( s_left );
+        q_right = reconstructSide( s_right );
     }
 
   private:
-    KOKKOS_INLINE_FUNCTION static Scalar side( const Scalar* s ) noexcept
+    KOKKOS_INLINE_FUNCTION static Scalar
+    reconstructSide( const Scalar* s ) noexcept
     {
         constexpr Scalar d0 = Adaptive ? 0.1235341937 : 0.05;
         constexpr Scalar d1 = Adaptive ? 0.5065006634 : 0.55;
         constexpr Scalar d2 = Adaptive ? 0.3699651429 : 0.40;
 
-        const detail::Weno5Analysis w = detail::weno5_analysis( s );
+        const QuadraticSubstencils w( s );
 
         const Scalar tau = Kokkos::abs( w.b0 - w.b2 );
 

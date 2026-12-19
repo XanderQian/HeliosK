@@ -1,17 +1,7 @@
-#ifndef HELIOSK_HYDRO_RECONSTRUCTION_WENO3_HPP
-#define HELIOSK_HYDRO_RECONSTRUCTION_WENO3_HPP
-
-#include "reconstruction.hpp"
-
-namespace heliosk
-{
-namespace hydro
-{
-
 //---------------------------------------------------------------------------//
 /*!
   \file weno3.hpp
-  \brief Third-order WENO reconstruction: Weno3Z and the Weno3Extra variants.
+  \brief Third-order WENO reconstruction with two linear substencils.
 
   All variants share the three-point stencil, the two two-point substencil
   polynomials, and the quadratic smoothness indicators
@@ -36,181 +26,98 @@ namespace hydro
   The mirrored right stencil reuses identical coefficient formulas, so a
   single one-sided procedure reconstructs both face states.
 */
+#ifndef HELIOSK_HYDRO_RECONSTRUCTION_WENO3_HPP
+#define HELIOSK_HYDRO_RECONSTRUCTION_WENO3_HPP
 
-namespace detail
+#include "hydro/reconstruction/face_stencil.hpp"
+
+namespace heliosk
+{
+namespace hydro
 {
 
-//! Two-point substencil analysis shared by all third-order WENO variants.
-struct Weno3Analysis
+enum class Weno3Weights
 {
-    Scalar b0, b1;
-    Scalar p0, p1;
+    JiangShu,
+    Z,
+    LinearZ,
+    N,
+    FP
 };
 
-KOKKOS_INLINE_FUNCTION static Weno3Analysis
-weno3_analysis( const Scalar* s ) noexcept
+//! Three-point WENO reconstruction with a compile-time choice of weights.
+template <Weno3Weights Weights>
+struct Weno3 final : FaceStencil<3>
 {
-    Weno3Analysis w;
-    w.b0 = ( s[0] - s[1] ) * ( s[0] - s[1] );
-    w.b1 = ( s[1] - s[2] ) * ( s[1] - s[2] );
-    w.p0 = -0.5 * s[0] + 1.5 * s[1];
-    w.p1 = 0.5 * s[1] + 0.5 * s[2];
-    return w;
-}
+    static constexpr Scalar eps = Weights == Weno3Weights::Z ? 1.0e-6 : 1.0e-30;
 
-} // namespace detail
-
-//---------------------------------------------------------------------------//
-//! Third-order WENO-Z reconstruction.
-struct Weno3Z final : Interpolator<Weno3Z>
-{
-    static constexpr int S = 3;
-    static constexpr Scalar eps = 1.0e-6;
-
-    KOKKOS_INLINE_FUNCTION static constexpr int stencilSize_impl() noexcept
+    KOKKOS_INLINE_FUNCTION static void
+    reconstructFace( const Scalar* s_left, const Scalar* s_right,
+                     Scalar& q_left, Scalar& q_right ) noexcept
     {
-        return S;
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr std::array<int, S>
-    offsetsL_impl() noexcept
-    {
-        return { -2, -1, 0 };
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr std::array<int, S>
-    offsetsR_impl() noexcept
-    {
-        return { +1, 0, -1 };
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr int requiredNumGhost_impl() noexcept
-    {
-        return 2;
-    }
-
-    KOKKOS_INLINE_FUNCTION static void impl_face( const Scalar* sL,
-                                                  const Scalar* sR, Scalar& qL,
-                                                  Scalar& qR ) noexcept
-    {
-        qL = side( sL );
-        qR = side( sR );
+        q_left = reconstructSide( s_left );
+        q_right = reconstructSide( s_right );
     }
 
   private:
-    KOKKOS_INLINE_FUNCTION static Scalar side( const Scalar* s ) noexcept
+    KOKKOS_INLINE_FUNCTION static Scalar
+    reconstructSide( const Scalar* s ) noexcept
     {
-        const detail::Weno3Analysis w = detail::weno3_analysis( s );
-
-        const Scalar tau = Kokkos::abs( w.b0 - w.b1 );
-
-        const Scalar z0 = tau / ( eps + w.b0 );
-        const Scalar z1 = tau / ( eps + w.b1 );
-        const Scalar a0 = ( 1.0 / 3.0 ) * ( 1.0 + z0 * z0 );
-        const Scalar a1 = ( 2.0 / 3.0 ) * ( 1.0 + z1 * z1 );
-        const Scalar inv_sum = 1.0 / ( a0 + a1 );
-
-        return inv_sum * ( a0 * w.p0 + a1 * w.p1 );
-    }
-};
-
-//---------------------------------------------------------------------------//
-/*!
-  \brief Third-order WENO extra variants, selected by the Variant parameter.
-
-  Variant 0 = classical Jiang-Shu weights (Weno3JS),
-  Variant 1 = Z-type weights with unsquared tau ratio,
-  Variant 2 = N-type weights with the whole-stencil indicator (Weno3N),
-  Variant 3 = FP-type weights with the reciprocal penalty term (Weno3FP).
-*/
-template <int Variant>
-struct Weno3Extra final : Interpolator<Weno3Extra<Variant>>
-{
-    static constexpr int S = 3;
-    static constexpr Scalar eps = 1.0e-30;
-
-    KOKKOS_INLINE_FUNCTION static constexpr int stencilSize_impl() noexcept
-    {
-        return S;
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr std::array<int, S>
-    offsetsL_impl() noexcept
-    {
-        return { -2, -1, 0 };
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr std::array<int, S>
-    offsetsR_impl() noexcept
-    {
-        return { +1, 0, -1 };
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr int requiredNumGhost_impl() noexcept
-    {
-        return 2;
-    }
-
-    KOKKOS_INLINE_FUNCTION static void impl_face( const Scalar* sL,
-                                                  const Scalar* sR, Scalar& qL,
-                                                  Scalar& qR ) noexcept
-    {
-        qL = side( sL );
-        qR = side( sR );
-    }
-
-  private:
-    KOKKOS_INLINE_FUNCTION static Scalar side( const Scalar* s ) noexcept
-    {
-        const detail::Weno3Analysis w = detail::weno3_analysis( s );
-
+        const Scalar b0 = ( s[0] - s[1] ) * ( s[0] - s[1] );
+        const Scalar b1 = ( s[1] - s[2] ) * ( s[1] - s[2] );
+        const Scalar p0 = -0.5 * s[0] + 1.5 * s[1];
+        const Scalar p1 = 0.5 * s[1] + 0.5 * s[2];
         Scalar a0 = 1.0 / 3.0;
         Scalar a1 = 2.0 / 3.0;
-
-        if constexpr ( Variant == 0 )
+        if constexpr ( Weights == Weno3Weights::JiangShu )
         {
-            a0 *= 1.0 / ( w.b0 * w.b0 + eps );
-            a1 *= 1.0 / ( w.b1 * w.b1 + eps );
+            a0 *= 1.0 / ( b0 * b0 + eps );
+            a1 *= 1.0 / ( b1 * b1 + eps );
         }
-        else if constexpr ( Variant == 1 )
+        else if constexpr ( Weights == Weno3Weights::Z )
         {
-            const Scalar tau = Kokkos::abs( w.b0 - w.b1 );
-            a0 *= 1.0 + tau / ( w.b0 + eps );
-            a1 *= 1.0 + tau / ( w.b1 + eps );
+            const Scalar tau = Kokkos::abs( b0 - b1 );
+            const Scalar z0 = tau / ( eps + b0 );
+            const Scalar z1 = tau / ( eps + b1 );
+            a0 *= 1.0 + z0 * z0;
+            a1 *= 1.0 + z1 * z1;
         }
-        else if constexpr ( Variant == 2 )
+        else if constexpr ( Weights == Weno3Weights::LinearZ )
         {
-            const Scalar d2nd = s[0] - 2.0 * s[1] + s[2];
-            const Scalar d1st = s[0] - s[2];
-            const Scalar bs =
-                ( 13.0 / 12.0 ) * d2nd * d2nd + 0.25 * d1st * d1st;
-            const Scalar tau = Kokkos::abs( 0.5 * ( w.b0 + w.b1 ) - bs );
-            a0 *= 1.0 + tau / ( w.b0 + eps );
-            a1 *= 1.0 + tau / ( w.b1 + eps );
+            const Scalar tau = Kokkos::abs( b0 - b1 );
+            a0 *= 1.0 + tau / ( b0 + eps );
+            a1 *= 1.0 + tau / ( b1 + eps );
         }
         else
         {
+            constexpr Scalar coeff =
+                Weights == Weno3Weights::N ? 13.0 / 12.0 : 1.0 / 12.0;
             const Scalar d2nd = s[0] - 2.0 * s[1] + s[2];
             const Scalar d1st = s[0] - s[2];
-            const Scalar bs = ( 1.0 / 12.0 ) * d2nd * d2nd + 0.25 * d1st * d1st;
-            const Scalar tau = Kokkos::abs( 0.5 * ( w.b0 + w.b1 ) - bs );
-            a0 *= 1.0 + ( tau + eps ) / ( w.b0 + eps ) +
-                  ( w.b0 + eps ) / ( tau + eps );
-            a1 *= 1.0 + ( tau + eps ) / ( w.b1 + eps ) +
-                  ( w.b1 + eps ) / ( tau + eps );
+            const Scalar bs = coeff * d2nd * d2nd + 0.25 * d1st * d1st;
+            const Scalar tau = Kokkos::abs( 0.5 * ( b0 + b1 ) - bs );
+            if constexpr ( Weights == Weno3Weights::N )
+            {
+                a0 *= 1.0 + tau / ( b0 + eps );
+                a1 *= 1.0 + tau / ( b1 + eps );
+            }
+            else
+            {
+                a0 *= 1.0 + ( tau + eps ) / ( b0 + eps ) +
+                      ( b0 + eps ) / ( tau + eps );
+                a1 *= 1.0 + ( tau + eps ) / ( b1 + eps ) +
+                      ( b1 + eps ) / ( tau + eps );
+            }
         }
-
         const Scalar inv_sum = 1.0 / ( a0 + a1 );
-        return inv_sum * ( a0 * w.p0 + a1 * w.p1 );
+        return inv_sum * ( a0 * p0 + a1 * p1 );
     }
 };
 
-//! Classical Jiang-Shu third-order WENO.
-using Weno3JS = Weno3Extra<0>;
-//! N-type third-order WENO with the whole-stencil smoothness indicator.
-using Weno3N = Weno3Extra<2>;
-//! FP-type third-order WENO with the reciprocal penalty term.
-using Weno3FP = Weno3Extra<3>;
+using Weno3JS = Weno3<Weno3Weights::JiangShu>;
+using Weno3Z = Weno3<Weno3Weights::Z>;
+using Weno3N = Weno3<Weno3Weights::N>;
+using Weno3FP = Weno3<Weno3Weights::FP>;
 
 } // namespace hydro
 } // namespace heliosk

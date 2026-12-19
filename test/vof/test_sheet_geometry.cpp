@@ -24,7 +24,7 @@ namespace vof
 namespace sheet_test
 {
 using Point = std::array<Scalar, 3>;
-constexpr Liquid liquid{ 7000, 0.7, 0, 0, 0 };
+constexpr PhaseProperties properties{ 7000, 0.7, 0, 0, 0 };
 
 //---------------------------------------------------------------------------//
 inline GeometryConfig criteria()
@@ -51,7 +51,7 @@ inline Scalar slab( Scalar x, Scalar h, Scalar center, Scalar thickness )
 
 //---------------------------------------------------------------------------//
 template <class F>
-void cells( const Mesh& mesh, State& state, F&& visit )
+void cells( const Mesh& mesh, MixtureState& state, F&& visit )
 {
     const auto q = state.view();
     const auto low = mesh.blockLowCorners();
@@ -96,7 +96,7 @@ void normalSpeed( const Mesh& mesh, Faces<1>& velocity, int axis, F&& speed )
 }
 
 //---------------------------------------------------------------------------//
-inline Scalar liquidVolume( const Mesh& mesh, State& state )
+inline Scalar liquidVolume( const Mesh& mesh, MixtureState& state )
 {
     Scalar volume = 0;
     cells( mesh, state, [&]( const Point&, Scalar dx, Scalar c )
@@ -120,7 +120,7 @@ int sectionCount( const std::vector<SheetSection>& sections, Predicate match )
 //---------------------------------------------------------------------------//
 //! Optional snapshots for amr_figures.py. Adaptation leaves time fixed at zero.
 inline void saveGeometry( const char* variable, const Mesh& mesh,
-                          const State& state, const GeometryConfig& cfg,
+                          const MixtureState& state, const GeometryConfig& cfg,
                           int step )
 {
     const auto grid = mesh.globalGrid();
@@ -155,7 +155,7 @@ TEST_CASE( "A thin sheet and its swollen outer rim have distinct AMR targets",
     using namespace sheet_test;
     Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 48, 48, 24 }, { 48, 48, 24 },
                { true, false, false }, 4, 2, { 8, 8, 8 } );
-    State state( "sheet_with_rim", mesh.localGrid() );
+    MixtureState state( "sheet_with_rim", mesh.localGrid() );
     Kokkos::deep_copy( state.view(), 0. );
     // A circular rim runs along x. The flat part joins it on the low-y side.
     cells( mesh, state,
@@ -197,12 +197,12 @@ TEST_CASE( "A periodic cylindrical ligament is distinct from a spherical drop",
                { true, false, false }, 4, 2, { 8, 8, 8 } );
     auto cfg = criteria();
     cfg.neck_cells = 16;
-    State state( "cylinder_or_sphere", mesh.localGrid() );
+    MixtureState state( "cylinder_or_sphere", mesh.localGrid() );
     InitialCondition initial;
     initial.center = { 24, 16, 16 };
     initial.waves = 1;
     initial.radius = 3;
-    initialize( state, mesh, liquid, initial );
+    initialize( state, mesh, properties, initial );
     const auto filament = measureGeometry( mesh, state, cfg );
     const int ligament = sectionCount(
         filament,
@@ -219,17 +219,18 @@ TEST_CASE( "A periodic cylindrical ligament is distinct from a spherical drop",
 
     // The two equally occupied columns straddle the y = 16 cell face.
     initial.radius = 0.8;
-    initialize( state, mesh, liquid, initial );
+    initialize( state, mesh, properties, initial );
     const auto unresolved = measureGeometry( mesh, state, cfg );
     REQUIRE( sectionCount( unresolved,
-                           []( const SheetSection& s ) {
+                           []( const SheetSection& s )
+                           {
                                return s.kind == GeometryKind::Ligament &&
                                       s.target == 2;
                            } ) == 2 * 48 );
 
     initial.waves = 0;
     initial.radius = 8;
-    initialize( state, mesh, liquid, initial );
+    initialize( state, mesh, properties, initial );
     const auto sphere = measureGeometry( mesh, state, cfg );
     REQUIRE( sectionCount( sphere, neck ) == 0 );
     auto core = []( const SheetSection& s )
@@ -256,7 +257,7 @@ TEST_CASE( "Only a ligament neck reaches levels four and five",
     Mesh mesh( MPI_COMM_WORLD, { -16.5 * um, -4 * um, -4 * um },
                { 15.5 * um, 4 * um, 4 * um }, { 64, 16, 16 },
                { true, false, false }, 4, 5, { 8, 8, 8 } );
-    State state( "ligament_neck", mesh.localGrid() );
+    MixtureState state( "ligament_neck", mesh.localGrid() );
     Kokkos::deep_copy( state.view(), 0. );
     // A one-micron waist joins two square shoulders of side three microns.
     // The aligned root cell faces preserve this width under phase transfer.
@@ -272,17 +273,16 @@ TEST_CASE( "Only a ligament neck reaches levels four and five",
     auto cfg = criteria();
     cfg.structure_level = 1;
     const auto ordinary = measureGeometry( mesh, state, cfg );
-    REQUIRE( sectionCount( ordinary,
-                           []( const SheetSection& s ) {
-                               return s.kind == GeometryKind::Neck ||
-                                      s.target > 1;
-                           } ) == 0 );
+    REQUIRE( sectionCount(
+                 ordinary, []( const SheetSection& s )
+                 { return s.kind == GeometryKind::Neck || s.target > 1; } ) ==
+             0 );
 
     for ( int target : { 4, 5 } )
     {
         CAPTURE( target );
         cfg.neck_cells = target == 4 ? 24 : 48;
-        REQUIRE( regrid( mesh, state, liquid, 1, cfg ) );
+        REQUIRE( regrid( mesh, state, properties, 1, cfg ) );
         const auto grid = mesh.globalGrid();
         REQUIRE( grid->checkBalanceInvariant() );
         REQUIRE( liquidVolume( mesh, state ) ==
@@ -300,7 +300,8 @@ TEST_CASE( "Only a ligament neck reaches levels four and five",
             } );
         REQUIRE( refined > 0 );
         REQUIRE( sectionCount( sections,
-                               []( const SheetSection& s ) {
+                               []( const SheetSection& s )
+                               {
                                    return s.kind != GeometryKind::Neck &&
                                           s.target > 1;
                                } ) == 0 );
@@ -328,7 +329,8 @@ TEST_CASE( "Only a ligament neck reaches levels four and five",
     }
     // Both axial shoulders are present, but a subcell trace between them
     // cannot certify a physical neck or trigger the highest levels.
-    const auto trace = []( Scalar x, Scalar y ) {
+    const auto trace = []( Scalar x, Scalar y )
+    {
         return std::abs( y ) > 0.5 ? 0. : std::abs( x ) > 1.5 ? 3. : 0.25;
     };
     REQUIRE( sheet::classify( 0.25, 1, trace, true ) != GeometryKind::Neck );
@@ -351,7 +353,7 @@ TEST_CASE( "Separate sheets preserve their volumes across a coarse-fine "
             flags[b] = Flag::Refine;
     }
     REQUIRE( mesh.adapt( flags, 0 ) );
-    State state( "separate_sheets", mesh.localGrid() );
+    MixtureState state( "separate_sheets", mesh.localGrid() );
     Kokkos::deep_copy( state.view(), 0. );
     // One layer crosses y = 8 where the normal cell size doubles. A wide
     // gas gap separates it from the second layer on the same projections.
@@ -371,7 +373,8 @@ TEST_CASE( "Separate sheets preserve their volumes across a coarse-fine "
     // A coarse sheet overlaid by a finer footprint keeps its own spacing
     // for the resolution test. Its contribution to area uses that footprint.
     REQUIRE( sectionCount( sections,
-                           []( const SheetSection& s ) {
+                           []( const SheetSection& s )
+                           {
                                return s.center[1] > 16 && s.dx == 0.5 &&
                                       s.level == 0;
                            } ) == 16 * 48 );
@@ -412,7 +415,7 @@ TEST_CASE(
     Mesh mesh( MPI_COMM_WORLD, { -80 * um, -56 * um, -8 * um },
                { 80 * um, 56 * um, 8 * um }, { 160, 112, 16 },
                { false, false, false }, 4, 2, { 8, 8, 8 } );
-    State state( "disk", mesh.localGrid() );
+    MixtureState state( "disk", mesh.localGrid() );
     Kokkos::deep_copy( state.view(), 0. );
     // Prescribe the three shapes only once. Every new child must come
     // from geometric transfer of the original coarse-grid liquid.
@@ -434,7 +437,7 @@ TEST_CASE(
     cfg.film_cells = 4;
     cfg.rim_cells = 10;
     const Scalar volume = liquidVolume( mesh, state );
-    REQUIRE( regrid( mesh, state, liquid, 6, cfg ) );
+    REQUIRE( regrid( mesh, state, properties, 6, cfg ) );
     REQUIRE( mesh.globalGrid()->checkBalanceInvariant() );
     REQUIRE( liquidVolume( mesh, state ) ==
              Catch::Approx( volume ).epsilon( 1.e-11 ) );
@@ -472,7 +475,7 @@ TEST_CASE( "A subcell film crossing the normal periodic seam is a single layer",
     using namespace sheet_test;
     Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 16, 16, 16 }, { 16, 16, 16 },
                { true, true, true }, 4, 2, { 8, 8, 8 } );
-    State state( "periodic_film", mesh.localGrid() );
+    MixtureState state( "periodic_film", mesh.localGrid() );
     Kokkos::deep_copy( state.view(), 0. );
     cells( mesh, state, []( const Point& x, Scalar dx, Scalar& c )
            { c = slab( std::remainder( x[0], 16. ), dx, 0, 0.04 ); } );
@@ -493,7 +496,8 @@ TEST_CASE( "A subcell film crossing the normal periodic seam is a single layer",
     cfg.predictive = true;
     const auto prediction = measureGeometry( mesh, state, cfg, &velocity, 1 );
     REQUIRE( sectionCount( prediction,
-                           []( const SheetSection& s ) {
+                           []( const SheetSection& s )
+                           {
                                return std::abs( s.predicted_thickness - 0.02 ) <
                                       1.e-12;
                            } ) == 16 * 16 );
@@ -582,19 +586,19 @@ TEST_CASE( "A thinning sheet receives its forecast before either surface moves",
     cfg.film_level = 2;
     cfg.film_cells = 4;
     cfg.predictive = true;
-    State state( "thinning_film", mesh.localGrid() );
+    MixtureState state( "thinning_film", mesh.localGrid() );
     Kokkos::deep_copy( state.view(), 0. );
     cells( mesh, state, []( const Point& p, Scalar dx, Scalar& c )
            { c = slab( p[2], dx, 8, 4.5 ); } );
     const Scalar volume = liquidVolume( mesh, state );
     Faces<1> velocity( mesh.localGrid() );
     normalSpeed( mesh, velocity, cfg.axis, []( Scalar ) { return 12.; } );
-    REQUIRE_FALSE( regrid( mesh, state, liquid, 1, cfg, &velocity, 1 ) );
+    REQUIRE_FALSE( regrid( mesh, state, properties, 1, cfg, &velocity, 1 ) );
     normalSpeed( mesh, velocity, cfg.axis,
                  []( Scalar z ) { return 12 - 0.75 * ( z - 8 ); } );
-    REQUIRE_FALSE( regrid( mesh, state, liquid, 1, cfg, &velocity, 0 ) );
+    REQUIRE_FALSE( regrid( mesh, state, properties, 1, cfg, &velocity, 0 ) );
     cfg.predictive = false;
-    REQUIRE_FALSE( regrid( mesh, state, liquid, 1, cfg, &velocity, 1 ) );
+    REQUIRE_FALSE( regrid( mesh, state, properties, 1, cfg, &velocity, 1 ) );
     cfg.predictive = true;
     const auto sections = measureGeometry( mesh, state, cfg, &velocity, 1 );
     REQUIRE( sectionCount( sections,
@@ -608,12 +612,12 @@ TEST_CASE( "A thinning sheet receives its forecast before either surface moves",
     // With opposite strains the two signed half-layer rates cancel.
     normalSpeed( mesh, velocity, cfg.axis,
                  []( Scalar z ) { return 0.75 * std::abs( z - 8 ); } );
-    REQUIRE_FALSE( regrid( mesh, state, liquid, 1, cfg, &velocity, 1 ) );
+    REQUIRE_FALSE( regrid( mesh, state, properties, 1, cfg, &velocity, 1 ) );
     normalSpeed( mesh, velocity, cfg.axis,
                  []( Scalar z ) { return -0.75 * ( z - 8 ); } );
     // Refining twice requires carrying the forecast across the first
     // repartition. The remapped thickness alone would not request L2.
-    REQUIRE( regrid( mesh, state, liquid, 1, cfg, &velocity, 1 ) );
+    REQUIRE( regrid( mesh, state, properties, 1, cfg, &velocity, 1 ) );
     REQUIRE( mesh.globalGrid()->checkBalanceInvariant() );
     REQUIRE( liquidVolume( mesh, state ) ==
              Catch::Approx( volume ).epsilon( 1.e-12 ) );
@@ -639,7 +643,7 @@ TEST_CASE( "A localized L5 waist reaches L7 without raising the entire strand",
     region.center = { 0, 0, 0 };
     region.radius = 0.5;
     refineInitial( mesh, region, 0, cfg );
-    State state( "localized_neck", mesh.localGrid() );
+    MixtureState state( "localized_neck", mesh.localGrid() );
     Kokkos::deep_copy( state.view(), 0. );
     cells( mesh, state,
            []( const Point& p, Scalar, Scalar& c )
@@ -663,25 +667,26 @@ TEST_CASE( "A localized L5 waist reaches L7 without raising the entire strand",
     cfg.predictive = true;
     const auto coarse = measureGeometry( mesh, state, cfg );
     REQUIRE( sectionCount( coarse,
-                           []( const SheetSection& s ) {
+                           []( const SheetSection& s )
+                           {
                                return s.kind == GeometryKind::Neck &&
                                       s.level == 5 && s.target == 7;
                            } ) > 0 );
-    REQUIRE( regrid( mesh, state, liquid, 1, cfg ) );
+    REQUIRE( regrid( mesh, state, properties, 1, cfg ) );
     REQUIRE( mesh.globalGrid()->checkBalanceInvariant() );
     REQUIRE( liquidVolume( mesh, state ) ==
              Catch::Approx( volume ).epsilon( 1.e-12 ) );
     const auto refined = measureGeometry( mesh, state, cfg );
     REQUIRE( sectionCount( refined,
-                           []( const SheetSection& s ) {
+                           []( const SheetSection& s )
+                           {
                                return s.kind == GeometryKind::Neck &&
                                       s.level == 7 && s.target == 7;
                            } ) > 0 );
-    REQUIRE( sectionCount( refined,
-                           []( const SheetSection& s ) {
-                               return std::abs( s.center[0] ) > 0.3 &&
-                                      s.level < 7;
-                           } ) > 0 );
+    REQUIRE( sectionCount(
+                 refined, []( const SheetSection& s )
+                 { return std::abs( s.center[0] ) > 0.3 && s.level < 7; } ) >
+             0 );
 }
 
 //---------------------------------------------------------------------------//
@@ -695,21 +700,20 @@ TEST_CASE(
     auto cfg = criteria();
     cfg.film_cells = 3;
     cfg.pre_refine_thickness = 4;
-    State state( "intact_film", mesh.localGrid() );
+    MixtureState state( "intact_film", mesh.localGrid() );
     Kokkos::deep_copy( state.view(), 0. );
     cells( mesh, state, []( const Point& p, Scalar dx, Scalar& c )
            { c = slab( p[2], dx, 8, 3.75 ); } );
     const Scalar volume = liquidVolume( mesh, state );
-    REQUIRE( regrid( mesh, state, liquid, 1, cfg ) );
+    REQUIRE( regrid( mesh, state, properties, 1, cfg ) );
     REQUIRE( mesh.globalGrid()->checkBalanceInvariant() );
     REQUIRE( liquidVolume( mesh, state ) ==
              Catch::Approx( volume ).epsilon( 1.e-12 ) );
     const auto layers = measureGeometry( mesh, state, cfg );
-    REQUIRE( sectionCount( layers,
-                           []( const SheetSection& s ) {
-                               return s.level == 2 &&
-                                      s.kind == GeometryKind::Film;
-                           } ) == 64 * 64 );
+    REQUIRE( sectionCount(
+                 layers, []( const SheetSection& s )
+                 { return s.level == 2 && s.kind == GeometryKind::Film; } ) ==
+             64 * 64 );
 }
 
 //---------------------------------------------------------------------------//
@@ -719,7 +723,7 @@ TEST_CASE( "Geometry AMR follows a moving sheet and releases obsolete levels",
     using namespace sheet_test;
     Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 24, 24, 48 }, { 24, 24, 48 },
                { true, true, false }, 4, 1, { 8, 8, 8 } );
-    State state( "moving_sheet", mesh.localGrid() );
+    MixtureState state( "moving_sheet", mesh.localGrid() );
     const auto cfg = criteria();
     const int roots = mesh.numGlobalBlocks();
     // Prescribe a fresh exact sheet at each position. The subsequent
@@ -733,13 +737,13 @@ TEST_CASE( "Geometry AMR follows a moving sheet and releases obsolete levels",
     auto move = [&]( Scalar z, Scalar thickness )
     {
         place( z, thickness );
-        REQUIRE( regrid( mesh, state, liquid, 2, cfg ) );
+        REQUIRE( regrid( mesh, state, properties, 2, cfg ) );
         REQUIRE( mesh.globalGrid()->checkBalanceInvariant() );
         REQUIRE( liquidVolume( mesh, state ) ==
                  Catch::Approx( 24 * 24 * thickness ).epsilon( 1.e-12 ) );
     };
-    const Mesh::block_id_type lower{ 0, { 1, 1, 1 } };
-    const Mesh::block_id_type upper{ 0, { 1, 1, 4 } };
+    const Mesh::BlockId lower{ 0, { 1, 1, 1 } };
+    const Mesh::BlockId upper{ 0, { 1, 1, 4 } };
     move( 12, 2.5 );
     REQUIRE( mesh.globalGrid()->findLeafGid( lower ) < 0 );
     REQUIRE( mesh.globalGrid()->findLeafGid( upper ) >= 0 );
@@ -753,7 +757,8 @@ TEST_CASE( "Geometry AMR follows a moving sheet and releases obsolete levels",
     const auto sections = measureGeometry( mesh, state, cfg );
     const int retained =
         sectionCount( sections,
-                      []( const SheetSection& s ) {
+                      []( const SheetSection& s )
+                      {
                           return s.kind == GeometryKind::Film && s.level == 1 &&
                                  s.target == 1;
                       } );
@@ -764,7 +769,7 @@ TEST_CASE( "Geometry AMR follows a moving sheet and releases obsolete levels",
     // Default geometry settings must leave legacy interface AMR active.
     GeometryConfig disabled;
     REQUIRE_FALSE( disabled.enabled );
-    REQUIRE( regrid( mesh, state, liquid, 2, disabled ) );
+    REQUIRE( regrid( mesh, state, properties, 2, disabled ) );
     REQUIRE( mesh.numGlobalBlocks() > roots );
 }
 

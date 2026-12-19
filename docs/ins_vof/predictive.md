@@ -1,6 +1,6 @@
 # 锡滴预测式加密、检查点续算与薄膜拓扑
 
-[三维输入](../../examples/tin_predictive_3d.yaml) · [求解器](../../src/run/ins_vof.cpp) · [检查点格式](../../src/io/vof_checkpoint.hpp) · [几何判据](geometry_amr.md) · [孔与桥的判据](sheet_topology.md)
+[三维输入](../../examples/tin_predictive_3d.yaml) · [求解器](../../src/solver/incompressible_vof.cpp) · [检查点格式](../../src/io/vof_checkpoint.hpp) · [几何判据](geometry_amr.md) · [孔与桥的判据](sheet_topology.md)
 
 本阶段检查重启前后是否保持相同的输运状态、局部加密是否提前响应变薄趋势，以及如何从轴向投影中排除可疑破孔。整滴短程试算和上一轮 8 µs 复核是两组不同的数据。旧算例没有保存投影后的全部面速度，不能从 Silo 精确重启。
 

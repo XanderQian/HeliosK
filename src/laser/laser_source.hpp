@@ -9,7 +9,7 @@
 #ifndef HELIOSK_LASER_LASER_SOURCE_HPP
 #define HELIOSK_LASER_LASER_SOURCE_HPP
 
-#include "types.hpp"
+#include "math/precision.hpp"
 #include <array>
 #include <cstdint>
 #include <string>

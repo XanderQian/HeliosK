@@ -1,13 +1,3 @@
-#ifndef HELIOSK_HYDRO_RECONSTRUCTION_WENO9_HPP
-#define HELIOSK_HYDRO_RECONSTRUCTION_WENO9_HPP
-
-#include "reconstruction.hpp"
-
-namespace heliosk
-{
-namespace hydro
-{
-
 //---------------------------------------------------------------------------//
 /*!
   \file weno9.hpp
@@ -23,43 +13,31 @@ namespace hydro
   The mirrored right stencil reuses identical coefficient formulas, so a
   single one-sided procedure reconstructs both face states.
 */
-struct Weno9JS final : Interpolator<Weno9JS>
+#ifndef HELIOSK_HYDRO_RECONSTRUCTION_WENO9_HPP
+#define HELIOSK_HYDRO_RECONSTRUCTION_WENO9_HPP
+
+#include "hydro/reconstruction/face_stencil.hpp"
+
+namespace heliosk
 {
-    static constexpr int S = 9;
+namespace hydro
+{
+
+struct Weno9JS final : FaceStencil<9>
+{
     static constexpr Scalar eps = 1.0e-30;
 
-    KOKKOS_INLINE_FUNCTION static constexpr int stencilSize_impl() noexcept
+    KOKKOS_INLINE_FUNCTION static void
+    reconstructFace( const Scalar* s_left, const Scalar* s_right,
+                     Scalar& q_left, Scalar& q_right ) noexcept
     {
-        return S;
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr std::array<int, S>
-    offsetsL_impl() noexcept
-    {
-        return { -5, -4, -3, -2, -1, 0, +1, +2, +3 };
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr std::array<int, S>
-    offsetsR_impl() noexcept
-    {
-        return { +4, +3, +2, +1, 0, -1, -2, -3, -4 };
-    }
-
-    KOKKOS_INLINE_FUNCTION static constexpr int requiredNumGhost_impl() noexcept
-    {
-        return 5;
-    }
-
-    KOKKOS_INLINE_FUNCTION static void impl_face( const Scalar* sL,
-                                                  const Scalar* sR, Scalar& qL,
-                                                  Scalar& qR ) noexcept
-    {
-        qL = side( sL );
-        qR = side( sR );
+        q_left = reconstructSide( s_left );
+        q_right = reconstructSide( s_right );
     }
 
   private:
-    KOKKOS_INLINE_FUNCTION static Scalar side( const Scalar* s ) noexcept
+    KOKKOS_INLINE_FUNCTION static Scalar
+    reconstructSide( const Scalar* s ) noexcept
     {
         const Scalar b0 =
             s[0] * ( 22658.0 * s[0] - 208501.0 * s[1] + 364863.0 * s[2] -

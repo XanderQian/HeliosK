@@ -1,15 +1,3 @@
-#ifndef HELIOSK_IBM_MARCHING_TETRAHEDRA_HPP
-#define HELIOSK_IBM_MARCHING_TETRAHEDRA_HPP
-
-#include <Kokkos_Core.hpp>
-
-#include "types.hpp"
-
-namespace heliosk
-{
-namespace ibm
-{
-
 //---------------------------------------------------------------------------//
 /*!
   \file marching_tetrahedra.hpp
@@ -21,9 +9,17 @@ namespace ibm
   cells and MPI blocks. Zero lookup tables and zero dynamic memory allocation
   ensure full GPU friendliness.
 */
-namespace impl
-{
+#ifndef HELIOSK_IBM_MARCHING_TETRAHEDRA_HPP
+#define HELIOSK_IBM_MARCHING_TETRAHEDRA_HPP
 
+#include <Kokkos_Core.hpp>
+
+#include "math/precision.hpp"
+
+namespace heliosk
+{
+namespace ibm
+{
 KOKKOS_INLINE_FUNCTION Scalar perturbZeroPhi( const Scalar phi,
                                               const Scalar eps ) noexcept
 {
@@ -236,8 +232,6 @@ KOKKOS_INLINE_FUNCTION void clipTetrahedron( const Scalar p[4][3],
     }
 }
 
-} // namespace impl
-
 //---------------------------------------------------------------------------//
 //! Clip a 3D hexahedral cell using Kuhn-Freudenthal 6-tetrahedra splitting.
 //! Corner ordering: corner[(iz << 2) | (iy << 1) | ix] for ix,iy,iz in {0,1}.
@@ -254,7 +248,7 @@ KOKKOS_INLINE_FUNCTION void clipCell3D( const Scalar phi_raw[8],
     int npos = 0;
     for ( int c = 0; c < 8; ++c )
     {
-        phi[c] = impl::perturbZeroPhi( phi_raw[c], eps );
+        phi[c] = perturbZeroPhi( phi_raw[c], eps );
         if ( phi[c] > Scalar( 0.0 ) )
             ++npos;
     }
@@ -285,15 +279,15 @@ KOKKOS_INLINE_FUNCTION void clipCell3D( const Scalar phi_raw[8],
     }
 
     // Low faces (d = 0, 1, 2) using identical Kuhn diagonals.
-    beta_low[0] = Scalar( 0.5 ) *
-                  ( impl::triangleFluidFraction( phi[0], phi[2], phi[6] ) +
-                    impl::triangleFluidFraction( phi[0], phi[6], phi[4] ) );
-    beta_low[1] = Scalar( 0.5 ) *
-                  ( impl::triangleFluidFraction( phi[0], phi[4], phi[5] ) +
-                    impl::triangleFluidFraction( phi[0], phi[5], phi[1] ) );
-    beta_low[2] = Scalar( 0.5 ) *
-                  ( impl::triangleFluidFraction( phi[0], phi[1], phi[3] ) +
-                    impl::triangleFluidFraction( phi[0], phi[3], phi[2] ) );
+    beta_low[0] =
+        Scalar( 0.5 ) * ( triangleFluidFraction( phi[0], phi[2], phi[6] ) +
+                          triangleFluidFraction( phi[0], phi[6], phi[4] ) );
+    beta_low[1] =
+        Scalar( 0.5 ) * ( triangleFluidFraction( phi[0], phi[4], phi[5] ) +
+                          triangleFluidFraction( phi[0], phi[5], phi[1] ) );
+    beta_low[2] =
+        Scalar( 0.5 ) * ( triangleFluidFraction( phi[0], phi[1], phi[3] ) +
+                          triangleFluidFraction( phi[0], phi[3], phi[2] ) );
 
     constexpr Scalar coords[8][3] = {
         { Scalar( 0.0 ), Scalar( 0.0 ), Scalar( 0.0 ) },
@@ -325,8 +319,8 @@ KOKKOS_INLINE_FUNCTION void clipCell3D( const Scalar phi_raw[8],
             tp[v][1] = coords[cid][1];
             tp[v][2] = coords[cid][2];
         }
-        impl::clipTetrahedron( tp, tf, dx, dy, dz, vf_accum, area_accum, wnx,
-                               wny, wnz );
+        clipTetrahedron( tp, tf, dx, dy, dz, vf_accum, area_accum, wnx, wny,
+                         wnz );
     }
 
     alpha = vf_accum / Scalar( 6.0 );
@@ -378,20 +372,20 @@ KOKKOS_INLINE_FUNCTION void clipLowFaces3D( const Scalar phi_raw[8],
                                             Scalar beta_low[3] ) noexcept
 {
     const Scalar eps = Scalar( 1.0e-14 ) * min_dx;
-    const Scalar p0 = impl::perturbZeroPhi( phi_raw[0], eps );
-    const Scalar p1 = impl::perturbZeroPhi( phi_raw[1], eps );
-    const Scalar p2 = impl::perturbZeroPhi( phi_raw[2], eps );
-    const Scalar p3 = impl::perturbZeroPhi( phi_raw[3], eps );
-    const Scalar p4 = impl::perturbZeroPhi( phi_raw[4], eps );
-    const Scalar p5 = impl::perturbZeroPhi( phi_raw[5], eps );
-    const Scalar p6 = impl::perturbZeroPhi( phi_raw[6], eps );
+    const Scalar p0 = perturbZeroPhi( phi_raw[0], eps );
+    const Scalar p1 = perturbZeroPhi( phi_raw[1], eps );
+    const Scalar p2 = perturbZeroPhi( phi_raw[2], eps );
+    const Scalar p3 = perturbZeroPhi( phi_raw[3], eps );
+    const Scalar p4 = perturbZeroPhi( phi_raw[4], eps );
+    const Scalar p5 = perturbZeroPhi( phi_raw[5], eps );
+    const Scalar p6 = perturbZeroPhi( phi_raw[6], eps );
 
-    beta_low[0] = Scalar( 0.5 ) * ( impl::triangleFluidFraction( p0, p2, p6 ) +
-                                    impl::triangleFluidFraction( p0, p6, p4 ) );
-    beta_low[1] = Scalar( 0.5 ) * ( impl::triangleFluidFraction( p0, p4, p5 ) +
-                                    impl::triangleFluidFraction( p0, p5, p1 ) );
-    beta_low[2] = Scalar( 0.5 ) * ( impl::triangleFluidFraction( p0, p1, p3 ) +
-                                    impl::triangleFluidFraction( p0, p3, p2 ) );
+    beta_low[0] = Scalar( 0.5 ) * ( triangleFluidFraction( p0, p2, p6 ) +
+                                    triangleFluidFraction( p0, p6, p4 ) );
+    beta_low[1] = Scalar( 0.5 ) * ( triangleFluidFraction( p0, p4, p5 ) +
+                                    triangleFluidFraction( p0, p5, p1 ) );
+    beta_low[2] = Scalar( 0.5 ) * ( triangleFluidFraction( p0, p1, p3 ) +
+                                    triangleFluidFraction( p0, p3, p2 ) );
 }
 
 //---------------------------------------------------------------------------//
@@ -408,7 +402,7 @@ KOKKOS_INLINE_FUNCTION void clipCell2D( const Scalar phi_raw[4],
     int npos = 0;
     for ( int c = 0; c < 4; ++c )
     {
-        phi[c] = impl::perturbZeroPhi( phi_raw[c], eps );
+        phi[c] = perturbZeroPhi( phi_raw[c], eps );
         if ( phi[c] > Scalar( 0.0 ) )
             ++npos;
     }
@@ -434,12 +428,11 @@ KOKKOS_INLINE_FUNCTION void clipCell2D( const Scalar phi_raw[4],
         return;
     }
 
-    beta_low[0] = impl::segmentFluidFraction( phi[0], phi[2] );
-    beta_low[1] = impl::segmentFluidFraction( phi[0], phi[1] );
+    beta_low[0] = segmentFluidFraction( phi[0], phi[2] );
+    beta_low[1] = segmentFluidFraction( phi[0], phi[1] );
 
-    alpha = Scalar( 0.5 ) *
-            ( impl::triangleFluidFraction( phi[0], phi[1], phi[3] ) +
-              impl::triangleFluidFraction( phi[0], phi[3], phi[2] ) );
+    alpha = Scalar( 0.5 ) * ( triangleFluidFraction( phi[0], phi[1], phi[3] ) +
+                              triangleFluidFraction( phi[0], phi[3], phi[2] ) );
 
     constexpr Scalar coords[4][2] = { { Scalar( 0.0 ), Scalar( 0.0 ) },
                                       { Scalar( 1.0 ), Scalar( 0.0 ) },
@@ -542,11 +535,11 @@ KOKKOS_INLINE_FUNCTION void clipLowFaces2D( const Scalar phi_raw[4],
                                             Scalar beta_low[2] ) noexcept
 {
     const Scalar eps = Scalar( 1.0e-14 ) * min_dx;
-    const Scalar p0 = impl::perturbZeroPhi( phi_raw[0], eps );
-    const Scalar p1 = impl::perturbZeroPhi( phi_raw[1], eps );
-    const Scalar p2 = impl::perturbZeroPhi( phi_raw[2], eps );
-    beta_low[0] = impl::segmentFluidFraction( p0, p2 );
-    beta_low[1] = impl::segmentFluidFraction( p0, p1 );
+    const Scalar p0 = perturbZeroPhi( phi_raw[0], eps );
+    const Scalar p1 = perturbZeroPhi( phi_raw[1], eps );
+    const Scalar p2 = perturbZeroPhi( phi_raw[2], eps );
+    beta_low[0] = segmentFluidFraction( p0, p2 );
+    beta_low[1] = segmentFluidFraction( p0, p1 );
 }
 
 } // namespace ibm

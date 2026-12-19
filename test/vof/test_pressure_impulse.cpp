@@ -7,7 +7,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "laser/pressure_impulse.hpp"
-#include "vof/input.hpp"
+#include "vof/droplet_input.hpp"
 
 namespace heliosk
 {
@@ -51,20 +51,20 @@ TEST_CASE( "The laser and prescribed drop impulse cannot drive the same drop",
            "[vof][laser][input]" )
 {
     auto node = illumination::sphere();
-    auto cfg = readInput( node );
+    auto cfg = readDropletInput( node );
     const auto& pulse = cfg.illumination.pulses.front();
     REQUIRE( pulse.integral( pulse.start, pulse.end ) == Catch::Approx( 8 ) );
     node["droplet"]["propulsion"] = 1;
-    REQUIRE_THROWS_AS( readInput( node ), std::invalid_argument );
+    REQUIRE_THROWS_AS( readDropletInput( node ), std::invalid_argument );
     node["droplet"]["propulsion"] = 0;
     node["ablation"]["absorptance"] = 1.01;
-    REQUIRE_THROWS_AS( readInput( node ), std::invalid_argument );
+    REQUIRE_THROWS_AS( readDropletInput( node ), std::invalid_argument );
     node["ablation"]["absorptance"] = 0.2;
     node["laser"]["azimuths"] = 12;
-    REQUIRE_THROWS_AS( readInput( node ), std::invalid_argument );
+    REQUIRE_THROWS_AS( readDropletInput( node ), std::invalid_argument );
     node["laser"]["azimuths"] = 64;
     node["laser"]["pulses"][0]["peak_power"] = 1;
-    REQUIRE_THROWS_AS( readInput( node ), std::runtime_error );
+    REQUIRE_THROWS_AS( readDropletInput( node ), std::runtime_error );
 }
 
 //---------------------------------------------------------------------------//
@@ -72,15 +72,15 @@ TEST_CASE(
     "Projected area, recoil and optical energy are consistent on all ranks",
     "[vof][laser][mpi]" )
 {
-    auto cfg = readInput( illumination::sphere() );
+    auto cfg = readDropletInput( illumination::sphere() );
     Mesh mesh( MPI_COMM_WORLD, cfg.low, cfg.high, cfg.cells, cfg.periodic, 4,
                cfg.level, cfg.blocks );
-    State state( "target", mesh.localGrid() );
+    MixtureState state( "target", mesh.localGrid() );
     auto load = [&]()
     {
         return laser::pressureImpulse( cfg.illumination, cfg.optical_surface,
                                        cfg.ablation, cfg.drop,
-                                       cfg.liquid.rho_liquid, mesh, state );
+                                       cfg.properties.rho_liquid, mesh, state );
     };
     const auto profile = load();
     // The sphere covers one quarter of a uniform, collimated aperture.
@@ -100,7 +100,7 @@ TEST_CASE(
 
     cfg.optical_surface.absorptance = 0.5;
     cfg.optical_surface.use_plic = true;
-    initialize( state, mesh, cfg.liquid, cfg.drop );
+    initialize( state, mesh, cfg.properties, cfg.drop );
     const auto plic = load();
     REQUIRE( plic.absorbed == Catch::Approx( 1 ).margin( 0.12 ) );
     REQUIRE( plic.field.translation()[2] > 0 );
@@ -112,10 +112,10 @@ TEST_CASE(
 TEST_CASE( "Recoil sums coincident irradiances before applying a nonlinear law",
            "[vof][laser][mpi]" )
 {
-    auto cfg = readInput( illumination::sphere() );
+    auto cfg = readDropletInput( illumination::sphere() );
     Mesh mesh( MPI_COMM_WORLD, cfg.low, cfg.high, cfg.cells, cfg.periodic, 4,
                cfg.level, cfg.blocks );
-    State state( "target", mesh.localGrid() );
+    MixtureState state( "target", mesh.localGrid() );
     auto& source = cfg.illumination;
     auto& pulse = source.pulses.front();
     pulse.type = "flat_top";
@@ -126,7 +126,7 @@ TEST_CASE( "Recoil sums coincident irradiances before applying a nonlinear law",
     {
         return laser::pressureImpulse( source, cfg.optical_surface,
                                        cfg.ablation, cfg.drop,
-                                       cfg.liquid.rho_liquid, mesh, state )
+                                       cfg.properties.rho_liquid, mesh, state )
             .field.translation()[2];
     };
     const Scalar single = speed();
@@ -152,22 +152,22 @@ TEST_CASE( "Optical and recoil modes require representable nonnegative loads",
     auto beam = node["laser"]["beams"][0];
     auto model = node["ablation"];
     beam["azimuthal_modes"] = YAML::Load( "[{m: 7, amplitude: 0.1}]" );
-    REQUIRE_THROWS_AS( readInput( node ), std::invalid_argument );
+    REQUIRE_THROWS_AS( readDropletInput( node ), std::invalid_argument );
     beam["azimuthal_modes"][0]["m"] = 6;
     model["impulse_modes"] =
         YAML::Load( "[{m: 2, amplitude: 0.8}, {m: 3, amplitude: -0.3}]" );
-    REQUIRE_THROWS_AS( readInput( node ), std::invalid_argument );
+    REQUIRE_THROWS_AS( readDropletInput( node ), std::invalid_argument );
     model["impulse_modes"][1]["amplitude"] = 0.1;
     model["impulse_modes"][0]["phase"] = ".nan";
-    REQUIRE_THROWS_AS( readInput( node ), std::invalid_argument );
+    REQUIRE_THROWS_AS( readDropletInput( node ), std::invalid_argument );
     model["impulse_modes"][0]["phase"] = 0.1;
     model["impulse_modes"][0]["m"] = 0;
-    REQUIRE_THROWS_AS( readInput( node ), std::invalid_argument );
+    REQUIRE_THROWS_AS( readDropletInput( node ), std::invalid_argument );
     model["impulse_modes"][0]["m"] = 1;
     model["impulse_axis"] = YAML::Load( "[0,0,0]" );
-    REQUIRE_THROWS_AS( readInput( node ), std::invalid_argument );
+    REQUIRE_THROWS_AS( readDropletInput( node ), std::invalid_argument );
     model["impulse_axis"] = YAML::Load( "[0,3,4]" );
-    const auto cfg = readInput( node );
+    const auto cfg = readDropletInput( node );
     REQUIRE( cfg.ablation.impulse_axis[1] == Catch::Approx( 0.6 ) );
     REQUIRE( cfg.ablation.impulse_axis[2] == Catch::Approx( 0.8 ) );
     REQUIRE( cfg.ablation.impulse_modes.size() == 2 );
@@ -185,7 +185,7 @@ TEST_CASE( "Spot harmonics rotate with the beam and preserve its total power",
     beam["azimuthal_modes"] =
         YAML::Load( "[{m: 2, amplitude: 0.4, phase: 1.5707963267948966}, "
                     "{m: 3, amplitude: 0.2}]" );
-    const auto cfg = readInput( node );
+    const auto cfg = readDropletInput( node );
     REQUIRE( cfg.ablation.impulse_axis[0] == 1 );
     const auto rays = laser::incidentRays( cfg.illumination.beams.front(),
                                            cfg.illumination.random_seed, 0 );
@@ -219,16 +219,16 @@ TEST_CASE(
     node["ablation"]["impulse_modes"] =
         YAML::Load( "[{m: 2, amplitude: 0.4}, "
                     "{m: 3, amplitude: 0.2, phase: 1.5707963267948966}]" );
-    auto cfg = readInput( node );
+    auto cfg = readDropletInput( node );
     Mesh mesh( MPI_COMM_WORLD, cfg.low, cfg.high, cfg.cells, cfg.periodic, 4,
                cfg.level, cfg.blocks );
-    State state( "illuminated_drop", mesh.localGrid() );
+    MixtureState state( "illuminated_drop", mesh.localGrid() );
     const auto& grid = cfg.optical_surface;
     auto load = [&]()
     {
         return laser::pressureImpulse( cfg.illumination, grid, cfg.ablation,
-                                       cfg.drop, cfg.liquid.rho_liquid, mesh,
-                                       state );
+                                       cfg.drop, cfg.properties.rho_liquid,
+                                       mesh, state );
     };
     const auto perturbed = load();
     cfg.ablation.impulse_modes.clear();

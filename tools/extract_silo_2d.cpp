@@ -24,10 +24,10 @@
 #include <string>
 #include <vector>
 
-namespace
+namespace planar_flow
 {
 
-struct BlockData
+struct FlowBlock
 {
     int level = 0;
     std::vector<double> x, y;
@@ -42,7 +42,9 @@ std::string basenameOnly( const std::string& path )
     return ( pos == std::string::npos ) ? path : path.substr( pos + 1 );
 }
 
-} // namespace
+} // namespace planar_flow
+
+using namespace planar_flow;
 
 int main( int argc, char** argv )
 {
@@ -97,7 +99,7 @@ int main( int argc, char** argv )
         return f;
     };
 
-    std::vector<BlockData> blocks;
+    std::vector<FlowBlock> blocks;
     blocks.reserve( nblocks );
 
     for ( int g = 0; g < nblocks; ++g )
@@ -120,7 +122,7 @@ int main( int argc, char** argv )
             return 1;
         }
 
-        BlockData blk;
+        FlowBlock blk;
         blk.nx = qm->dims[0] - 1;
         blk.ny = qm->dims[1] - 1;
         const int nx1 = qm->dims[0], ny1 = qm->dims[1];
@@ -172,7 +174,7 @@ int main( int argc, char** argv )
 
     // Composite: coarse blocks first so finer levels overwrite.
     std::stable_sort( blocks.begin(), blocks.end(),
-                      []( const BlockData& a, const BlockData& b )
+                      []( const FlowBlock& a, const FlowBlock& b )
                       { return a.level < b.level; } );
 
     double xlo = 1e300, ylo = 1e300, xhi = -1e300, yhi = -1e300, dxmin = 1e300;
@@ -259,8 +261,9 @@ int main( int argc, char** argv )
     for ( double q : rho )
         if ( !std::isnan( q ) )
             ++filled;
-    std::printf( "composited %d blocks onto %dx%d finest mesh: %.2f%% covered\n",
-                 nblocks, NX, NY, 100.0 * filled / ( (double)NX * NY ) );
+    std::printf(
+        "composited %d blocks onto %dx%d finest mesh: %.2f%% covered\n",
+        nblocks, NX, NY, 100.0 * filled / ( (double)NX * NY ) );
 
     for ( auto& [_, f] : file_cache )
         DBClose( f );

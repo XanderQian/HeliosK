@@ -1,4 +1,4 @@
-#include "run/solver.hpp"
+#include "solver/compressible_flow.hpp"
 #include <array>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -21,7 +21,7 @@ TEST_CASE( "Robust laser hydro evolves a heated dense sphere without clipping",
     input.periodic.fill( true );
     for ( int d = 0; d < static_cast<int>( Dim ); ++d )
         for ( int side = 0; side < 2; ++side )
-            input.boundaries.setFace( d, side, boundary::Type::Periodic );
+            input.boundaries.setFace( d, side, boundary::Condition::Periodic );
     input.max_time = 1.0e-10;
     input.max_steps = 2000;
     input.cfl = 0.25;
@@ -55,7 +55,7 @@ TEST_CASE( "Robust laser hydro evolves a heated dense sphere without clipping",
     beam.target_semi_axes.fill( 22.5e-6 );
     beam.decay_radii.fill( 7.5e-6 / std::sqrt( 2.0 ) );
     input.laser.beams.push_back( beam );
-    run::Solver solver( MPI_COMM_WORLD, input );
+    solver::CompressibleFlow solver( MPI_COMM_WORLD, input );
     CHECK( solver.mesh().haloWidth() == 1 );
     const auto totals = [&solver]()
     {
@@ -77,20 +77,24 @@ TEST_CASE( "Robust laser hydro evolves a heated dense sphere without clipping",
                           ( Dim == 3 ? ng + mesh.blockCells()[Dim - 1] : 1 );
                           ++k )
                     {
-                        Scalar conserved[ModelType::CIdx::ncons],
-                            prim[ModelType::PIdx::nprim];
-                        for ( int c = 0; c < ModelType::CIdx::ncons; ++c )
-                            conserved[c] = laser::cellValue( u, b, i, j, k, c );
+                        Scalar conserved[ModelType::ConservedIndex::ncons],
+                            prim[ModelType::PrimitiveIndex::nprim];
+                        for ( int c = 0; c < ModelType::ConservedIndex::ncons;
+                              ++c )
+                            conserved[c] = mesh::component( u, b, i, j, k, c );
                         ModelType::consToPrim( conserved, prim,
                                                solver.params() );
-                        for ( int c = 0; c < ModelType::PIdx::nprim; ++c )
+                        for ( int c = 0; c < ModelType::PrimitiveIndex::nprim;
+                              ++c )
                             if ( !std::isfinite( prim[c] ) )
                                 local[2] += 1.0;
-                        if ( prim[ModelType::PIdx::rho] <= 0.0 ||
-                             prim[ModelType::PIdx::p] <= 0.0 )
+                        if ( prim[ModelType::PrimitiveIndex::rho] <= 0.0 ||
+                             prim[ModelType::PrimitiveIndex::p] <= 0.0 )
                             local[2] += 1.0;
-                        local[0] += conserved[ModelType::CIdx::rho] * volume;
-                        local[1] += conserved[ModelType::CIdx::E] * volume;
+                        local[0] +=
+                            conserved[ModelType::ConservedIndex::rho] * volume;
+                        local[1] +=
+                            conserved[ModelType::ConservedIndex::E] * volume;
                     }
         }
         std::array<Scalar, 3> global;

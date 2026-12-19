@@ -18,11 +18,11 @@
 namespace fragment_test
 {
 using heliosk::Scalar;
-using heliosk::vof::Liquid;
 using heliosk::vof::Mesh;
-using heliosk::vof::State;
+using heliosk::vof::MixtureState;
+using heliosk::vof::PhaseProperties;
 
-constexpr Liquid liquid{ 7000, 0.1, 0.002, 0.00001, 0.54 };
+constexpr PhaseProperties properties{ 7000, 0.1, 0.002, 0.00001, 0.54 };
 
 //! Read the twelve numeric columns of each fragment record.
 inline std::vector<std::vector<Scalar>> rows( const std::string& csv )
@@ -35,10 +35,10 @@ inline std::vector<std::vector<Scalar>> rows( const std::string& csv )
         if ( line.starts_with( "step," ) )
             continue;
         std::replace( line.begin(), line.end(), ',', ' ' );
-        std::istringstream record( line );
+        std::istringstream writeFlowDiagnostics( line );
         auto& row = result.emplace_back();
         Scalar value;
-        while ( record >> value )
+        while ( writeFlowDiagnostics >> value )
             row.push_back( value );
         REQUIRE( row.size() == 12 );
     }
@@ -59,7 +59,7 @@ TEST_CASE( "Liquid fragments join fine subfaces without diagonal connections",
     if ( mesh.globalGrid()->localBeginGid() == 0 && !flags.empty() )
         flags[0] = Flag::Refine;
     REQUIRE( mesh.adapt( flags, 0 ) );
-    State state( "fragment state", mesh.localGrid() );
+    MixtureState state( "fragment state", mesh.localGrid() );
     const auto v = state.view();
     Kokkos::deep_copy( v, 0. );
     const int g = mesh.haloWidth();
@@ -74,19 +74,20 @@ TEST_CASE( "Liquid fragments join fine subfaces without diagonal connections",
                 for ( int k : { 4, 5 } )
                 {
                     v( b, g + 7, g + j, g + k, 0 ) = 1;
-                    v( b, g + 7, g + j, g + k, 1 ) = 2 * liquid.density( 1 );
+                    v( b, g + 7, g + j, g + k, 1 ) =
+                        2 * properties.density( 1 );
                 }
         }
         if ( low[0] == 8 && low[1] == 0 && low[2] == 0 )
         {
             v( b, g, g + 6, g + 6, 0 ) = 0.5;
-            v( b, g, g + 6, g + 6, 1 ) = -4 * liquid.density( 0.5 );
+            v( b, g, g + 6, g + 6, 1 ) = -4 * properties.density( 0.5 );
             v( b, g + 1, g + 6, g + 6, 0 ) = 0.49;
             v( b, g + 1, g + 7, g + 6, 0 ) = 0.75;
         }
     }
     std::ostringstream output;
-    writeFragments( output, state, mesh, liquid, 0., 0 );
+    writeFragments( output, state, mesh, properties, 0., 0 );
     if ( mesh.globalGrid()->commRank() != 0 )
     {
         REQUIRE( output.str().empty() );
@@ -119,7 +120,7 @@ TEST_CASE( "Liquid fragments cross periodic seams and stop at slip walls",
     {
         Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 16, 16, 16 }, { 16, 16, 16 },
                    { periodic, false, false }, 4, 0, { 8, 8, 8 } );
-        State state( "periodic fragment", mesh.localGrid() );
+        MixtureState state( "periodic fragment", mesh.localGrid() );
         const auto v = state.view();
         Kokkos::deep_copy( v, 0. );
         const int g = mesh.haloWidth();
@@ -131,7 +132,7 @@ TEST_CASE( "Liquid fragments cross periodic seams and stop at slip walls",
             const int x = block.coord[0] ? 7 : 0;
             v( b, g + x, g + 1, g + 1, 0 ) = x == 0 ? 0.5 : 1;
         }
-        writeFragments( outputs[periodic], state, mesh, liquid, 1.25, 5 );
+        writeFragments( outputs[periodic], state, mesh, properties, 1.25, 5 );
     }
     int rank;
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );

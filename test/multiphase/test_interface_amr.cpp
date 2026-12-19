@@ -3,9 +3,9 @@
 */
 #if defined( HELIOSK_MODEL_TWO_PHASE ) && HELIOSK_DIM == 2
 
-#include "case/case_base.hpp"
-#include "equation/rhs.hpp"
-#include "run/solver.hpp"
+#include "finite_volume/flux_divergence.hpp"
+#include "initial_conditions/cell_state.hpp"
+#include "solver/compressible_flow.hpp"
 #include <algorithm>
 #include <array>
 #include <catch2/catch_approx.hpp>
@@ -50,7 +50,7 @@ io::SimulationInput capillaryInput()
     return input;
 }
 
-std::array<Scalar, 3> materialTotals( const run::Solver& solver )
+std::array<Scalar, 3> materialTotals( const solver::CompressibleFlow& solver )
 {
     const auto u = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
                                                         solver.state().view() );
@@ -58,8 +58,9 @@ std::array<Scalar, 3> materialTotals( const run::Solver& solver )
     const auto shape = solver.mesh().blockCells();
     const int ng = solver.mesh().haloWidth();
     std::array<Scalar, 3> local{}, global{};
-    const int components[3] = { M::CIdx::rho, M::CIdx::liquid_mass,
-                                M::CIdx::E };
+    const int components[3] = { M::ConservedIndex::rho,
+                                M::ConservedIndex::liquid_mass,
+                                M::ConservedIndex::E };
     for ( int b = 0; b < solver.mesh().numLocalBlocks(); ++b )
         for ( int i = ng; i < ng + shape[0]; ++i )
             for ( int j = ng; j < ng + shape[1]; ++j )
@@ -71,7 +72,7 @@ std::array<Scalar, 3> materialTotals( const run::Solver& solver )
     return global;
 }
 
-Scalar depositedPower( const run::Solver& solver,
+Scalar depositedPower( const solver::CompressibleFlow& solver,
                        const laser::EnergyDeposition& heating )
 {
     const auto q = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
@@ -97,17 +98,18 @@ struct LiquidSlab
         const Scalar alpha =
             multiphase::liquidIndicator( 0.5 - x[0], params.interface_width );
         Scalar p[M::nprim()]{};
-        p[M::PIdx::rho] = 1000.0 * alpha + 1.0 - alpha;
-        p[M::PIdx::liquid_mass_fraction] = 1000.0 * alpha / p[M::PIdx::rho];
-        p[M::PIdx::alpha] = alpha;
-        p[M::PIdx::p] = 2.0;
+        p[M::PrimitiveIndex::rho] = 1000.0 * alpha + 1.0 - alpha;
+        p[M::PrimitiveIndex::liquid_mass_fraction] =
+            1000.0 * alpha / p[M::PrimitiveIndex::rho];
+        p[M::PrimitiveIndex::alpha] = alpha;
+        p[M::PrimitiveIndex::p] = 2.0;
         M::primToCons( p, u, params );
     }
 };
 
 template <int Dir>
-void setLaplaceFlux( const run::Solver& solver,
-                     run::Solver::face_flux_type& flux )
+void setLaplaceFlux( const solver::CompressibleFlow& solver,
+                     solver::CompressibleFlow::FaceFluxes& flux )
 {
     auto& field = flux.flux<Dir>();
     Kokkos::deep_copy( field.view(), 0.0 );
@@ -122,14 +124,15 @@ void setLaplaceFlux( const run::Solver& solver,
         Cabana::Grid::createExecutionPolicy( owned,
                                              Kokkos::DefaultExecutionSpace() ),
         KOKKOS_LAMBDA( int b, int i, int j ) {
-            const Scalar alpha = 0.5 * ( u( b, i - ( Dir == 0 ),
-                                            j - ( Dir == 1 ), M::CIdx::alpha ) +
-                                         u( b, i, j, M::CIdx::alpha ) );
+            const Scalar alpha =
+                0.5 * ( u( b, i - ( Dir == 0 ), j - ( Dir == 1 ),
+                           M::ConservedIndex::alpha ) +
+                        u( b, i, j, M::ConservedIndex::alpha ) );
             face( b, i, j, M::ncons() + 1 ) =
                 params.surface_tension * curvature * alpha;
             face( b, i, j, M::ncons() + 2 ) =
                 params.surface_tension * curvature;
-            face( b, i, j, M::CIdx::rhou + Dir ) =
+            face( b, i, j, M::ConservedIndex::rhou + Dir ) =
                 ambient + params.surface_tension * curvature * alpha;
         } );
 }
@@ -143,7 +146,7 @@ TEST_CASE( "Capillary AMR resolves the interface and conserves material "
            "[multiphase][amr][surface_tension][mpi]" )
 {
     auto input = interface_test::capillaryInput();
-    run::Solver solver( MPI_COMM_WORLD, input );
+    solver::CompressibleFlow solver( MPI_COMM_WORLD, input );
     int low = 100, high = -1;
     for ( int b = 0; b < solver.mesh().numGlobalBlocks(); ++b )
     {
@@ -177,12 +180,12 @@ TEST_CASE( "Synchronized capillary force cancels Laplace pressure across "
 {
     using M = ModelType;
     const auto input = interface_test::capillaryInput();
-    run::Solver solver( MPI_COMM_WORLD, input );
-    run::Solver::face_flux_type flux( solver.mesh().localGrid() );
+    solver::CompressibleFlow solver( MPI_COMM_WORLD, input );
+    solver::CompressibleFlow::FaceFluxes flux( solver.mesh().localGrid() );
     interface_test::setLaplaceFlux<0>( solver, flux );
     interface_test::setLaplaceFlux<1>( solver, flux );
     flux.synchronize();
-    run::Solver::field_type rhs( "laplace_balance", solver.mesh().localGrid() );
+    ConservedField rhs( "laplace_balance", solver.mesh().localGrid() );
     Kokkos::deep_copy( rhs.view(), 0.0 );
     const auto fx = flux.flux<0>().view(), fy = flux.flux<1>().view();
     const auto r = rhs.view();
@@ -194,12 +197,13 @@ TEST_CASE( "Synchronized capillary force cancels Laplace pressure across "
         Cabana::Grid::createExecutionPolicy( owned,
                                              Kokkos::DefaultExecutionSpace() ),
         KOKKOS_LAMBDA( int b, int i, int j ) {
-            r( b, i, j, M::CIdx::rhou ) = -( fx( b, i + 1, j, M::CIdx::rhou ) -
-                                             fx( b, i, j, M::CIdx::rhou ) ) *
-                                          inv_dx( b, 0 );
-            r( b, i, j, M::CIdx::rhou + 1 ) =
-                -( fy( b, i, j + 1, M::CIdx::rhou + 1 ) -
-                   fy( b, i, j, M::CIdx::rhou + 1 ) ) *
+            r( b, i, j, M::ConservedIndex::rhou ) =
+                -( fx( b, i + 1, j, M::ConservedIndex::rhou ) -
+                   fx( b, i, j, M::ConservedIndex::rhou ) ) *
+                inv_dx( b, 0 );
+            r( b, i, j, M::ConservedIndex::rhou + 1 ) =
+                -( fy( b, i, j + 1, M::ConservedIndex::rhou + 1 ) -
+                   fy( b, i, j, M::ConservedIndex::rhou + 1 ) ) *
                 inv_dx( b, 1 );
         } );
     multiphase::addSurfaceTensionRhs( solver.state(), rhs, flux, solver.mesh(),
@@ -211,7 +215,8 @@ TEST_CASE( "Synchronized capillary force cancels Laplace pressure across "
         for ( int i = ng; i < ng + solver.mesh().blockCells()[0]; ++i )
             for ( int j = ng; j < ng + solver.mesh().blockCells()[1]; ++j )
                 for ( int d = 0; d < 2; ++d )
-                    CHECK( std::abs( host( b, i, j, M::CIdx::rhou + d ) ) <
+                    CHECK( std::abs(
+                               host( b, i, j, M::ConservedIndex::rhou + d ) ) <
                            1e-11 );
 }
 
@@ -226,10 +231,11 @@ TEST_CASE( "Metal surface power and carried deposition are conservative on "
     input.amr.derefine_threshold = 0.0;
     input.amr.regrid_interval = 0;
     input.periodic.fill( false );
-    input.boundaries.types.fill( boundary::Type::ZeroGradient );
-    run::Solver solver( MPI_COMM_WORLD, input );
-    cases::initializeCase( solver.mesh(), solver.state(), solver.params(),
-                           interface_test::LiquidSlab{} );
+    input.boundaries.types.fill( boundary::Condition::ZeroGradient );
+    solver::CompressibleFlow solver( MPI_COMM_WORLD, input );
+    initial_conditions::initializeCase( solver.mesh(), solver.state(),
+                                        solver.params(),
+                                        interface_test::LiquidSlab{} );
     solver.prepareGhosts( solver.state() );
     laser::LaserConfig cfg;
     cfg.enabled = true;

@@ -1,12 +1,12 @@
+//---------------------------------------------------------------------------//
+/*! \file optics.hpp
+    \brief Cell-AVG geometrical optics and inverse-bremsstrahlung in SI. */
 #ifndef HELIOSK_LASER_OPTICS_HPP
 #define HELIOSK_LASER_OPTICS_HPP
 
 #include "laser/laser_config.hpp"
 #include "physics/physical_constants.hpp"
 #include <Kokkos_Core.hpp>
-
-/*! \file optics.hpp
-    \brief Cell-AVG geometrical optics and inverse-bremsstrahlung in SI. */
 namespace heliosk
 {
 namespace laser

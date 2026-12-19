@@ -1,16 +1,15 @@
-#ifndef HELIOSK_IO_VOF_OUTPUT_HPP
-#define HELIOSK_IO_VOF_OUTPUT_HPP
-
 //---------------------------------------------------------------------------//
 /*!
   \file vof_output.hpp
   \brief Cell and face diagnostics of the incompressible two-phase flow.
 */
+#ifndef HELIOSK_IO_VOF_OUTPUT_HPP
+#define HELIOSK_IO_VOF_OUTPUT_HPP
 
 #include <ostream>
 
 #include "io/silo_writer.hpp"
-#include "vof/fields.hpp"
+#include "vof/mixture_fields.hpp"
 #include "vof/sheet_geometry.hpp"
 
 namespace heliosk
@@ -20,7 +19,7 @@ namespace vof
 //---------------------------------------------------------------------------//
 //! Write one row per projected liquid layer, in physical coordinates.
 inline void writeGeometry( std::ostream& out, const Mesh& mesh,
-                           const State& state, const GeometryConfig& cfg,
+                           const MixtureState& state, const GeometryConfig& cfg,
                            int step, Scalar time,
                            const Faces<1>* velocity = nullptr,
                            Scalar horizon = 0 )
@@ -52,7 +51,7 @@ struct TwoPhaseOutput
         const Cells<1>& curvature;
         const Cells<3>& patch;
         const Faces<1>& velocity;
-        Liquid liquid;
+        PhaseProperties properties;
     };
 
     static constexpr int ncomp() { return 9; }
@@ -63,10 +62,11 @@ struct TwoPhaseOutput
                  "rho", "div_u", "curvature_method" };
     }
 
-    using Samples =
-        Kokkos::View<Scalar*****, Kokkos::LayoutLeft, State::memory_space>;
+    using Samples = Kokkos::View<Scalar*****, Kokkos::LayoutLeft,
+                                 MixtureState::FieldMemory>;
 
-    static Samples sampleOwned( const State& state, const Params& params )
+    static Samples sampleOwned( const MixtureState& state,
+                                const Params& params )
     {
         const auto& mesh = params.mesh;
         const auto& n = mesh.blockCells();
@@ -80,12 +80,12 @@ struct TwoPhaseOutput
         const auto kappa = params.curvature.view();
         const auto patch = params.patch.view();
         const auto v = faceViews( params.velocity );
-        const auto liquid = params.liquid;
+        const auto properties = params.properties;
         Kokkos::parallel_for(
             "sample_two_phase_output", cellRange( mesh ),
             KOKKOS_LAMBDA( int b, int i, int j, int k ) {
                 const Scalar c = q( b, i, j, k, 0 );
-                const Scalar rho = liquid.density( c );
+                const Scalar rho = properties.density( c );
                 Scalar div = 0;
                 out( i - g, j - g, k - g, 0, b ) = c;
                 out( i - g, j - g, k - g, 1, b ) = p( b, i, j, k, 0 );
@@ -109,16 +109,16 @@ struct TwoPhaseOutput
 };
 
 //---------------------------------------------------------------------------//
-inline void writePlot( const Mesh& mesh, const State& state,
+inline void writePlot( const Mesh& mesh, const MixtureState& state,
                        const Cells<1>& pressure, const Cells<1>& curvature,
                        const Cells<3>& patch, const Faces<1>& velocity,
-                       const Liquid& liquid, const std::string& directory,
-                       int step, Scalar time )
+                       const PhaseProperties& properties,
+                       const std::string& directory, int step, Scalar time )
 {
     io::SiloConfig config;
     config.output_dir = directory;
     io::writeSiloPlotfile<TwoPhaseOutput>(
-        mesh, state, { mesh, pressure, curvature, patch, velocity, liquid },
+        mesh, state, { mesh, pressure, curvature, patch, velocity, properties },
         step, time, config );
 }
 

@@ -1,7 +1,7 @@
-#include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
 
-#include "model/eos/idealgas.hpp"
+#include "model/eos/ideal_gas.hpp"
 #include "model/euler_model.hpp"
 
 using heliosk::Dim;
@@ -11,58 +11,52 @@ using heliosk::model::eos::IdealGas;
 
 using Euler = EulerModel<IdealGas>;
 
-namespace
-{
-constexpr Euler::Params params{ 1.4 };
+static_assert( heliosk::model::EulerFluxModel<Euler> );
+static_assert( !heliosk::model::ViscousModel<Euler> );
 
-// Primitive state: rho = 1, u = (1, 0, 0), p = 1, padded to nprim.
-void makeState( Scalar* P )
-{
-    for ( int n = 0; n < Euler::PIdx::nprim; ++n )
-        P[n] = 0.0;
-    P[Euler::PIdx::rho] = 1.0;
-    P[Euler::PIdx::u] = 1.0;
-    P[Euler::PIdx::p] = 1.0;
-}
-} // namespace
+constexpr Euler::Params params{ 1.4 };
 
 TEST_CASE( "Euler component counts match dimension", "[model][euler]" )
 {
-    REQUIRE( Euler::ncons() == (int)Dim + 2 );
-    REQUIRE( Euler::nprim() == (int)Dim + 2 );
+    REQUIRE( Euler::ncons() == static_cast<int>( Dim ) + 2 );
+    REQUIRE( Euler::nprim() == static_cast<int>( Dim ) + 2 );
     REQUIRE( Euler::numMass() == 1 );
-    REQUIRE( Euler::massIndices()[0] == Euler::CIdx::rho );
+    REQUIRE( Euler::massIndices()[0] == Euler::ConservedIndex::rho );
 }
 
 TEST_CASE( "prim-cons conversion roundtrips", "[model][euler]" )
 {
-    Scalar P[Euler::PIdx::nprim], C[Euler::CIdx::ncons],
-        P2[Euler::PIdx::nprim];
-    makeState( P );
+    Scalar P[Euler::PrimitiveIndex::nprim]{}, C[Euler::ConservedIndex::ncons],
+        P2[Euler::PrimitiveIndex::nprim];
+    P[Euler::PrimitiveIndex::rho] = 1.0;
+    P[Euler::PrimitiveIndex::u] = 1.0;
+    P[Euler::PrimitiveIndex::p] = 1.0;
 
     Euler::primToCons( P, C, params );
 
     // rho e = p/(gamma-1) = 2.5, kinetic = 0.5, E = 3.0.
-    REQUIRE( C[Euler::CIdx::rho] == Catch::Approx( 1.0 ) );
-    REQUIRE( C[Euler::CIdx::rhou] == Catch::Approx( 1.0 ) );
-    REQUIRE( C[Euler::CIdx::E] == Catch::Approx( 3.0 ) );
+    REQUIRE( C[Euler::ConservedIndex::rho] == Catch::Approx( 1.0 ) );
+    REQUIRE( C[Euler::ConservedIndex::rhou] == Catch::Approx( 1.0 ) );
+    REQUIRE( C[Euler::ConservedIndex::E] == Catch::Approx( 3.0 ) );
 
     Euler::consToPrim( C, P2, params );
-    for ( int n = 0; n < Euler::PIdx::nprim; ++n )
+    for ( int n = 0; n < Euler::PrimitiveIndex::nprim; ++n )
         REQUIRE( P2[n] == Catch::Approx( P[n] ) );
 }
 
 TEST_CASE( "physical flux of a simple state", "[model][euler]" )
 {
-    Scalar P[Euler::PIdx::nprim], F[Euler::CIdx::ncons];
-    makeState( P );
+    Scalar P[Euler::PrimitiveIndex::nprim]{}, F[Euler::ConservedIndex::ncons];
+    P[Euler::PrimitiveIndex::rho] = 1.0;
+    P[Euler::PrimitiveIndex::u] = 1.0;
+    P[Euler::PrimitiveIndex::p] = 1.0;
 
     Euler::fluxFromPrim( P, 0, F, params );
 
     // F_x = (rho u, rho u^2 + p, rho u v, rho u w, (E+p) u).
-    REQUIRE( F[Euler::CIdx::rho] == Catch::Approx( 1.0 ) );
-    REQUIRE( F[Euler::CIdx::rhou] == Catch::Approx( 2.0 ) );
-    REQUIRE( F[Euler::CIdx::E] == Catch::Approx( 4.0 ) );
+    REQUIRE( F[Euler::ConservedIndex::rho] == Catch::Approx( 1.0 ) );
+    REQUIRE( F[Euler::ConservedIndex::rhou] == Catch::Approx( 2.0 ) );
+    REQUIRE( F[Euler::ConservedIndex::E] == Catch::Approx( 4.0 ) );
     for ( std::size_t d = 1; d < Dim; ++d )
-        REQUIRE( F[Euler::CIdx::rhou + d] == Catch::Approx( 0.0 ) );
+        REQUIRE( F[Euler::ConservedIndex::rhou + d] == Catch::Approx( 0.0 ) );
 }

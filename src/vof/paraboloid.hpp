@@ -1,12 +1,13 @@
-#ifndef HELIOSK_VOF_PARABOLOID_HPP
-#define HELIOSK_VOF_PARABOLOID_HPP
-
 //---------------------------------------------------------------------------//
 /*!
   \file paraboloid.hpp
   \brief Curvature from area-weighted PLIC facets in a local tangent frame.
 */
-#include "vof/interface.hpp"
+#ifndef HELIOSK_VOF_PARABOLOID_HPP
+#define HELIOSK_VOF_PARABOLOID_HPP
+
+#include "math/vector.hpp"
+#include "vof/plic.hpp"
 
 namespace heliosk
 {
@@ -15,11 +16,6 @@ namespace vof
 namespace plic
 {
 //---------------------------------------------------------------------------//
-KOKKOS_INLINE_FUNCTION Scalar facetDot( const Vector& a, const Vector& b )
-{
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-
 //! Area and centroid in the cell frame, central second moments along tangents.
 struct Facet
 {
@@ -85,18 +81,14 @@ KOKKOS_INLINE_FUNCTION Facet facetMoments( const Plane& plane, const Vector& t,
     const auto& origin = vertices[0][0];
     for ( int m = 1; m + 1 < count; ++m )
     {
-        Vector a, b;
-        for ( int q = 0; q < 3; ++q )
-        {
-            a[q] = vertices[0][m][q] - origin[q];
-            b[q] = vertices[0][m + 1][q] - origin[q];
-        }
+        const Vector a = math::difference( vertices[0][m], origin );
+        const Vector b = math::difference( vertices[0][m + 1], origin );
         const Scalar area = 0.5 * Kokkos::fabs( a[u] * b[v] - a[v] * b[u] );
         cut.area += area;
         for ( int q = 0; q < 3; ++q )
             cut.centroid[q] += area * ( a[q] + b[q] ) / 3;
-        const Scalar x = facetDot( t, a ), y = facetDot( s, a );
-        const Scalar r = facetDot( t, b ), w = facetDot( s, b );
+        const Scalar x = math::dot( t, a ), y = math::dot( s, a );
+        const Scalar r = math::dot( t, b ), w = math::dot( s, b );
         cut.xx += area * ( x * x + x * r + r * r ) / 6;
         cut.yy += area * ( y * y + y * w + w * w ) / 6;
         cut.xy += area * ( 2 * x * y + x * w + r * y + 2 * r * w ) / 12;
@@ -105,14 +97,14 @@ KOKKOS_INLINE_FUNCTION Facet facetMoments( const Plane& plane, const Vector& t,
         return {};
     for ( int q = 0; q < 3; ++q )
         cut.centroid[q] /= cut.area;
-    const Scalar x = facetDot( t, cut.centroid ),
-                 y = facetDot( s, cut.centroid );
+    const Scalar x = math::dot( t, cut.centroid ),
+                 y = math::dot( s, cut.centroid );
     cut.xx = cut.xx / cut.area - x * x;
     cut.xy = cut.xy / cut.area - x * y;
     cut.yy = cut.yy / cut.area - y * y;
     for ( int q = 0; q < 3; ++q )
         cut.centroid[q] += origin[q];
-    cut.area *= Kokkos::sqrt( facetDot( n, n ) ) / Kokkos::fabs( n[d] );
+    cut.area *= math::norm( n ) / Kokkos::fabs( n[d] );
     return cut;
 }
 
@@ -228,7 +220,7 @@ KOKKOS_INLINE_FUNCTION bool fitParaboloid( const View& v, int b, int i, int j,
 {
     const Vector n = unitNormal( normal );
     const Scalar fraction = v( b, i, j, k, 0 );
-    if ( fraction <= 0 || fraction >= 1 || facetDot( n, n ) < 0.5 )
+    if ( fraction <= 0 || fraction >= 1 || math::dot( n, n ) < 0.5 )
         return false;
     int axis = 0;
     for ( int d = 1; d < 3; ++d )
@@ -239,12 +231,11 @@ KOKKOS_INLINE_FUNCTION bool fitParaboloid( const View& v, int b, int i, int j,
     t[u] = -n[w];
     t[w] = n[u];
     t = unitNormal( t );
-    const Vector s{ n[1] * t[2] - n[2] * t[1], n[2] * t[0] - n[0] * t[2],
-                    n[0] * t[1] - n[1] * t[0] };
+    const Vector s = math::cross( n, t );
 
     const Plane parent = reconstruct( v, b, i, j, k );
     const Facet center = facetMoments( parent, t, s );
-    const Scalar cosine = facetDot( parent.normal, n );
+    const Scalar cosine = math::dot( parent.normal, n );
     if ( center.area == 0 || cosine < 0.5 )
         return false;
     Paraboloid fit;
@@ -256,11 +247,11 @@ KOKKOS_INLINE_FUNCTION bool fitParaboloid( const View& v, int b, int i, int j,
                 const Scalar c = v( b, i + x, j + y, k + z, 0 );
                 if ( ( x == 0 && y == 0 && z == 0 ) || c <= 0 || c >= 1 )
                     continue;
-                if ( facetDot( youngs( v, b, i + x, j + y, k + z ), n ) <=
+                if ( math::dot( youngs( v, b, i + x, j + y, k + z ), n ) <=
                      1.e-12 )
                     continue;
                 const auto plane = reconstruct( v, b, i + x, j + y, k + z );
-                const Scalar alignment = facetDot( plane.normal, n );
+                const Scalar alignment = math::dot( plane.normal, n );
                 if ( alignment < 0.5 )
                     continue;
                 const Facet cut = facetMoments( plane, t, s );
@@ -269,16 +260,16 @@ KOKKOS_INLINE_FUNCTION bool fitParaboloid( const View& v, int b, int i, int j,
                 const Vector delta{ x + cut.centroid[0] - center.centroid[0],
                                     y + cut.centroid[1] - center.centroid[1],
                                     z + cut.centroid[2] - center.centroid[2] };
-                const Scalar radius2 = facetDot( delta, delta );
-                const Scalar height = facetDot( delta, n );
+                const Scalar radius2 = math::dot( delta, delta );
+                const Scalar height = math::dot( delta, n );
                 // A chord on a smooth surface is nearly orthogonal to
                 // the average of the normals at its two ends.
                 if ( radius2 >= 6.25 ||
-                     Kokkos::fabs( height + facetDot( delta, plane.normal ) ) >
+                     Kokkos::fabs( height + math::dot( delta, plane.normal ) ) >
                          0.8 )
                     continue;
                 const Scalar taper = 1 - radius2 / 6.25;
-                fit.addFacet( cut, facetDot( delta, t ), facetDot( delta, s ),
+                fit.addFacet( cut, math::dot( delta, t ), math::dot( delta, s ),
                               height, cut.area * alignment * taper * taper );
             }
     return fit.curvature( kappa );

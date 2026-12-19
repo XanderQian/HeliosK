@@ -6,7 +6,7 @@
 #ifndef HELIOSK_LASER_DIAGNOSTICS_HPP
 #define HELIOSK_LASER_DIAGNOSTICS_HPP
 
-#include "types.hpp"
+#include "math/precision.hpp"
 #include <Kokkos_Core.hpp>
 #include <array>
 #include <string>

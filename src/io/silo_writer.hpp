@@ -1,3 +1,13 @@
+//---------------------------------------------------------------------------//
+/*!
+  \file silo_writer.hpp
+  \brief Parallel multi-block Silo plotfile writer (PMPIO / MIF).
+
+  Writes every local leaf block /block_<gid>/mesh, /block_<gid>/<var>, and
+  /block_<gid>/amr_level via PMPIO baton-passing, then registers all global
+  leaf blocks in the root multimesh (/mesh) and multivars (/<var>, /amr_level)
+  plus <prefix>.visit for VisIt and ParaView playback.
+*/
 #ifndef HELIOSK_IO_SILO_WRITER_HPP
 #define HELIOSK_IO_SILO_WRITER_HPP
 
@@ -19,43 +29,17 @@
 #include <silo.h>
 
 #include "ibm/cut_cell_mesh.hpp"
-#include "io/io_config.hpp"
-#include "io/write_policy.hpp"
+#include "io/flow_variables.hpp"
+#include "io/plot_schedule.hpp"
 #include "laser/diagnostics.hpp"
-#include "types.hpp"
+#include "math/precision.hpp"
 
 namespace heliosk
 {
 namespace io
 {
-
-//---------------------------------------------------------------------------//
-/*!
-  \file silo_writer.hpp
-  \brief Parallel multi-block Silo plotfile writer (PMPIO / MIF).
-
-  Writes every local leaf block /block_<gid>/mesh, /block_<gid>/<var>, and
-  /block_<gid>/amr_level via PMPIO baton-passing, then registers all global
-  leaf blocks in the root multimesh (/mesh) and multivars (/<var>, /amr_level)
-  plus <prefix>.visit for VisIt and ParaView playback.
-*/
-namespace impl
+namespace silo
 {
-
-template <class T>
-struct SiloTypeTraits;
-
-template <>
-struct SiloTypeTraits<float>
-{
-    static constexpr int value = DB_FLOAT;
-};
-
-template <>
-struct SiloTypeTraits<double>
-{
-    static constexpr int value = DB_DOUBLE;
-};
 
 inline std::string formatStepTag( const std::string& prefix, const int step,
                                   const int digits )
@@ -144,7 +128,7 @@ inline void validateVarNames( const std::vector<std::string>& names,
     }
 }
 
-} // namespace impl
+} // namespace silo
 
 //---------------------------------------------------------------------------//
 /*!
@@ -162,14 +146,16 @@ std::string writeSiloPlotfile(
     const typename WritePolicy::Params& params, const int step,
     const Scalar time, const SiloConfig& cfg = {},
     const ibm::CutCellMesh<Scalar, MeshType::num_space_dim,
-                           typename FieldType::memory_space>* cut_mesh =
-        nullptr,
+                           typename FieldType::FieldMemory>* cut_mesh = nullptr,
     const laser::DiagnosticView* laser_fields = nullptr )
 {
     constexpr std::size_t NSD = MeshType::num_space_dim;
     constexpr int nout = WritePolicy::ncomp();
+    using Precision = typename FieldType::ScalarValue;
+    static_assert( std::same_as<Precision, float> ||
+                   std::same_as<Precision, double> );
     constexpr int silo_dtype =
-        impl::SiloTypeTraits<typename FieldType::scalar_type>::value;
+        std::same_as<Precision, float> ? DB_FLOAT : DB_DOUBLE;
     const bool has_ibm = ( cut_mesh != nullptr && cut_mesh->isActive() );
     const bool has_laser = laser_fields != nullptr;
     laser::DiagnosticView::host_mirror_type h_laser;
@@ -178,22 +164,21 @@ std::string writeSiloPlotfile(
                                                        *laser_fields );
 
     const auto var_names = WritePolicy::names();
-    impl::validateVarNames( var_names, nout, has_ibm );
+    silo::validateVarNames( var_names, nout, has_ibm );
     if ( has_laser )
         for ( const auto& name : var_names )
-            if ( std::find( laser::diagnostic_names.begin(),
-                            laser::diagnostic_names.end(),
-                            name ) != laser::diagnostic_names.end() )
+            if ( std::ranges::find( laser::diagnostic_names, name ) !=
+                 laser::diagnostic_names.end() )
                 throw std::runtime_error(
                     "Silo variable collides with laser diagnostic: " + name );
 
-    using cut_mesh_t =
-        ibm::CutCellMesh<Scalar, NSD, typename FieldType::memory_space>;
+    using CutCells =
+        ibm::CutCellMesh<Scalar, NSD, typename FieldType::FieldMemory>;
     Kokkos::View<int*, Kokkos::HostSpace> h_blk_cls;
     Kokkos::View<int*, Kokkos::HostSpace> h_to_cut;
-    typename cut_mesh_t::scalar_cell_view::host_mirror_type h_alpha;
-    typename cut_mesh_t::scalar_cell_view::host_mirror_type h_phi;
-    typename cut_mesh_t::int_cell_view::host_mirror_type h_ccls;
+    typename CutCells::CellScalars::host_mirror_type h_alpha;
+    typename CutCells::CellScalars::host_mirror_type h_phi;
+    typename CutCells::CellLabels::host_mirror_type h_ccls;
     if ( has_ibm )
     {
         h_blk_cls = Kokkos::create_mirror_view_and_copy(
@@ -236,12 +221,12 @@ std::string writeSiloPlotfile(
 
     const std::string base_tag =
         cfg.filename_by_time
-            ? impl::formatTimeTag( cfg.prefix, static_cast<double>( time ),
+            ? silo::formatTimeTag( cfg.prefix, static_cast<double>( time ),
                                    cfg.time_digits )
-            : impl::formatStepTag( cfg.prefix, step, cfg.step_digits );
+            : silo::formatStepTag( cfg.prefix, step, cfg.step_digits );
     const std::filesystem::path out_dir( cfg.output_dir );
     const std::string root_filepath =
-        ( out_dir / impl::groupRelativeFilename( base_tag, 0 ) ).string();
+        ( out_dir / silo::groupRelativeFilename( base_tag, 0 ) ).string();
 
     // The initial frame starts a new series. Later frames must have distinct
     // time labels, even when the final step is close to a scheduled output.
@@ -249,7 +234,7 @@ std::string writeSiloPlotfile(
     if ( cfg.filename_by_time && step != 0 && comm_rank == 0 )
     {
         std::ifstream manifest( out_dir / ( cfg.prefix + ".visit" ) );
-        const auto filename = impl::groupRelativeFilename( base_tag, 0 );
+        const auto filename = silo::groupRelativeFilename( base_tag, 0 );
         for ( std::string entry; std::getline( manifest, entry ); )
             if ( entry == filename )
             {
@@ -268,12 +253,12 @@ std::string writeSiloPlotfile(
 
     // 2. Baton-passed per-block write via PMPIO.
     PMPIO_baton_t* baton =
-        PMPIO_Init( num_groups, PMPIO_WRITE, comm, 17421, impl::createSiloFile,
-                    impl::openSiloFile, impl::closeSiloFile, nullptr );
+        PMPIO_Init( num_groups, PMPIO_WRITE, comm, 17421, silo::createSiloFile,
+                    silo::openSiloFile, silo::closeSiloFile, nullptr );
 
     const int my_group = PMPIO_GroupRank( baton, comm_rank );
     const std::string my_filepath =
-        ( out_dir / impl::groupRelativeFilename( base_tag, my_group ) )
+        ( out_dir / silo::groupRelativeFilename( base_tag, my_group ) )
             .string();
 
     DBfile* db = static_cast<DBfile*>(
@@ -303,15 +288,15 @@ std::string writeSiloPlotfile(
         cells_per_block *= static_cast<std::size_t>( bc[d] );
     }
 
-    std::vector<int> level_buf( cells_per_block );
-    std::vector<Scalar> vf_buf;
-    std::vector<Scalar> sdf_buf;
-    std::vector<int> ctype_buf;
+    std::vector<int> refinement_levels( cells_per_block );
+    std::vector<Scalar> fluid_fractions;
+    std::vector<Scalar> signed_distances;
+    std::vector<int> cell_classes;
     if ( has_ibm )
     {
-        vf_buf.resize( cells_per_block );
-        sdf_buf.resize( cells_per_block );
-        ctype_buf.resize( cells_per_block );
+        fluid_fractions.resize( cells_per_block );
+        signed_distances.resize( cells_per_block );
+        cell_classes.resize( cells_per_block );
     }
     const int ng = mesh.haloWidth();
     const int nlocal = ggrid.numLocalLeaves();
@@ -364,10 +349,10 @@ std::string writeSiloPlotfile(
                            silo_dtype, DB_ZONECENT, block_opts );
         }
 
-        std::fill( level_buf.begin(), level_buf.end(), blk.level );
-        DBPutQuadvar1( db, "amr_level", "mesh", level_buf.data(), zone_dims,
-                       static_cast<int>( NSD ), nullptr, 0, DB_INT, DB_ZONECENT,
-                       block_opts );
+        std::ranges::fill( refinement_levels, blk.level );
+        DBPutQuadvar1( db, "amr_level", "mesh", refinement_levels.data(),
+                       zone_dims, static_cast<int>( NSD ), nullptr, 0, DB_INT,
+                       DB_ZONECENT, block_opts );
         if ( has_laser )
         {
             std::vector<Scalar> sampled( cells_per_block );
@@ -387,17 +372,17 @@ std::string writeSiloPlotfile(
             const int bcls = h_blk_cls( lid );
             if ( bcls == static_cast<int>( ibm::BlockClass::PureFluid ) )
             {
-                std::fill( vf_buf.begin(), vf_buf.end(), Scalar( 1.0 ) );
-                std::fill( sdf_buf.begin(), sdf_buf.end(), Scalar( 1.0 ) );
-                std::fill( ctype_buf.begin(), ctype_buf.end(),
-                           static_cast<int>( ibm::CellClass::Fluid ) );
+                std::ranges::fill( fluid_fractions, Scalar( 1.0 ) );
+                std::ranges::fill( signed_distances, Scalar( 1.0 ) );
+                std::ranges::fill( cell_classes,
+                                   static_cast<int>( ibm::CellClass::Fluid ) );
             }
             else if ( bcls == static_cast<int>( ibm::BlockClass::PureSolid ) )
             {
-                std::fill( vf_buf.begin(), vf_buf.end(), Scalar( 0.0 ) );
-                std::fill( sdf_buf.begin(), sdf_buf.end(), Scalar( -1.0 ) );
-                std::fill( ctype_buf.begin(), ctype_buf.end(),
-                           static_cast<int>( ibm::CellClass::Solid ) );
+                std::ranges::fill( fluid_fractions, Scalar( 0.0 ) );
+                std::ranges::fill( signed_distances, Scalar( -1.0 ) );
+                std::ranges::fill( cell_classes,
+                                   static_cast<int>( ibm::CellClass::Solid ) );
             }
             else
             {
@@ -414,11 +399,11 @@ std::string writeSiloPlotfile(
                                         ( static_cast<std::size_t>( jj ) +
                                           static_cast<std::size_t>( bc[1] ) *
                                               static_cast<std::size_t>( kk ) );
-                                vf_buf[idx] =
+                                fluid_fractions[idx] =
                                     h_alpha( cb, ng + ii, ng + jj, ng + kk );
-                                sdf_buf[idx] =
+                                signed_distances[idx] =
                                     h_phi( cb, ng + ii, ng + jj, ng + kk );
-                                ctype_buf[idx] =
+                                cell_classes[idx] =
                                     h_ccls( cb, ng + ii, ng + jj, ng + kk );
                             }
                 }
@@ -431,20 +416,24 @@ std::string writeSiloPlotfile(
                                 static_cast<std::size_t>( ii ) +
                                 static_cast<std::size_t>( bc[0] ) *
                                     static_cast<std::size_t>( jj );
-                            vf_buf[idx] = h_alpha( cb, ng + ii, ng + jj );
-                            sdf_buf[idx] = h_phi( cb, ng + ii, ng + jj );
-                            ctype_buf[idx] = h_ccls( cb, ng + ii, ng + jj );
+                            fluid_fractions[idx] =
+                                h_alpha( cb, ng + ii, ng + jj );
+                            signed_distances[idx] =
+                                h_phi( cb, ng + ii, ng + jj );
+                            cell_classes[idx] = h_ccls( cb, ng + ii, ng + jj );
                         }
                 }
             }
 
-            DBPutQuadvar1( db, "volume_fraction", "mesh", vf_buf.data(),
-                           zone_dims, static_cast<int>( NSD ), nullptr, 0,
-                           silo_dtype, DB_ZONECENT, block_opts );
-            DBPutQuadvar1( db, "signed_distance", "mesh", sdf_buf.data(),
-                           zone_dims, static_cast<int>( NSD ), nullptr, 0,
-                           silo_dtype, DB_ZONECENT, block_opts );
-            DBPutQuadvar1( db, "ibm_cell_type", "mesh", ctype_buf.data(),
+            DBPutQuadvar1( db, "volume_fraction", "mesh",
+                           fluid_fractions.data(), zone_dims,
+                           static_cast<int>( NSD ), nullptr, 0, silo_dtype,
+                           DB_ZONECENT, block_opts );
+            DBPutQuadvar1( db, "signed_distance", "mesh",
+                           signed_distances.data(), zone_dims,
+                           static_cast<int>( NSD ), nullptr, 0, silo_dtype,
+                           DB_ZONECENT, block_opts );
+            DBPutQuadvar1( db, "ibm_cell_type", "mesh", cell_classes.data(),
                            zone_dims, static_cast<int>( NSD ), nullptr, 0,
                            DB_INT, DB_ZONECENT, block_opts );
         }
@@ -479,7 +468,7 @@ std::string writeSiloPlotfile(
             const std::string prefix =
                 ( grp == 0 )
                     ? ""
-                    : ( impl::groupRelativeFilename( base_tag, grp ) + ":" );
+                    : ( silo::groupRelativeFilename( base_tag, grp ) + ":" );
             mesh_paths[g] = prefix + "/block_" + std::to_string( g ) + "/mesh";
             mesh_path_ptrs[g] = mesh_paths[g].c_str();
         }
@@ -503,7 +492,7 @@ std::string writeSiloPlotfile(
                 const std::string prefix =
                     ( grp == 0 )
                         ? ""
-                        : ( impl::groupRelativeFilename( base_tag, grp ) +
+                        : ( silo::groupRelativeFilename( base_tag, grp ) +
                             ":" );
                 var_paths[g] =
                     prefix + "/block_" + std::to_string( g ) + "/" + vname;
@@ -535,7 +524,7 @@ std::string writeSiloPlotfile(
         const auto mode =
             ( step == 0 ) ? std::ios::trunc : ( std::ios::out | std::ios::app );
         std::ofstream visit_file( visit_path, mode );
-        visit_file << impl::groupRelativeFilename( base_tag, 0 ) << '\n';
+        visit_file << silo::groupRelativeFilename( base_tag, 0 ) << '\n';
     }
 
     PMPIO_Finish( baton );

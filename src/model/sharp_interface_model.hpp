@@ -11,35 +11,15 @@
 #ifndef HELIOSK_MODEL_SHARP_INTERFACE_MODEL_HPP
 #define HELIOSK_MODEL_SHARP_INTERFACE_MODEL_HPP
 
+#include "model/eos/stiffened_gas.hpp"
 #include "model/euler_model.hpp"
-#include "model/two_phase_model.hpp"
 
 namespace heliosk
 {
 namespace model
 {
 
-struct SharpPhaseEOS
-{
-    using Params = StiffenedMaterial;
-    KOKKOS_INLINE_FUNCTION static Scalar internalEnergy( Scalar, Scalar p,
-                                                         const Params& m )
-    {
-        return ( p + m.gamma * m.pressure_offset ) / ( m.gamma - 1.0 );
-    }
-    KOKKOS_INLINE_FUNCTION static Scalar pressure( Scalar, Scalar rhoe,
-                                                   const Params& m )
-    {
-        return ( m.gamma - 1.0 ) * rhoe - m.gamma * m.pressure_offset;
-    }
-    KOKKOS_INLINE_FUNCTION static Scalar
-    soundSpeedSquared( Scalar rho, Scalar p, const Params& m )
-    {
-        return m.gamma * ( p + m.pressure_offset ) / rho;
-    }
-};
-
-using SharpPhaseModel = EulerModel<SharpPhaseEOS>;
+using SharpPhaseModel = EulerModel<eos::StiffenedGas>;
 
 struct SharpInterfaceEOS
 {
@@ -57,13 +37,11 @@ struct SharpInterfaceEOS
 
     static bool valid( const Params& p )
     {
-        TwoPhaseEOS::Params materials;
-        materials.liquid = p.liquid;
-        materials.gas = p.gas;
-        materials.surface_tension = p.surface_tension;
-        materials.capillary_cfl = p.capillary_cfl;
-        return Dim == 2 && TwoPhaseEOS::valid( materials ) &&
-               p.reinitialization_interval >= 0 &&
+        return Dim == 2 && eos::StiffenedGas::valid( p.liquid ) &&
+               eos::StiffenedGas::valid( p.gas ) &&
+               std::isfinite( p.surface_tension ) && p.surface_tension >= 0.0 &&
+               std::isfinite( p.capillary_cfl ) && p.capillary_cfl > 0.0 &&
+               p.capillary_cfl <= 1.0 && p.reinitialization_interval >= 0 &&
                p.reinitialization_steps >= 0 &&
                p.reinitialization_steps <= 20 &&
                std::isfinite( p.reinitialization_cfl ) &&
@@ -72,7 +50,6 @@ struct SharpInterfaceEOS
 };
 
 class SharpInterfaceModel
-    : public Model<SharpInterfaceModel, SharpInterfaceEOS::Params>
 {
   public:
     using Phase = SharpPhaseModel;
@@ -82,7 +59,7 @@ class SharpInterfaceModel
     static constexpr bool has_sharp_interface = true;
     static constexpr int phase_components = Dim + 2;
 
-    struct CIdx
+    struct ConservedIndex
     {
         enum
         {
@@ -96,7 +73,7 @@ class SharpInterfaceModel
             ncons = alpha + 1
         };
     };
-    struct PIdx
+    struct PrimitiveIndex
     {
         enum
         {
@@ -112,89 +89,98 @@ class SharpInterfaceModel
         };
     };
 
-    KOKKOS_INLINE_FUNCTION static constexpr int ncons_impl()
+    KOKKOS_INLINE_FUNCTION static constexpr int ncons() noexcept
     {
-        return CIdx::ncons;
+        return ConservedIndex::ncons;
     }
-    KOKKOS_INLINE_FUNCTION static constexpr int nprim_impl()
+    KOKKOS_INLINE_FUNCTION static constexpr int nprim() noexcept
     {
-        return PIdx::nprim;
+        return PrimitiveIndex::nprim;
     }
     KOKKOS_INLINE_FUNCTION static Scalar getDensity( const Scalar* p )
     {
-        return p[PIdx::rho];
+        return p[PrimitiveIndex::rho];
     }
     KOKKOS_INLINE_FUNCTION static constexpr int numMass() { return 2; }
     KOKKOS_INLINE_FUNCTION static constexpr Kokkos::Array<int, 2> massIndices()
     {
-        return { CIdx::liquid, CIdx::gas };
+        return { ConservedIndex::liquid, ConservedIndex::gas };
     }
     KOKKOS_INLINE_FUNCTION static bool isNormalMomentum( int component,
                                                          int dir )
     {
-        return component == CIdx::liquid + 1 + dir ||
-               component == CIdx::gas + 1 + dir;
+        return component == ConservedIndex::liquid + 1 + dir ||
+               component == ConservedIndex::gas + 1 + dir;
     }
     KOKKOS_INLINE_FUNCTION static void
-    consToPrim_impl( const Scalar* u, Scalar* p, const Params& params )
+    consToPrim( const Scalar* u, Scalar* p, const Params& params ) noexcept
     {
-        SharpPhaseModel::consToPrim( u + CIdx::liquid, p + PIdx::liquid,
+        SharpPhaseModel::consToPrim( u + ConservedIndex::liquid,
+                                     p + PrimitiveIndex::liquid,
                                      params.liquid );
-        SharpPhaseModel::consToPrim( u + CIdx::gas, p + PIdx::gas, params.gas );
-        const bool liquid = u[CIdx::phi] >= 0.0;
-        const int selected = liquid ? PIdx::liquid : PIdx::gas;
+        SharpPhaseModel::consToPrim( u + ConservedIndex::gas,
+                                     p + PrimitiveIndex::gas, params.gas );
+        const bool liquid = u[ConservedIndex::phi] >= 0.0;
+        const int selected =
+            liquid ? PrimitiveIndex::liquid : PrimitiveIndex::gas;
         for ( int c = 0; c < phase_components; ++c )
             p[c] = p[selected + c];
-        p[PIdx::liquid_mass_fraction] = liquid ? 1.0 : 0.0;
-        p[PIdx::phi] = u[CIdx::phi];
-        p[PIdx::alpha] = u[CIdx::alpha];
+        p[PrimitiveIndex::liquid_mass_fraction] = liquid ? 1.0 : 0.0;
+        p[PrimitiveIndex::phi] = u[ConservedIndex::phi];
+        p[PrimitiveIndex::alpha] = u[ConservedIndex::alpha];
     }
     KOKKOS_INLINE_FUNCTION static void
-    primToCons_impl( const Scalar* p, Scalar* u, const Params& params )
+    primToCons( const Scalar* p, Scalar* u, const Params& params ) noexcept
     {
-        const Scalar* liquid = p[PIdx::liquid] > 0.0 ? p + PIdx::liquid : p;
-        const Scalar* gas = p[PIdx::gas] > 0.0 ? p + PIdx::gas : p;
-        SharpPhaseModel::primToCons( liquid, u + CIdx::liquid, params.liquid );
-        SharpPhaseModel::primToCons( gas, u + CIdx::gas, params.gas );
-        u[CIdx::phi] = p[PIdx::phi];
-        u[CIdx::alpha] = p[PIdx::alpha];
+        const Scalar* liquid =
+            p[PrimitiveIndex::liquid] > 0.0 ? p + PrimitiveIndex::liquid : p;
+        const Scalar* gas =
+            p[PrimitiveIndex::gas] > 0.0 ? p + PrimitiveIndex::gas : p;
+        SharpPhaseModel::primToCons( liquid, u + ConservedIndex::liquid,
+                                     params.liquid );
+        SharpPhaseModel::primToCons( gas, u + ConservedIndex::gas, params.gas );
+        u[ConservedIndex::phi] = p[PrimitiveIndex::phi];
+        u[ConservedIndex::alpha] = p[PrimitiveIndex::alpha];
     }
-    KOKKOS_INLINE_FUNCTION static void fluxFromPrim_impl( const Scalar* p,
-                                                          int dir, Scalar* f,
-                                                          const Params& params )
+    KOKKOS_INLINE_FUNCTION static void
+    fluxFromPrim( const Scalar* p, int dir, Scalar* f,
+                  const Params& params ) noexcept
     {
-        SharpPhaseModel::fluxFromPrim( p + PIdx::liquid, dir, f + CIdx::liquid,
+        SharpPhaseModel::fluxFromPrim( p + PrimitiveIndex::liquid, dir,
+                                       f + ConservedIndex::liquid,
                                        params.liquid );
-        SharpPhaseModel::fluxFromPrim( p + PIdx::gas, dir, f + CIdx::gas,
-                                       params.gas );
-        f[CIdx::phi] = f[CIdx::alpha] = 0.0;
+        SharpPhaseModel::fluxFromPrim( p + PrimitiveIndex::gas, dir,
+                                       f + ConservedIndex::gas, params.gas );
+        f[ConservedIndex::phi] = f[ConservedIndex::alpha] = 0.0;
     }
-    KOKKOS_INLINE_FUNCTION static void fluxFromCons_impl( const Scalar* u,
-                                                          int dir, Scalar* f,
-                                                          const Params& params )
+    KOKKOS_INLINE_FUNCTION static void
+    fluxFromCons( const Scalar* u, int dir, Scalar* f,
+                  const Params& params ) noexcept
     {
-        Scalar p[PIdx::nprim];
-        consToPrim_impl( u, p, params );
-        fluxFromPrim_impl( p, dir, f, params );
+        Scalar p[PrimitiveIndex::nprim];
+        consToPrim( u, p, params );
+        fluxFromPrim( p, dir, f, params );
     }
     KOKKOS_INLINE_FUNCTION static Scalar
     soundSpeedSquared( const Scalar* p, const Params& params )
     {
-        const auto material = p[PIdx::phi] >= 0.0 ? params.liquid : params.gas;
-        return SharpPhaseEOS::soundSpeedSquared( p[PIdx::rho], p[PIdx::p],
-                                                 material );
+        const auto material =
+            p[PrimitiveIndex::phi] >= 0.0 ? params.liquid : params.gas;
+        return eos::StiffenedGas::soundSpeedSquared(
+            p[PrimitiveIndex::rho], p[PrimitiveIndex::p], material );
     }
     KOKKOS_INLINE_FUNCTION static bool validComposition( const Scalar* u )
     {
-        return Kokkos::isfinite( u[CIdx::phi] ) &&
-               Kokkos::isfinite( u[CIdx::alpha] ) &&
-               u[CIdx::alpha] >= -1.0e-12 && u[CIdx::alpha] <= 1.0 + 1.0e-12;
+        return Kokkos::isfinite( u[ConservedIndex::phi] ) &&
+               Kokkos::isfinite( u[ConservedIndex::alpha] ) &&
+               u[ConservedIndex::alpha] >= -1.0e-12 &&
+               u[ConservedIndex::alpha] <= 1.0 + 1.0e-12;
     }
     //! Both phase extensions must remain thermodynamically admissible during
     //! AMR interpolation, including the phase not selected at the cell center.
     KOKKOS_INLINE_FUNCTION static bool validPhaseStates( const Scalar* p )
     {
-        for ( int offset : { PIdx::liquid, PIdx::gas } )
+        for ( int offset : { PrimitiveIndex::liquid, PrimitiveIndex::gas } )
             if ( !Kokkos::isfinite( p[offset] ) || p[offset] <= 1.0e-13 ||
                  !Kokkos::isfinite( p[offset + Dim + 1] ) ||
                  p[offset + Dim + 1] <= 1.0e-13 )

@@ -1,4 +1,4 @@
-#include "run/solver.hpp"
+#include "solver/compressible_flow.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <filesystem>
 #include <silo.h>
@@ -20,8 +20,8 @@ TEST_CASE( "Laser solver writes SI material and deposition fields to Silo",
     for ( std::size_t d = 0; d < Dim; ++d )
         for ( int side = 0; side < 2; ++side )
             input.boundaries.setFace( d, side,
-                                      d == 0 ? boundary::Type::ZeroGradient
-                                             : boundary::Type::Periodic );
+                                      d == 0 ? boundary::Condition::ZeroGradient
+                                             : boundary::Condition::Periodic );
     input.max_time = 1.0e-16;
     input.max_steps = 1;
     input.laser.enabled = true;
@@ -50,7 +50,7 @@ TEST_CASE( "Laser solver writes SI material and deposition fields to Silo",
     input.output.prefix = "laser";
     input.output.plot_interval = 1;
     input.laser.summary_csv = input.output.output_dir + "/energy.csv";
-    run::Solver solver( MPI_COMM_WORLD, input );
+    solver::CompressibleFlow solver( MPI_COMM_WORLD, input );
     solver.run();
     CHECK( solver.stepCount() == 1 );
     if ( rank == 0 )

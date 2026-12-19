@@ -162,12 +162,12 @@ TEST_CASE( "A tilted spherical quadrupole matches its Cartesian gradient",
                       { return 3 * dot( p ) * dot( p ) - 1; } );
     const droplet::Point x{ 0.25, -0.1, 0.5 };
     const droplet::Point n{ 0, 0, 1 };
-    const auto liquid = impulse.velocity( x, false );
+    const auto properties = impulse.velocity( x, false );
     const auto trace = impulse.velocity( n, true, 0.1 );
     for ( int d = 0; d < 3; ++d )
     {
         REQUIRE(
-            liquid[d] ==
+            properties[d] ==
             Catch::Approx( x[d] - 3 * dot( x ) * axis[d] ).margin( 1.e-12 ) );
         REQUIRE(
             trace[d] ==
@@ -205,16 +205,16 @@ TEST_CASE( "A supplied impulse replaces the prescribed kick across MPI blocks",
 {
     Mesh mesh( MPI_COMM_WORLD, { -2, -2, -2 }, { 2, 2, 2 }, { 16, 16, 16 },
                { false, false, false }, 2, 0, { 8, 8, 8 } );
-    State state( "laser_drop", mesh.localGrid() );
-    const Liquid liquid{ 4, 1, 0, 0, 0 };
+    MixtureState state( "laser_drop", mesh.localGrid() );
+    const PhaseProperties properties{ 4, 1, 0, 0, 0 };
     InitialCondition initial;
     initial.propulsion = 3;
     initial.velocity = { 0, 0, 2 };
     initial.radius = 1;
-    droplet::SurfaceImpulse impulse( 2, initial.radius, liquid.rho_liquid );
+    droplet::SurfaceImpulse impulse( 2, initial.radius, properties.rho_liquid );
     sampleQuadrupole( impulse,
                       []( droplet::Point p ) { return 3 + 4 * p[0] * p[1]; } );
-    initialize( state, mesh, liquid, initial, impulse );
+    initialize( state, mesh, properties, initial, impulse );
     const auto q = state.view();
     const auto low = mesh.blockLowCorners();
     const auto dx = mesh.blockCellSizes();
@@ -232,9 +232,10 @@ TEST_CASE( "A supplied impulse replaces the prescribed kick across MPI blocks",
                     const Scalar y = low( b, 1 ) + ( j - g + 0.5 ) * dx( b, 1 );
                     const droplet::Point exact{ -y, -x, 2 };
                     for ( int d = 0; d < 3; ++d )
-                        error = std::max(
-                            error, std::abs( q( b, i, j, k, d + 1 ) -
-                                             liquid.rho_liquid * exact[d] ) );
+                        error =
+                            std::max( error, std::abs( q( b, i, j, k, d + 1 ) -
+                                                       properties.rho_liquid *
+                                                           exact[d] ) );
                     ++count;
                 }
     MPI_Allreduce( MPI_IN_PLACE, &count, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD );
@@ -250,10 +251,10 @@ TEST_CASE( "VOF initialization conserves off-centre drop volume across blocks",
 {
     Mesh mesh( MPI_COMM_WORLD, { -2, -2, -2 }, { 2, 2, 2 }, { 16, 16, 16 },
                { false, false, false }, 2, 0, { 8, 8, 8 } );
-    State state( "drop", mesh.localGrid() );
-    Liquid liquid{};
-    liquid.rho_liquid = 7000;
-    liquid.rho_gas = 0.7;
+    MixtureState state( "drop", mesh.localGrid() );
+    PhaseProperties properties{};
+    properties.rho_liquid = 7000;
+    properties.rho_gas = 0.7;
     InitialCondition initial;
     initial.center = { 0.13, -0.045, 0.091 };
     initial.radius = 0.76;
@@ -261,7 +262,7 @@ TEST_CASE( "VOF initialization conserves off-centre drop volume across blocks",
     for ( Scalar length : { 0., 1.4 } )
     {
         initial.length = length;
-        initialize( state, mesh, liquid, initial );
+        initialize( state, mesh, properties, initial );
         const auto values = Kokkos::create_mirror_view_and_copy(
             Kokkos::HostSpace(), state.view() );
         const auto own = mesh.localGrid()->indexSpace(
@@ -277,7 +278,7 @@ TEST_CASE( "VOF initialization conserves off-centre drop volume across blocks",
                         volume += c / 64;
                         for ( int d = 0; d < 3; ++d )
                             error += std::abs( values( b, i, j, k, d + 1 ) -
-                                               liquid.density( c ) *
+                                               properties.density( c ) *
                                                    initial.velocity[d] );
                     }
         MPI_Allreduce( MPI_IN_PLACE, &volume, 1, MPI_DOUBLE, MPI_SUM,
@@ -292,7 +293,7 @@ TEST_CASE( "VOF initialization conserves off-centre drop volume across blocks",
     }
     initial.length = 0;
     initial.waves = 1;
-    REQUIRE_THROWS_AS( initialize( state, mesh, liquid, initial ),
+    REQUIRE_THROWS_AS( initialize( state, mesh, properties, initial ),
                        std::invalid_argument );
 }
 
@@ -304,14 +305,14 @@ TEST_CASE( "Rayleigh-Plateau filament volume and neck span periodic blocks",
     constexpr Scalar dx = length / 64;
     Mesh mesh( MPI_COMM_WORLD, { -4, -1, -1 }, { 4, 1, 1 }, { 64, 16, 16 },
                { true, false, false }, 2, 0, { 8, 8, 8 } );
-    State state( "filament", mesh.localGrid() );
-    const Liquid liquid{ 7000, 0.7, 0.0018, 1.e-6, 0.54 };
+    MixtureState state( "filament", mesh.localGrid() );
+    const PhaseProperties properties{ 7000, 0.7, 0.0018, 1.e-6, 0.54 };
     InitialCondition initial;
     initial.center = { dx / 2, 0.02, -0.03 };
     initial.radius = 0.45;
     initial.waves = 2;
     initial.modulation = 0.3;
-    initialize( state, mesh, liquid, initial );
+    initialize( state, mesh, properties, initial );
     const auto q = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
                                                         state.view() );
     const int g = mesh.haloWidth();
@@ -350,15 +351,15 @@ TEST_CASE( "Rayleigh-Plateau filament volume and neck span periodic blocks",
         Catch::Approx( area * length * ( 1 + a * a / 2 ) ).epsilon( 1e-9 ) );
     REQUIRE( neck_area == Catch::Approx( mean_neck ).epsilon( 1e-9 ) );
     initial.modulation = 1;
-    REQUIRE_THROWS_AS( initialize( state, mesh, liquid, initial ),
+    REQUIRE_THROWS_AS( initialize( state, mesh, properties, initial ),
                        std::invalid_argument );
     initial.modulation = 0;
     initial.length = 1;
-    REQUIRE_THROWS_AS( initialize( state, mesh, liquid, initial ),
+    REQUIRE_THROWS_AS( initialize( state, mesh, properties, initial ),
                        std::invalid_argument );
     initial.length = 0;
     initial.propulsion = 1;
-    REQUIRE_THROWS_AS( initialize( state, mesh, liquid, initial ),
+    REQUIRE_THROWS_AS( initialize( state, mesh, properties, initial ),
                        std::invalid_argument );
 }
 

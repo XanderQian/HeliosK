@@ -1,11 +1,11 @@
-#ifndef HELIOSK_LASER_PRESSURE_IMPULSE_HPP
-#define HELIOSK_LASER_PRESSURE_IMPULSE_HPP
-
 //---------------------------------------------------------------------------//
 /*!
   \file pressure_impulse.hpp
   \brief One-way laser loading of a spherical tin drop before VOF evolution.
 */
+#ifndef HELIOSK_LASER_PRESSURE_IMPULSE_HPP
+#define HELIOSK_LASER_PRESSURE_IMPULSE_HPP
+
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -79,7 +79,7 @@ inline PressureImpulse pressureImpulse( const LaserSource& laser,
                                         const AblationPressure& pressure,
                                         const vof::InitialCondition& drop,
                                         Scalar density, const vof::Mesh& mesh,
-                                        vof::State& state )
+                                        vof::MixtureState& state )
 {
     const auto comm = mesh.globalGrid()->comm();
     const vof::Vector center{ drop.center[0], drop.center[1], drop.center[2] };

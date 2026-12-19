@@ -1,7 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "math/precision.hpp"
 #include "mesh/mesh.hpp"
-#include "types.hpp"
 
 using heliosk::Dim;
 using heliosk::mesh::Mesh;

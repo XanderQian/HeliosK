@@ -6,12 +6,12 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
-#include "../test_index.hpp"
+#include "../mesh/conserved_integral.hpp"
 #include "amr/refinement_indicator.hpp"
-#include "boundary/boundary_set.hpp"
-#include "config.hpp"
-#include "field/field.hpp"
+#include "boundary/physical_boundary.hpp"
+#include "mesh/field.hpp"
 #include "mesh/mesh.hpp"
+#include "solver/compressible_scheme.hpp"
 
 using heliosk::Dim;
 using heliosk::EOSParams;
@@ -20,12 +20,12 @@ using heliosk::MemorySpace;
 using heliosk::ModelType;
 using heliosk::Scalar;
 using heliosk::amr::isAdmissibleState;
-using heliosk::boundary::BoundarySet;
-using heliosk::field::Field;
+using heliosk::boundary::DomainBoundary;
+using heliosk::mesh::component;
+using heliosk::mesh::Field;
 using heliosk::mesh::Mesh;
-using heliosk::test::blockAt3;
-using heliosk::test::kmaxBlock3;
-using heliosk::test::kminBlock3;
+using heliosk::test::firstK;
+using heliosk::test::pastLastK;
 
 TEST_CASE( "AdaptiveMesh Halo reproduces smooth linear profiles across 3 "
            "periodic levels and preserves positivity at strong jumps",
@@ -74,23 +74,24 @@ TEST_CASE( "AdaptiveMesh Halo reproduces smooth linear profiles across 3 "
     }
     REQUIRE( mesh.globalGrid()->checkBalanceInvariant() );
 
-    using FieldT = Field<Scalar, Dim, ModelType::CIdx::ncons,
+    using FieldT = Field<Scalar, Dim, ModelType::ConservedIndex::ncons,
                          Cabana::Grid::Cell, LayoutType, MemorySpace>;
     FieldT field( "u", mesh.localGrid() );
-    BoundarySet<ModelType, Dim> bc;
+    DomainBoundary<ModelType, Dim> bc;
 
-    const heliosk::amr::AdmissibleStatePred<ModelType> is_admissible{ params };
+    const heliosk::amr::AdmissibleProlongation<ModelType> is_admissible{
+        params };
     auto fill_level_bc = [&]( const int level )
     { bc.fillPhysicalBoundaries( mesh, field, params, level ); };
 
     auto exactCons = [&]( const Scalar x, const Scalar y, Scalar* C )
     {
-        Scalar P[ModelType::PIdx::nprim]{};
-        P[ModelType::PIdx::rho] =
+        Scalar P[ModelType::PrimitiveIndex::nprim]{};
+        P[ModelType::PrimitiveIndex::rho] =
             Scalar( 2.0 ) + Scalar( 0.25 ) * x + Scalar( 0.15 ) * y;
-        P[ModelType::PIdx::u] = Scalar( 0.3 );
-        P[ModelType::PIdx::u + 1] = Scalar( -0.2 );
-        P[ModelType::PIdx::p] =
+        P[ModelType::PrimitiveIndex::u] = Scalar( 0.3 );
+        P[ModelType::PrimitiveIndex::u + 1] = Scalar( -0.2 );
+        P[ModelType::PrimitiveIndex::p] =
             Scalar( 1.5 ) + Scalar( 0.1 ) * x + Scalar( 0.2 ) * y;
         ModelType::primToCons( P, C, params );
     };
@@ -111,16 +112,17 @@ TEST_CASE( "AdaptiveMesh Halo reproduces smooth linear profiles across 3 "
             const auto x0 = ggrid.blockLowCorner( blk );
             const Scalar dx = ggrid.cellSize( blk.level, 0 );
             const Scalar dy = ggrid.cellSize( blk.level, 1 );
-            for ( long k = kminBlock3( own ); k < kmaxBlock3( own ); ++k )
+            for ( long k = firstK( own ); k < pastLastK( own ); ++k )
                 for ( long j = own.min( 2 ); j < own.max( 2 ); ++j )
                     for ( long i = own.min( 1 ); i < own.max( 1 ); ++i )
                     {
-                        Scalar C[ModelType::CIdx::ncons];
+                        Scalar C[ModelType::ConservedIndex::ncons];
                         exactCons( x0[0] + ( ( i - ng ) + Scalar( 0.5 ) ) * dx,
                                    x0[1] + ( ( j - ng ) + Scalar( 0.5 ) ) * dy,
                                    C );
-                        for ( int m = 0; m < ModelType::CIdx::ncons; ++m )
-                            blockAt3( h, lid, i, j, k, m ) = C[m];
+                        for ( int m = 0; m < ModelType::ConservedIndex::ncons;
+                              ++m )
+                            component( h, lid, i, j, k, m ) = C[m];
                     }
         }
         Kokkos::deep_copy( field.view(), h );
@@ -147,7 +149,7 @@ TEST_CASE( "AdaptiveMesh Halo reproduces smooth linear profiles across 3 "
                 continue;
             }
 
-            for ( long k = kminBlock3( ghost ); k < kmaxBlock3( ghost ); ++k )
+            for ( long k = firstK( ghost ); k < pastLastK( ghost ); ++k )
                 for ( long j = ghost.min( 2 ); j < ghost.max( 2 ); ++j )
                     for ( long i = ghost.min( 1 ); i < ghost.max( 1 ); ++i )
                     {
@@ -155,13 +157,14 @@ TEST_CASE( "AdaptiveMesh Halo reproduces smooth linear profiles across 3 "
                             x0[0] + ( ( i - ng ) + Scalar( 0.5 ) ) * dx;
                         const Scalar y =
                             x0[1] + ( ( j - ng ) + Scalar( 0.5 ) ) * dy;
-                        Scalar Cex[ModelType::CIdx::ncons];
+                        Scalar Cex[ModelType::ConservedIndex::ncons];
                         exactCons( x, y, Cex );
-                        for ( int m = 0; m < ModelType::CIdx::ncons; ++m )
+                        for ( int m = 0; m < ModelType::ConservedIndex::ncons;
+                              ++m )
                         {
                             local_max_err = std::max(
                                 local_max_err,
-                                std::abs( blockAt3( h, lid, i, j, k, m ) -
+                                std::abs( component( h, lid, i, j, k, m ) -
                                           Cex[m] ) );
                         }
                     }
@@ -182,23 +185,24 @@ TEST_CASE( "AdaptiveMesh Halo reproduces smooth linear profiles across 3 "
             const auto& blk = ggrid.localLeaf( static_cast<int>( lid ) );
             const auto x0 = ggrid.blockLowCorner( blk );
             const Scalar dx = ggrid.cellSize( blk.level, 0 );
-            for ( long k = kminBlock3( own ); k < kmaxBlock3( own ); ++k )
+            for ( long k = firstK( own ); k < pastLastK( own ); ++k )
                 for ( long j = own.min( 2 ); j < own.max( 2 ); ++j )
                     for ( long i = own.min( 1 ); i < own.max( 1 ); ++i )
                     {
                         const Scalar x =
                             x0[0] + ( ( i - ng ) + Scalar( 0.5 ) ) * dx;
-                        Scalar P[ModelType::PIdx::nprim]{};
-                        P[ModelType::PIdx::rho] =
+                        Scalar P[ModelType::PrimitiveIndex::nprim]{};
+                        P[ModelType::PrimitiveIndex::rho] =
                             ( x < Scalar( 2.0 ) ) ? 10.0 : 0.01;
-                        P[ModelType::PIdx::u] =
+                        P[ModelType::PrimitiveIndex::u] =
                             ( x < Scalar( 2.0 ) ) ? 25.0 : -15.0;
-                        P[ModelType::PIdx::p] =
+                        P[ModelType::PrimitiveIndex::p] =
                             ( x < Scalar( 2.0 ) ) ? 1.0e4 : 1.0e-2;
-                        Scalar C[ModelType::CIdx::ncons];
+                        Scalar C[ModelType::ConservedIndex::ncons];
                         ModelType::primToCons( P, C, params );
-                        for ( int m = 0; m < ModelType::CIdx::ncons; ++m )
-                            blockAt3( h, lid, i, j, k, m ) = C[m];
+                        for ( int m = 0; m < ModelType::ConservedIndex::ncons;
+                              ++m )
+                            component( h, lid, i, j, k, m ) = C[m];
                     }
         }
         Kokkos::deep_copy( field.view(), h );
@@ -209,17 +213,18 @@ TEST_CASE( "AdaptiveMesh Halo reproduces smooth linear profiles across 3 "
         int bad = 0;
         for ( long lid = ghost.min( 0 ); lid < ghost.max( 0 ); ++lid )
         {
-            for ( long k = kminBlock3( ghost ); k < kmaxBlock3( ghost ); ++k )
+            for ( long k = firstK( ghost ); k < pastLastK( ghost ); ++k )
                 for ( long j = ghost.min( 2 ); j < ghost.max( 2 ); ++j )
                     for ( long i = ghost.min( 1 ); i < ghost.max( 1 ); ++i )
                     {
-                        Scalar C[ModelType::CIdx::ncons];
-                        Scalar P[ModelType::PIdx::nprim];
-                        for ( int m = 0; m < ModelType::CIdx::ncons; ++m )
-                            C[m] = blockAt3( hafter, lid, i, j, k, m );
+                        Scalar C[ModelType::ConservedIndex::ncons];
+                        Scalar P[ModelType::PrimitiveIndex::nprim];
+                        for ( int m = 0; m < ModelType::ConservedIndex::ncons;
+                              ++m )
+                            C[m] = component( hafter, lid, i, j, k, m );
                         ModelType::consToPrim( C, P, params );
-                        if ( !( P[ModelType::PIdx::rho] > 0.0 &&
-                                P[ModelType::PIdx::p] > 0.0 ) )
+                        if ( !( P[ModelType::PrimitiveIndex::rho] > 0.0 &&
+                                P[ModelType::PrimitiveIndex::p] > 0.0 ) )
                         {
                             ++bad;
                         }

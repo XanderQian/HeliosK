@@ -4,7 +4,10 @@
 
 ## CPU build
 
-The [Conda environment](../environment.yml) provides a C++20 toolchain,
+Host builds require C++23. For a CUDA-enabled Kokkos build, CMake checks
+the compiler and falls back to C++20 if it cannot compile C++23.
+
+The [Conda environment](../environment.yml) provides the host compiler,
 CMake 3.28 or newer, Ninja, Open MPI and Catch2 3. CMake looks for Catch2
 during configuration, even when building only the solver. The dependency
 script also uses Git, curl, tar and `sha256sum`.
@@ -52,6 +55,40 @@ Use `amr.enable: true` with a positive `amr.max_level` for block refinement.
 HeliosK maintains 2:1 balance, synchronizes coarse and fine fluxes, and
 transfers conserved states when the mesh changes. The
 [adaptive Sod case](../examples/sod_amr.yaml) uses three refinement levels.
+
+## Source map
+
+[The executable](../src/main.cpp) starts MPI and Kokkos, then runs either
+[compressible flow](../src/solver/compressible_flow.cpp) or
+[incompressible VOF](../src/solver/incompressible_vof.cpp). The directories
+under [test](../test/) mirror the source modules.
+
+| To inspect | Start here |
+| --- | --- |
+| Case setup | [Initial conditions](../src/initial_conditions/flow_cases.hpp), [domain boundaries](../src/boundary/physical_boundary.hpp), [immersed walls](../src/ibm/) |
+| State and material laws | [Conservation laws](../src/model/conservation_laws.hpp), [equations of state](../src/model/eos/), [ionization](../src/physics/ionization.hpp) |
+| Spatial discretization | [Face reconstruction](../src/hydro/reconstruction/), [Riemann fluxes](../src/hydro/riemann/), [flux divergence](../src/finite_volume/flux_divergence.hpp), [positivity](../src/hydro/positivity.hpp) |
+| Time integration | [CFL bounds](../src/time_integrator/cfl.hpp), [explicit Runge–Kutta stages](../src/time_integrator/explicit_runge_kutta.hpp) |
+| Material interfaces | [Conservative level set](../src/multiphase/conservative_level_set.hpp), [ghost fluid method](../src/multiphase/ghost_fluid.hpp), [PLIC](../src/vof/plic.hpp), [pressure projection](../src/vof/pressure_projection.hpp) |
+| Laser coupling | [Plasma energy deposition](../src/laser/energy_deposition.cpp), [surface pressure impulse](../src/laser/pressure_impulse.hpp) |
+| Shared operations | [Vector algebra and slope limiting](../src/math/), [mesh and fields](../src/mesh/), [refinement](../src/amr/), [input and output](../src/io/) |
+
+### Migrating C++ cases
+
+Existing YAML inputs and Silo output formats are unchanged. For a custom
+C++ case, update the includes and names below, then rebuild.
+
+- Replace `config.hpp` with [`model/compressible_state.hpp`](../src/model/compressible_state.hpp)
+  for `ModelType`, `EOSParams`, `FlowMesh` and `ConservedField`. Include
+  [`solver/compressible_scheme.hpp`](../src/solver/compressible_scheme.hpp) for numerical schemes.
+- Use `solver::CompressibleFlow` for `run::Solver` and `solver::IncompressibleVof`
+  for `run::InsVofSolver`. The `cases`, `equation` and `field` namespaces
+  are now `initial_conditions`, `finite_volume` and `mesh`.
+- Use `model::NavierStokesModel` for `model::NSModel`. Access state components
+  through `ConservedIndex` and `PrimitiveIndex` (formerly `CIdx` and `PIdx`).
+- In the VOF solver, `MixtureState` holds volume fraction and momentum,
+  `PhaseProperties` describes both fluids, and `PressureProjection` enforces
+  incompressibility. Use `readDropletInput` to parse `DropletInput`.
 
 ## Testing
 
@@ -106,8 +143,8 @@ wait for all ghost levels. Cut cells, material extensions and the laser
 
 ## Compressible flow
 
-The [compile-time policies](../src/config.hpp) select reconstruction, Riemann
-solver and time integrator. Options for Euler flow include WENO and TENO
+The [compressible scheme](../src/solver/compressible_scheme.hpp) selects the
+reconstruction, Riemann solver and time integrator. Euler flow supports WENO and TENO
 reconstruction, HLL, HLLE and HLLC fluxes, and explicit Euler or SSPRK3
 integration.
 

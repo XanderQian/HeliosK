@@ -1,11 +1,11 @@
-#ifndef HELIOSK_VOF_REFINEMENT_HPP
-#define HELIOSK_VOF_REFINEMENT_HPP
-
 //---------------------------------------------------------------------------//
 /*!
   \file refinement.hpp
   \brief Interface band marking and conservative parent-to-child geometry.
 */
+#ifndef HELIOSK_VOF_REFINEMENT_HPP
+#define HELIOSK_VOF_REFINEMENT_HPP
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -16,7 +16,7 @@
 #include <vector>
 
 #include "vof/initial_condition.hpp"
-#include "vof/interface.hpp"
+#include "vof/plic.hpp"
 #include "vof/sheet_geometry.hpp"
 
 namespace heliosk
@@ -32,7 +32,7 @@ namespace vof
 */
 struct PhaseTransfer
 {
-    Liquid liquid;
+    PhaseProperties properties;
 
     KOKKOS_INLINE_FUNCTION bool operator()( const Scalar* u ) const
     {
@@ -53,7 +53,8 @@ struct PhaseTransfer
             hi[d] = sign[d] < 0 ? 0 : 0.5;
         }
         out[0] = fraction( reconstruct( q, b, p[0], p[1], p[2] ), lo, hi );
-        const Scalar ratio = liquid.density( out[0] ) / liquid.density( c );
+        const Scalar ratio =
+            properties.density( out[0] ) / properties.density( c );
         for ( int m = 1; m < 4; ++m )
             out[m] = ratio * q( b, p[0], p[1], p[2], m );
         return true;
@@ -196,7 +197,7 @@ class RefinementTargets
         }
 
         const auto& shape = _grid->shape();
-        auto descend = [&]( auto&& self, const Mesh::block_id_type& block,
+        auto descend = [&]( auto&& self, const Mesh::BlockId& block,
                             const Index& corner, const Index& size ) -> void
         {
             const int gid = _grid->findLeafGid( block );
@@ -233,7 +234,7 @@ class RefinementTargets
                       ++k )
                 {
                     const Index index{ i, j, k };
-                    Mesh::block_id_type root{};
+                    Mesh::BlockId root{};
                     Index corner;
                     for ( int d = 0; d < 3; ++d )
                     {
@@ -269,7 +270,7 @@ class RefinementTargets
     }
 
   private:
-    std::shared_ptr<const Mesh::global_grid_type> _grid;
+    std::shared_ptr<const Mesh::GlobalGrid> _grid;
     std::vector<signed char> _target;
 };
 
@@ -280,7 +281,7 @@ class RefinementTargets
   across intermediate changes to leaf indices and MPI ownership.
 */
 inline std::vector<Cabana::Grid::RefineFlag>
-interfaceFlags( const Mesh& mesh, State& state, int padding,
+interfaceFlags( const Mesh& mesh, MixtureState& state, int padding,
                 const GeometryConfig& geometry = {},
                 const Faces<1>* velocity = nullptr, Scalar horizon = 0,
                 std::vector<SheetSection>* forecasts = nullptr )
@@ -378,8 +379,8 @@ interfaceFlags( const Mesh& mesh, State& state, int padding,
 
 //---------------------------------------------------------------------------//
 //! Rebuild only after a topology change. The old array retains its old grid.
-inline bool regrid( Mesh& mesh, State& state, Liquid liquid, int padding,
-                    const GeometryConfig& geometry = {},
+inline bool regrid( Mesh& mesh, MixtureState& state, PhaseProperties properties,
+                    int padding, const GeometryConfig& geometry = {},
                     const Faces<1>* velocity = nullptr, Scalar horizon = 0 )
 {
     if ( mesh.maxLevel() == 0 )
@@ -402,10 +403,10 @@ inline bool regrid( Mesh& mesh, State& state, Liquid liquid, int padding,
                           Flag::Keep );
         if ( !mesh.adapt( flags, 0 ) )
             break;
-        State next( "vof_state", mesh.localGrid() );
+        MixtureState next( "vof_state", mesh.localGrid() );
         Cabana::Grid::transferAdaptiveArrayOnRegrid(
             *old_grid, state.array(), *mesh.localGrid(), next.array(),
-            PhaseTransfer{ liquid } );
+            PhaseTransfer{ properties } );
         state = std::move( next );
         changed = true;
     }
