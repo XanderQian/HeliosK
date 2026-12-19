@@ -29,18 +29,18 @@ TEST_CASE( "Positive Mach 5 wake stencils can undershoot at the face",
     face[0] = left;
     face[1] = 3;
     face[Gas::PIdx::p] = 0.5;
-    const Scalar theta = hydro::limitFaceState<Gas>( center, face );
+    const Scalar theta = hydro::limitFaceState<Gas>( center, face, {} );
     CHECK( theta > 0 );
     CHECK( theta < 1 );
     CHECK( face[0] > hydro::density_min );
     CHECK( face[1] == Catch::Approx( 3 * theta ) );
     CHECK( face[Gas::PIdx::p] == Catch::Approx( 1 - 0.5 * theta ) );
-    CHECK( hydro::limitFaceState<Gas>( center, face ) == 1 );
+    CHECK( hydro::limitFaceState<Gas>( center, face, {} ) == 1 );
     face[Gas::PIdx::p] = -100;
-    CHECK( hydro::limitFaceState<Gas>( center, face ) < 1 );
+    CHECK( hydro::limitFaceState<Gas>( center, face, {} ) < 1 );
     CHECK( face[Gas::PIdx::p] > hydro::pressure_min );
     face[1] = std::numeric_limits<Scalar>::quiet_NaN();
-    CHECK( hydro::limitFaceState<Gas>( center, face ) == 0 );
+    CHECK( hydro::limitFaceState<Gas>( center, face, {} ) == 0 );
     for ( int c = 0; c < Gas::nprim(); ++c )
         CHECK( face[c] == center[c] );
 }

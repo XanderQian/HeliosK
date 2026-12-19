@@ -110,6 +110,31 @@ struct TwoPhaseEOS
     {
         return coefficient( alpha, p ) * pressure + offset( alpha, p );
     }
+
+    //! With rho*e = A*p + B, the frozen mixture has gamma = 1 + 1/A
+    //! and p_inf = B/(A+1). Use the pure-phase limit for roundoff at
+    //! the endpoints, consistent with the bounded face fractions.
+    KOKKOS_INLINE_FUNCTION static Scalar frozenPressureOffset( Scalar alpha,
+                                                               const Params& p )
+    {
+        if ( alpha <= 0 )
+            return p.gas.pressure_offset;
+        if ( alpha >= 1 )
+            return p.liquid.pressure_offset;
+        return offset( alpha, p ) / ( 1.0 + coefficient( alpha, p ) );
+    }
+
+    //! Kapila uses the individual phase bulk moduli in Wood's relation.
+    //! Only the frozen volume model admits tension on the mixture alone.
+    KOKKOS_INLINE_FUNCTION static bool admissiblePressure( Scalar alpha,
+                                                           Scalar pressure,
+                                                           const Params& p,
+                                                           Scalar minimum )
+    {
+        if ( !p.compressible_volume_fraction )
+            pressure += frozenPressureOffset( alpha, p );
+        return Kokkos::isfinite( pressure ) && pressure > minimum;
+    }
 };
 
 class TwoPhaseModel : public Model<TwoPhaseModel, TwoPhaseEOS::Params>
@@ -210,10 +235,11 @@ class TwoPhaseModel : public Model<TwoPhaseModel, TwoPhaseEOS::Params>
     KOKKOS_INLINE_FUNCTION static Scalar
     frozenSoundSpeedSquared( const Scalar* p, const Params& params )
     {
-        const Scalar a = EOSType::coefficient( p[PIdx::alpha], params );
-        return ( ( a + 1.0 ) * p[PIdx::p] +
-                 EOSType::offset( p[PIdx::alpha], params ) ) /
-               ( a * p[PIdx::rho] );
+        const Scalar alpha = p[PIdx::alpha];
+        const Scalar a = EOSType::coefficient( alpha, params );
+        const Scalar shifted =
+            p[PIdx::p] + EOSType::frozenPressureOffset( alpha, params );
+        return ( a + 1.0 ) * shifted / ( a * p[PIdx::rho] );
     }
 
     //! Equilibrium acoustic speed (Wood) when phase volumes can respond to

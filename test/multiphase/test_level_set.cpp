@@ -6,6 +6,7 @@
 #include "case/two_phase_droplet.hpp"
 #include "equation/rhs.hpp"
 #include "laser/optics.hpp"
+#include "laser/plasma_state.hpp"
 #include "run/solver.hpp"
 #include <array>
 #include <catch2/catch_approx.hpp>
@@ -85,6 +86,7 @@ io::SimulationInput twoPhaseInput( int resolution = 16 )
 struct LinearContact
 {
     using ModelType = model::TwoPhaseModel;
+    Scalar pressure = 2;
     KOKKOS_INLINE_FUNCTION void
     operator()( const Kokkos::Array<Scalar, Dim>&,
                 const Kokkos::Array<Scalar, Dim>& xi, Scalar* u,
@@ -99,7 +101,7 @@ struct LinearContact
             p[M::PIdx::u + d] = 0.5;
         }
         p[M::PIdx::rho] = 1;
-        p[M::PIdx::p] = 2;
+        p[M::PIdx::p] = pressure;
         p[M::PIdx::alpha] = p[M::PIdx::liquid_mass_fraction] = alpha;
         M::primToCons( p, u, params );
     }
@@ -141,10 +143,7 @@ TwoPhaseMeasures measureTwoPhase( const run::Solver& solver,
                     for ( int n = 0; n < M::ncons(); ++n )
                         c[n] = multiphase::cellAt( u, b, i, j, k, n );
                     M::consToPrim( c, p, solver.params() );
-                    for ( int n = 0; n < M::ncons(); ++n )
-                        if ( !std::isfinite( c[n] ) )
-                            ++local.invalid;
-                    if ( !M::validComposition( c ) || !( p[M::PIdx::p] > 0.0 ) )
+                    if ( !hydro::isAdmissibleState<M>( c, solver.params() ) )
                         ++local.invalid;
                     const Scalar alpha = p[M::PIdx::alpha];
                     const Scalar x = x0( b, 0 ) + ( i - ng + 0.5 ) * dx( b, 0 );
@@ -265,6 +264,37 @@ TEST_CASE( "Stationary two-material interface preserves pressure and extensive "
         CHECK( after.totals[c] ==
                Catch::Approx( before.totals[c] ).epsilon( 1.0e-11 ) );
     CHECK( solver.time() == Catch::Approx( input.max_time ) );
+}
+
+TEST_CASE( "Frozen SG tension survives SSPRK3 while plasma checks each phase",
+           "[multiphase][mpi][run][laser][positivity]" )
+{
+    auto input = test::twoPhaseInput();
+    input.eos_params.compression_speed = 0;
+    input.two_phase.pressure = -0.25;
+    // Put the entire periodic domain in pure liquid.
+    input.two_phase.radius = 3;
+    run::Solver solver( MPI_COMM_WORLD, input );
+    auto plasma = [&]()
+    {
+        solver.prepareStateForRhs( solver.state() );
+        laser::buildPlasmaField<ModelType>( solver.state(), solver.mesh(),
+                                            solver.params(),
+                                            input.laser.plasma );
+    };
+    CHECK_NOTHROW( plasma() );
+    solver.run();
+    const auto after = test::measureTwoPhase( solver, input );
+    CHECK( solver.time() == Catch::Approx( input.max_time ) );
+    CHECK( after.invalid == 0 );
+    CHECK( after.pressure_error < 1.e-11 );
+
+    // The same pressure supports real frozen waves in this mixture, but
+    // would imply a negative temperature for the ideal gas component.
+    cases::initializeCase( solver.mesh(), solver.state(), solver.params(),
+                           test::LinearContact{ input.two_phase.pressure } );
+    CHECK( test::measureTwoPhase( solver, input ).invalid == 0 );
+    CHECK_THROWS_AS( plasma(), std::runtime_error );
 }
 
 TEST_CASE( "Translating two-material droplet moves its interface and converges",
@@ -487,6 +517,21 @@ TEST_CASE( "Two-phase input validates independent materials and rejects "
     const auto input = io::parseInputString( text );
     CHECK( input.eos_params.liquid.gamma == 4.4 );
     CHECK( input.eos_params.gas.gamma == 1.4 );
+    auto fixed = YAML::Load( text );
+    std::array<Scalar, ModelType::nprim()> prim{};
+    using P = ModelType::PIdx;
+    prim[P::rho] = 1000;
+    prim[P::alpha] = prim[P::liquid_mass_fraction] = 1;
+    prim[P::p] = -0.25;
+    fixed["boundary"]["x_lo"] = "fixed_value";
+    fixed["boundary"]["x_lo_prim"] = prim;
+    CHECK_NOTHROW( io::parseInputString( YAML::Dump( fixed ) ) );
+    fixed["multiphase"]["compressible_volume_fraction"] = true;
+    CHECK_THROWS( io::parseInputString( YAML::Dump( fixed ) ) );
+    fixed["multiphase"]["compressible_volume_fraction"] = false;
+    prim[P::alpha] = prim[P::liquid_mass_fraction] = 0;
+    fixed["boundary"]["x_lo_prim"] = prim;
+    CHECK_THROWS( io::parseInputString( YAML::Dump( fixed ) ) );
     CHECK_THROWS( io::parseInputString( text + "  phase_change: true\n" ) );
     if constexpr ( Dim == 2 )
     {

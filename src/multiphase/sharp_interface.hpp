@@ -339,7 +339,8 @@ reconstructPhase( const View& u, int b, int i, int j, int dir, int phase,
             minmod( minmod( 2.0 * dl, 2.0 * dr ), 0.5 * ( dl + dr ) );
         face[c] = center[c] + 0.5 * sign * slope;
     }
-    hydro::limitFaceState<Phase>( center, face );
+    hydro::limitFaceState<Phase>( center, face,
+                                  phase == 0 ? params.liquid : params.gas );
 }
 
 template <int Dir, class Field, class Face, class Mesh>

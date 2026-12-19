@@ -1,3 +1,4 @@
+#include "amr/refinement_indicator.hpp"
 #include "hydro/positivity.hpp"
 #include "model/two_phase_model.hpp"
 #include "multiphase/level_set.hpp"
@@ -76,6 +77,86 @@ TEST_CASE( "Two-phase EOS recovers each pure material and mixture pressure",
     }
     params.liquid.pressure_offset = -1.0;
     CHECK_FALSE( model::TwoPhaseEOS::valid( params ) );
+}
+
+TEST_CASE( "Frozen mixture pressure admissibility follows the acoustic offset",
+           "[multiphase][model][positivity]" )
+{
+    using M = model::TwoPhaseModel;
+    using P = M::PIdx;
+    M::Params params;
+    params.liquid = { 2.0, 5.0 };
+    params.gas = { 1.5, 0.0 };
+
+    const auto check = [&]( Scalar alpha, Scalar pressure, bool expected )
+    {
+        CAPTURE( alpha, pressure, params.compressible_volume_fraction );
+        Scalar p[M::nprim()]{}, u[M::ncons()];
+        p[P::rho] = 1.0 + 9.0 * alpha;
+        p[P::liquid_mass_fraction] = 10.0 * alpha / p[P::rho];
+        p[P::alpha] = alpha;
+        p[P::p] = pressure;
+        M::primToCons( p, u, params );
+        const auto error =
+            expected ? hydro::StateError::None : hydro::StateError::Pressure;
+        CHECK( hydro::stateError<M>( u, params ) == error );
+        const amr::AdmissibleStatePred<M> admissible{ params };
+        CHECK( admissible( u ) == expected );
+    };
+    check( 0.0, -0.1, false );
+    check( 0.0, hydro::pressure_min, false );
+    check( 0.0, 2.0 * hydro::pressure_min, true );
+    check( 1.0, -4.0, true );
+    check( 1.0, -5.0, false );
+    check( 1.0, -5.1, false );
+    // At alpha=1/2, A=1.5, B=5, so the acoustic offset is exactly 2.
+    check( 0.5, 0.0, true );
+    check( 0.5, -1.99, true );
+    check( 0.5, -2.0, false );
+    check( 0.5, -2.01, false );
+    params.gas.pressure_offset = 1.0;
+    check( 0.0, -0.9, true );
+    check( 0.0, -1.0, false );
+    check( 0.5, -2.5, true );
+    check( 0.5, -2.7, false );
+
+    // Pressure and composition of the first rejected Mach 2 water-drop stage.
+    params.liquid = { 4.4, 6.0e8 };
+    params.gas = { 1.4, 0.0 };
+    check( 0.763370322093993, -3924.813513934489, true );
+    params.compressible_volume_fraction = true;
+    check( 0.763370322093993, -3924.813513934489, false );
+    check( 0.5, 101325.0, true );
+}
+
+TEST_CASE(
+    "Energy flux limiting permits tension up to the frozen mixture bound",
+    "[multiphase][model][positivity]" )
+{
+    using M = model::TwoPhaseModel;
+    M::Params params;
+    params.liquid = { 2.0, 5.0 };
+    params.gas = { 1.5, 0.0 };
+    Scalar p[M::nprim()]{}, u[M::ncons()], flux[M::ncons()],
+        reference[M::ncons()];
+    p[M::PIdx::rho] = 5.5;
+    p[M::PIdx::liquid_mass_fraction] = 5.0 / 5.5;
+    p[M::PIdx::alpha] = 0.5;
+    p[M::PIdx::p] = -1.0;
+    M::primToCons( p, u, params );
+    M::fluxFromCons( u, 0, reference, params );
+    M::fluxFromCons( u, 0, flux, params );
+    Scalar velocity = 0.0;
+    // With beta=1/2, the two trial pressures are -1 +/- flux[E]/3.
+    flux[M::CIdx::E] = 1.5;
+    CHECK( hydro::limitFlux<M>( u, u, flux, velocity, 0, 0.5, params ) == 1 );
+    flux[M::CIdx::E] = 6.0;
+    const Scalar theta =
+        hydro::limitFlux<M>( u, u, flux, velocity, 0, 0.5, params );
+    CHECK( theta == Catch::Approx( 0.5 ).margin( 1.0e-8 ) );
+    for ( Scalar weight : { -0.5, 0.5 } )
+        CHECK( hydro::admissibleContribution<M>( u, flux, weight, velocity,
+                                                 params, reference, 0.0 ) );
 }
 
 TEST_CASE( "Interface regularization transports material energy consistently",
@@ -267,9 +348,9 @@ TEST_CASE( "Capillary pressure reconstruction preserves a resting Laplace jump",
                 10.0 * alpha / p[side][M::PIdx::rho];
             p[side][M::PIdx::p] = 2.0 + jump * alpha;
         }
-        multiphase::reconstructCapillaryPressure(
-            p[0], p[1],
-            jump * ( p[1][M::PIdx::alpha] - p[0][M::PIdx::alpha] ) );
+        REQUIRE( multiphase::reconstructCapillaryPressure(
+            p[0], p[1], jump * ( p[1][M::PIdx::alpha] - p[0][M::PIdx::alpha] ),
+            params ) );
         CHECK( p[0][M::PIdx::p] == Catch::Approx( p[1][M::PIdx::p] ) );
         Scalar flux[M::ncons()], velocity;
         using Wave = riemann::RoeAverage<M, hydro::Adiabatic<M>>;
@@ -283,9 +364,27 @@ TEST_CASE( "Capillary pressure reconstruction preserves a resting Laplace jump",
     Scalar left[M::nprim()]{}, right[M::nprim()]{};
     left[M::PIdx::p] = 0.1;
     right[M::PIdx::p] = 0.2;
-    multiphase::reconstructCapillaryPressure( left, right, 1.0 );
+    CHECK_FALSE(
+        multiphase::reconstructCapillaryPressure( left, right, 1.0, params ) );
     CHECK( left[M::PIdx::p] == 0.1 );
     CHECK( right[M::PIdx::p] == 0.2 );
+
+    params.liquid = { 2.0, 5.0 };
+    params.gas = { 1.5, 0.0 };
+    right[M::PIdx::alpha] = 0.5;
+    params.compressible_volume_fraction = true;
+    CHECK_FALSE(
+        multiphase::reconstructCapillaryPressure( left, right, 1.0, params ) );
+    params.compressible_volume_fraction = false;
+    REQUIRE(
+        multiphase::reconstructCapillaryPressure( left, right, 1.0, params ) );
+    CHECK( left[M::PIdx::p] == Catch::Approx( 0.6 ) );
+    CHECK( right[M::PIdx::p] == Catch::Approx( -0.3 ) );
+    // The next jump would drive the mixed side below its -2 pressure bound.
+    CHECK_FALSE(
+        multiphase::reconstructCapillaryPressure( left, right, 4.0, params ) );
+    CHECK( left[M::PIdx::p] == Catch::Approx( 0.6 ) );
+    CHECK( right[M::PIdx::p] == Catch::Approx( -0.3 ) );
 }
 
 TEST_CASE(

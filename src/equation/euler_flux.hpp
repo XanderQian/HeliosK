@@ -71,9 +71,9 @@ struct EulerFace
         Scalar pl[nprim], pr[nprim], flux[ncons];
         hydro::reconstructPrimitives<Reconstruction>( primitive, pl, pr );
         const Scalar theta_l =
-            hydro::limitFaceState<Model>( primitive[radius - 1], pl );
+            hydro::limitFaceState<Model>( primitive[radius - 1], pl, params );
         const Scalar theta_r =
-            hydro::limitFaceState<Model>( primitive[radius], pr );
+            hydro::limitFaceState<Model>( primitive[radius], pr, params );
         if ( ( theta_l < 1 || theta_r < 1 ) && counts.data() )
             Kokkos::atomic_add( &counts( 0 ), 1ULL );
         Riemann::solve( params, pl, pr, Dir, flux );

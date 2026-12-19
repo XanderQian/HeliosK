@@ -397,16 +397,6 @@ SimulationInput parseNode( const YAML::Node& root )
                                 " entries must be finite" );
                         }
                     }
-                    if constexpr ( requires { ModelType::PIdx::rho; } )
-                    {
-                        if ( prim[ModelType::PIdx::rho] <= Scalar( 0.0 ) ||
-                             prim[ModelType::PIdx::p] <= Scalar( 0.0 ) )
-                        {
-                            throw std::runtime_error(
-                                "boundary." + prim_key +
-                                " requires positive density and pressure" );
-                        }
-                    }
                     std::array<Scalar, ModelType::CIdx::ncons> cons{};
                     ModelType::primToCons( prim.data(), cons.data(),
                                            cfg.eos_params );

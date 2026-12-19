@@ -59,7 +59,8 @@ tin target's `block_cells` to `[16, 16]`.
 The solver reconstructs density, velocity, pressure, liquid mass fraction
 and `alpha` from the first step. If a face state is inadmissible, a single
 factor contracts all its components towards the adjacent cell state to keep
-density and pressure positive and both fractions in [0, 1]. HLLC uses the
+density positive, both fractions in [0, 1] and the
+[pressure criterion](#pressure-admissibility) satisfied. HLLC uses the
 resulting states with Roe wave estimates and no low-Mach correction. The
 Kapila response in the HLLC star state uses the upwind face composition
 and pressure. SSPRK3 advances the solution in time.
@@ -133,6 +134,40 @@ for both phases. Phase settings take precedence over global plasma settings.
 | `thomas_fermi` | `atomic_number` | LTE mean charge from intrinsic density and temperature |
 | `neutral` | None | No free electrons or inverse-bremsstrahlung absorption |
 | `fixed` | `ionization_Z` | Prescribed charge for reference cases |
+
+### Pressure admissibility
+
+With `compressible_volume_fraction: false` (Allaire, the default), write the
+internal energy density as `rho*e = A*p + B`. The frozen sound speed and
+pressure test use the same mixture offset.
+
+```text
+A = alpha/(gamma_liquid-1) + (1-alpha)/(gamma_gas-1)
+B = alpha*gamma_liquid*pinf_liquid/(gamma_liquid-1)
+  + (1-alpha)*gamma_gas*pinf_gas/(gamma_gas-1)
+pinf_mix = B/(A+1)
+rho*c^2 = (1+1/A)*(p+pinf_mix)
+p+pinf_mix > 1e-13
+```
+
+A pure liquid with a 600 MPa offset can sustain negative pressure above
+−600 MPa. A pure ideal gas has zero offset and requires positive pressure.
+The saved field `p` is the physical pressure. With
+`compressible_volume_fraction: true` (Kapila), the solver retains
+`p > 1e-13` because the volume response and Wood sound speed use the
+individual phase bulk moduli.
+
+The same test applies to fixed boundary states, AMR prolongation, capillary
+pressure corrections, flux contributions and SSPRK3 stages. The face limiter
+evaluates pressure and volume fraction at the same point along the segment
+towards the cell average. It recomputes the offset at each trial composition.
+No pressure clipping or time-step retries are used.
+
+The frozen criterion checks mixture acoustics. Laser ionization also requires
+`p+pinf_i > 0` for every phase with positive mass and volume, since those
+phases supply individual temperatures. A mixed cell can therefore be valid
+for hydrodynamics and fail the laser temperature check. This model does not
+describe cavitation.
 
 ## Surface tension in 2D
 

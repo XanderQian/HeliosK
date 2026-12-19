@@ -114,16 +114,20 @@ KOKKOS_INLINE_FUNCTION Scalar curvature2D( const View& state, int b, int i,
 
 //! Matched face-pressure reconstruction for the capillary pressure jump.
 //! Constant-curvature p=p_gas+sigma*kappa*alpha gives equal face pressures.
-//! If either reconstructed pressure is nonpositive, retain the original
-//! admissible HLLC states; the physical capillary force is still applied.
-KOKKOS_INLINE_FUNCTION bool reconstructCapillaryPressure( Scalar* left,
-                                                          Scalar* right,
-                                                          Scalar pressure_jump )
+//! If either shifted state is inadmissible for its material, retain the
+//! original admissible HLLC states; the physical capillary force is still
+//! applied.
+KOKKOS_INLINE_FUNCTION bool
+reconstructCapillaryPressure( Scalar* left, Scalar* right, Scalar pressure_jump,
+                              const model::TwoPhaseModel::Params& params )
 {
     using M = model::TwoPhaseModel;
     const Scalar pl = left[M::PIdx::p] + 0.5 * pressure_jump;
     const Scalar pr = right[M::PIdx::p] - 0.5 * pressure_jump;
-    if ( pl > hydro::pressure_min && pr > hydro::pressure_min )
+    if ( M::EOSType::admissiblePressure( left[M::PIdx::alpha], pl, params,
+                                         hydro::pressure_min ) &&
+         M::EOSType::admissiblePressure( right[M::PIdx::alpha], pr, params,
+                                         hydro::pressure_min ) )
     {
         left[M::PIdx::p] = pl;
         right[M::PIdx::p] = pr;
@@ -235,13 +239,15 @@ template <class Reconstruction>
 KOKKOS_INLINE_FUNCTION int reconstructFace(
     const Scalar ( &primitive )[2 * Reconstruction::requiredNumGhost()]
                                [model::TwoPhaseModel::nprim()],
-    Scalar* left, Scalar* right )
+    Scalar* left, Scalar* right, const model::TwoPhaseModel::Params& params )
 {
     using M = model::TwoPhaseModel;
     constexpr int g = Reconstruction::requiredNumGhost();
     hydro::reconstructPrimitives<Reconstruction>( primitive, left, right );
-    const Scalar theta_l = hydro::limitFaceState<M>( primitive[g - 1], left );
-    const Scalar theta_r = hydro::limitFaceState<M>( primitive[g], right );
+    const Scalar theta_l =
+        hydro::limitFaceState<M>( primitive[g - 1], left, params );
+    const Scalar theta_r =
+        hydro::limitFaceState<M>( primitive[g], right, params );
     return ( theta_l < 1 ) + ( theta_r < 1 );
 }
 
@@ -292,7 +298,7 @@ struct LevelSetFace
                 // face Laplace pressure. The same mean alpha enters CSF.
                 const Scalar jump =
                     tension_curvature * ( cr[P::alpha] - cl[P::alpha] );
-                if ( reconstructCapillaryPressure( cl, cr, jump ) )
+                if ( reconstructCapillaryPressure( cl, cr, jump, params ) )
                     for ( int s = 0; s < 2 * g; ++s )
                         if ( s != g - 1 && s != g )
                             primitive[s][P::p] +=
@@ -301,7 +307,7 @@ struct LevelSetFace
             }
         }
         Scalar pl[M::nprim()], pr[M::nprim()];
-        if ( reconstructFace<Reconstruction>( primitive, pl, pr ) &&
+        if ( reconstructFace<Reconstruction>( primitive, pl, pr, params ) &&
              counts.data() )
             Kokkos::atomic_add( &counts( 0 ), 1ULL );
         // Regularization uses the original cell jump, not the difference
