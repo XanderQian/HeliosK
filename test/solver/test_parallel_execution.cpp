@@ -11,7 +11,7 @@ class ParallelExecution : public Catch::EventListenerBase
   public:
     using Catch::EventListenerBase::EventListenerBase;
 
-    void testRunStarting( Catch::TestRunInfo const& ) override
+    void testRunStarting( const Catch::TestRunInfo& ) override
     {
         int argc = 0;
         char** argv = nullptr;
@@ -19,7 +19,7 @@ class ParallelExecution : public Catch::EventListenerBase
         Kokkos::initialize();
     }
 
-    void testRunEnded( Catch::TestRunStats const& ) override
+    void testRunEnded( const Catch::TestRunStats& ) override
     {
         Kokkos::finalize();
         MPI_Finalize();

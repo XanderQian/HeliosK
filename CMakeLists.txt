@@ -196,7 +196,7 @@ endif()
 # MPI smoke test of the bare heliosk binary.
 if(MPIEXEC_EXECUTABLE)
   add_test(NAME mpi_smoke COMMAND ${MPIEXEC_EXECUTABLE} -np 2 $<TARGET_FILE:heliosk>)
-  set(heliosk_mpi_test_filter "[field],[equation],[run],[io],[case],[amr],[ibm]")
+  set(heliosk_mpi_test_filter "[field],[equation],[run],[io],[case],[amr],[ibm],[boundary],[time_integrator]")
   if(HELIOSK_MODEL STREQUAL "two_phase")
     set(heliosk_mpi_test_filter "[multiphase]")
   elseif(HELIOSK_MODEL STREQUAL "sharp_interface")
