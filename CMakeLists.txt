@@ -26,6 +26,23 @@ elseif(HELIOSK_MODEL STREQUAL "ins_vof" AND NOT HELIOSK_DIM STREQUAL "3")
   message(FATAL_ERROR "ins_vof requires HELIOSK_DIM=3")
 endif()
 
+if(HELIOSK_MODEL STREQUAL "two_phase")
+  set(heliosk_two_phase_reconstructions
+    Weno1 Linear Upwind3 Upwind5
+    Weno3JS Weno3Z Weno3N Weno3FP Weno5JS Weno5Z
+    Weno6CU Weno6CUM1 Weno6CUM2 Weno7JS Weno7Z Weno9JS
+    Teno5 Teno5A Teno6 Teno6A)
+  set(HELIOSK_TWO_PHASE_RECONSTRUCTION Weno1 CACHE STRING
+    "Cell-to-face reconstruction for the compressible two_phase solver")
+  set_property(CACHE HELIOSK_TWO_PHASE_RECONSTRUCTION PROPERTY STRINGS
+    ${heliosk_two_phase_reconstructions})
+  if(NOT HELIOSK_TWO_PHASE_RECONSTRUCTION IN_LIST heliosk_two_phase_reconstructions)
+    message(FATAL_ERROR
+      "Unknown HELIOSK_TWO_PHASE_RECONSTRUCTION '${HELIOSK_TWO_PHASE_RECONSTRUCTION}'. "
+      "Choose from ${heliosk_two_phase_reconstructions}")
+  endif()
+endif()
+
 list(PREPEND CMAKE_PREFIX_PATH
   "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/kokkos"
   "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/cabana"
@@ -83,7 +100,8 @@ target_compile_definitions(heliosk_core PUBLIC HELIOSK_DIM=${HELIOSK_DIM})
 if(HELIOSK_MODEL STREQUAL "navier_stokes")
   target_compile_definitions(heliosk_core PUBLIC HELIOSK_MODEL_NAVIER_STOKES=1)
 elseif(HELIOSK_MODEL STREQUAL "two_phase")
-  target_compile_definitions(heliosk_core PUBLIC HELIOSK_MODEL_TWO_PHASE=1)
+  target_compile_definitions(heliosk_core PUBLIC HELIOSK_MODEL_TWO_PHASE=1
+    HELIOSK_TWO_PHASE_RECONSTRUCTION=${HELIOSK_TWO_PHASE_RECONSTRUCTION})
 elseif(HELIOSK_MODEL STREQUAL "sharp_interface")
   target_compile_definitions(heliosk_core PUBLIC HELIOSK_MODEL_SHARP_INTERFACE=1
     CABANA_GRID_ADAPTIVE_MAX_COMPONENTS=16)
@@ -102,7 +120,7 @@ find_package(Catch2 3 REQUIRED)
 # also exercise the VOF restart path and are shared with the Euler suite.
 set(heliosk_multiphase_sources
   test/model/test_two_phase_model.cpp test/multiphase/test_level_set.cpp
-  test/multiphase/test_interface_amr.cpp
+  test/multiphase/test_interface_amr.cpp test/multiphase/test_reconstruction.cpp
   test/physics/test_ionization.cpp test/laser/test_metal_optics.cpp
   test/laser/test_laser_source.cpp)
 file(GLOB heliosk_vof_sources RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"

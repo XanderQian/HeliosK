@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "amr/amr_config.hpp"
+#include "field/field.hpp"
 #include "hydro/positivity.hpp"
 #include "ibm/cut_cell_mesh.hpp"
 #include "model/euler_model.hpp"
@@ -345,7 +346,7 @@ std::vector<Cabana::Grid::RefineFlag> evaluateLohnerFlags(
 }
 
 /*! \brief Keep the liquid/gas interface and its geometry stencil at max level.
-    Inspect the regularized indicator and two ghost layers for diffuse states;
+    Inspect the regularized indicator over the full reconstruction halo;
     for sharp states inspect signed distance, all ghost layers and an 8h band.
     This protects neighboring stencil donors between regrids.
     The mixed band supplements Lohner's indicator, which can vanish at a
@@ -365,41 +366,31 @@ void markMaterialInterface( const MeshType& mesh, const FieldType& state,
     const auto shape = mesh.blockCells();
     const int ng = mesh.haloWidth();
     constexpr bool sharp = requires { ModelType::has_sharp_interface; };
-    const int reach = sharp ? ng : ( ng < 2 ? ng : 2 );
+    constexpr int component = []
+    {
+        if constexpr ( requires { ModelType::has_sharp_interface; } )
+            return ModelType::CIdx::phi;
+        else
+            return ModelType::CIdx::alpha;
+    }();
+    const int nx = shape[0] + 2 * ng, ny = shape[1] + 2 * ng;
+    const int nz = NSD == 3 ? shape[NSD - 1] + 2 * ng : 1;
     const auto spacing = mesh.template blockCellSizes<mem_space>();
     Kokkos::View<int*, mem_space> band( "material_interface_band", count );
     Kokkos::parallel_for(
         "mark_material_interface", Kokkos::RangePolicy<exec_space>( 0, count ),
         KOKKOS_LAMBDA( int b ) {
-            // NVCC requires capture before the first if constexpr.
-            (void)u;
-            (void)spacing;
-            (void)band;
             Scalar low = sharp ? 1.0e100 : 1.0, high = sharp ? -1.0e100 : 0.0;
-            for ( int i = ng - reach; i < ng + shape[0] + reach; ++i )
-                for ( int j = ng - reach; j < ng + shape[1] + reach; ++j )
-                    for ( int k = NSD == 3 ? ng - reach : 0;
-                          k < ( NSD == 3 ? ng + shape[NSD - 1] + reach : 1 );
-                          ++k )
+            for ( int i = 0; i < nx; ++i )
+                for ( int j = 0; j < ny; ++j )
+                    for ( int k = 0; k < nz; ++k )
                     {
-                        Scalar alpha;
-                        constexpr int component = []
-                        {
-                            if constexpr ( requires {
-                                               ModelType::has_sharp_interface;
-                                           } )
-                                return ModelType::CIdx::phi;
-                            else
-                                return ModelType::CIdx::alpha;
-                        }();
-                        if constexpr ( NSD == 3 )
-                            alpha = u( b, i, j, k, component );
-                        else
-                            alpha = u( b, i, j, component );
+                        const Scalar alpha =
+                            field::component( u, b, i, j, k, component );
                         low = Kokkos::fmin( low, alpha );
                         high = Kokkos::fmax( high, alpha );
                     }
-            if constexpr ( sharp )
+            if ( sharp )
             {
                 Scalar h = spacing( b, 0 );
                 for ( int d = 1; d < static_cast<int>( NSD ); ++d )
@@ -413,7 +404,7 @@ void markMaterialInterface( const MeshType& mesh, const FieldType& state,
                 // to be flagged again by their parent's wider 8h stencil.
                 band( b ) = crossing || distance <= 8.0 * h
                                 ? 2
-                                : ( distance <= ( 16.0 + reach ) * h ? 1 : 0 );
+                                : ( distance <= ( 16.0 + ng ) * h ? 1 : 0 );
             }
             else
                 band( b ) = low < 0.95 && high > 0.05;

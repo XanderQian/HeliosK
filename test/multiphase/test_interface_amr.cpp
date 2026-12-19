@@ -23,11 +23,14 @@ io::SimulationInput capillaryInput()
 {
     io::SimulationInput input;
     input.case_name = "two_phase_droplet";
-    input.num_cells.fill( 32 );
+    // Keep four blocks per axis and at least one coarse corner outside
+    // the protected interface stencil even with five ghost layers.
+    constexpr int block = two_phase_halo_width > 2 ? 16 : 8;
+    input.num_cells.fill( 4 * block );
     input.periodic.fill( true );
     input.amr.enabled = true;
     input.amr.max_level = 1;
-    input.amr.block_cells.fill( 8 );
+    input.amr.block_cells.fill( block );
     input.amr.safety_zone = 0;
     input.amr.regrid_interval = 2;
     input.amr.refine_threshold = 0.99;

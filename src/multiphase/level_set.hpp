@@ -13,7 +13,10 @@
 #define HELIOSK_MULTIPHASE_LEVEL_SET_HPP
 
 #include <Cabana_Grid.hpp>
+#include <stdexcept>
 
+#include "hydro/positivity.hpp"
+#include "hydro/reconstruction/weno1.hpp"
 #include "hydro/riemann/hllc.hpp"
 #include "hydro/riemann/wavespeed/roe_average.hpp"
 #include "hydro/soundspeed/adiabatic.hpp"
@@ -113,18 +116,20 @@ KOKKOS_INLINE_FUNCTION Scalar curvature2D( const View& state, int b, int i,
 //! Constant-curvature p=p_gas+sigma*kappa*alpha gives equal face pressures.
 //! If either reconstructed pressure is nonpositive, retain the original
 //! admissible HLLC states; the physical capillary force is still applied.
-KOKKOS_INLINE_FUNCTION void reconstructCapillaryPressure( Scalar* left,
+KOKKOS_INLINE_FUNCTION bool reconstructCapillaryPressure( Scalar* left,
                                                           Scalar* right,
                                                           Scalar pressure_jump )
 {
     using M = model::TwoPhaseModel;
     const Scalar pl = left[M::PIdx::p] + 0.5 * pressure_jump;
     const Scalar pr = right[M::PIdx::p] - 0.5 * pressure_jump;
-    if ( pl > 0.0 && pr > 0.0 )
+    if ( pl > hydro::pressure_min && pr > hydro::pressure_min )
     {
         left[M::PIdx::p] = pl;
         right[M::PIdx::p] = pr;
+        return true;
     }
+    return false;
 }
 
 //! CSF force sigma*kappa*grad(alpha), using the same face curvature and
@@ -224,28 +229,54 @@ struct FrozenAcoustics
     }
 };
 
+//! Return the number of sides contracted towards their own cell. All
+//! primitive components on a side share one admissibility coefficient.
+template <class Reconstruction>
+KOKKOS_INLINE_FUNCTION int reconstructFace(
+    const Scalar ( &primitive )[2 * Reconstruction::requiredNumGhost()]
+                               [model::TwoPhaseModel::nprim()],
+    Scalar* left, Scalar* right )
+{
+    using M = model::TwoPhaseModel;
+    constexpr int g = Reconstruction::requiredNumGhost();
+    hydro::reconstructPrimitives<Reconstruction>( primitive, left, right );
+    const Scalar theta_l = hydro::limitFaceState<M>( primitive[g - 1], left );
+    const Scalar theta_r = hydro::limitFaceState<M>( primitive[g], right );
+    return ( theta_l < 1 ) + ( theta_r < 1 );
+}
+
 //! Device functor kept outside member functions and extended lambdas.
-template <int Dir, class StateView, class FaceView, class SpacingView>
+template <int Dir, class Reconstruction, class StateView, class FaceView,
+          class SpacingView, class Counts>
 struct LevelSetFace
 {
     StateView state;
     FaceView face;
     SpacingView dx;
     model::TwoPhaseModel::Params params;
+    Counts counts;
 
     KOKKOS_INLINE_FUNCTION void evaluate( int b, int i, int j, int k ) const
     {
         using M = model::TwoPhaseModel;
         int l[3] = { i, j, k }, r[3] = { i, j, k };
         --l[Dir];
-        Scalar ul[M::ncons()], ur[M::ncons()], pl[M::nprim()], pr[M::nprim()];
-        for ( int c = 0; c < M::ncons(); ++c )
+        using P = M::PIdx;
+        constexpr int g = Reconstruction::requiredNumGhost();
+        Scalar primitive[2 * g][M::nprim()];
+        for ( int s = 0; s < 2 * g; ++s )
         {
-            ul[c] = cellAt( state, b, l[0], l[1], l[2], c );
-            ur[c] = cellAt( state, b, r[0], r[1], r[2], c );
+            Scalar u[M::ncons()];
+            for ( int c = 0; c < M::ncons(); ++c )
+                u[c] = cellAt( state, b, i + ( Dir == 0 ? s - g : 0 ),
+                               j + ( Dir == 1 ? s - g : 0 ),
+                               k + ( Dir == 2 ? s - g : 0 ), c );
+            M::consToPrim( u, primitive[s], params );
         }
-        M::consToPrim( ul, pl, params );
-        M::consToPrim( ur, pr, params );
+        auto& cl = primitive[g - 1];
+        auto& cr = primitive[g];
+        const Scalar pressure_l = cl[P::p], pressure_r = cr[P::p];
+        const Scalar alpha_mid = 0.5 * ( cl[P::alpha] + cr[P::alpha] );
         Scalar tension_curvature = 0.0;
         if constexpr ( Dim == 2 )
         {
@@ -256,12 +287,27 @@ struct LevelSetFace
                                          dx( b, 1 ), params.interface_width ) +
                             curvature2D( state, b, r[0], r[1], dx( b, 0 ),
                                          dx( b, 1 ), params.interface_width ) );
-                const Scalar jump = params.surface_tension * curvature *
-                                    ( pr[M::PIdx::alpha] - pl[M::PIdx::alpha] );
-                reconstructCapillaryPressure( pl, pr, jump );
                 tension_curvature = params.surface_tension * curvature;
+                // Reconstruct the pressure perturbation about a common
+                // face Laplace pressure. The same mean alpha enters CSF.
+                const Scalar jump =
+                    tension_curvature * ( cr[P::alpha] - cl[P::alpha] );
+                if ( reconstructCapillaryPressure( cl, cr, jump ) )
+                    for ( int s = 0; s < 2 * g; ++s )
+                        if ( s != g - 1 && s != g )
+                            primitive[s][P::p] +=
+                                tension_curvature *
+                                ( alpha_mid - primitive[s][P::alpha] );
             }
         }
+        Scalar pl[M::nprim()], pr[M::nprim()];
+        if ( reconstructFace<Reconstruction>( primitive, pl, pr ) &&
+             counts.data() )
+            Kokkos::atomic_add( &counts( 0 ), 1ULL );
+        // Regularization uses the original cell jump, not the difference
+        // between the reconstructed traces of a smooth interface.
+        cl[P::p] = pressure_l;
+        cr[P::p] = pressure_r;
         using Wave = riemann::RoeAverage<M, FrozenAcoustics>;
         Scalar flux[M::ncons()], velocity;
         riemann::HLLC<M, Wave>::solve( params, pl, pr, Dir, flux, velocity );
@@ -277,9 +323,9 @@ struct LevelSetFace
             Wave::estimate( pl, pr, Dir, sl, sr, params );
             if ( sl < 0.0 && sr > 0.0 )
             {
-                const Scalar k =
-                    M::volumeDilatationCoefficient( left ? ul : ur, params ) -
-                    alpha_face;
+                const Scalar k = M::volumeDilatationCoefficient(
+                                     alpha_face, upwind[P::p], params ) -
+                                 alpha_face;
                 const Scalar wave = left ? sl : sr;
                 alpha_face -= k * ( velocity - upwind[M::PIdx::u + Dir] ) /
                               ( wave - velocity );
@@ -290,8 +336,7 @@ struct LevelSetFace
         for ( std::size_t d = 0; d < Dim; ++d )
         {
             if ( d == Dir )
-                gradient[d] =
-                    ( pr[M::PIdx::alpha] - pl[M::PIdx::alpha] ) / dx( b, d );
+                gradient[d] = ( cr[P::alpha] - cl[P::alpha] ) / dx( b, d );
             else
             {
                 int lp[3] = { l[0], l[1], l[2] }, lm[3] = { l[0], l[1], l[2] };
@@ -312,18 +357,16 @@ struct LevelSetFace
         }
         const Scalar normal =
             norm2 > 0.0 ? gradient[Dir] / Kokkos::sqrt( norm2 ) : 0.0;
-        const Scalar regularization =
-            regularizationFlux( pl[M::PIdx::alpha], pr[M::PIdx::alpha], normal,
-                                dx( b, Dir ), params );
-        addRegularization( pl, pr, regularization, params, flux );
+        const Scalar regularization = regularizationFlux(
+            cl[P::alpha], cr[P::alpha], normal, dx( b, Dir ), params );
+        addRegularization( cl, cr, regularization, params, flux );
         for ( int c = 0; c < M::ncons(); ++c )
             cellAt( face, b, i, j, k, c ) = flux[c];
         cellAt( face, b, i, j, k, M::ncons() ) = velocity;
         // These face quantities undergo the same area restriction as the
         // momentum flux before constructing the CSF force on either level.
         cellAt( face, b, i, j, k, M::ncons() + 1 ) =
-            0.5 * tension_curvature *
-            ( pl[M::PIdx::alpha] + pr[M::PIdx::alpha] );
+            tension_curvature * alpha_mid;
         cellAt( face, b, i, j, k, M::ncons() + 2 ) = tension_curvature;
     }
 
@@ -337,10 +380,18 @@ struct LevelSetFace
     }
 };
 
-template <int Dir, class Field, class Face, class Mesh>
-void computeLevelSetFlux( const Field& state, Face& face, const Mesh& mesh,
-                          const model::TwoPhaseModel::Params& params )
+template <int Dir, class Reconstruction = hydro::Weno1, class Field, class Face,
+          class Mesh>
+void computeLevelSetFlux(
+    const Field& state, Face& face, const Mesh& mesh,
+    const model::TwoPhaseModel::Params& params,
+    Kokkos::View<unsigned long long*, typename Field::memory_space> counts =
+        {} )
 {
+    if ( mesh.haloWidth() < Reconstruction::requiredNumGhost() ||
+         ( params.surface_tension > 0 && mesh.haloWidth() < 2 ) )
+        throw std::invalid_argument(
+            "Insufficient halo for two-phase face reconstruction" );
     const auto owned = mesh.localGrid()->indexSpace(
         Cabana::Grid::Own(), Cabana::Grid::Face<Dir>(), Cabana::Grid::Local() );
     const auto dx =
@@ -356,9 +407,52 @@ void computeLevelSetFlux( const Field& state, Face& face, const Mesh& mesh,
                               Kokkos::Rank<Dim + 1>, Kokkos::IndexType<long>>;
     Kokkos::parallel_for(
         "level_set_face", Policy( lo, hi ),
-        LevelSetFace<Dir, typename Field::view_type, typename Face::view_type,
-                     decltype( dx )>{ state.view(), face.view(), dx, params } );
+        LevelSetFace<Dir, Reconstruction, typename Field::view_type,
+                     typename Face::view_type, decltype( dx ),
+                     decltype( counts )>{ state.view(), face.view(), dx, params,
+                                          counts } );
 }
+
+//! Discrete planar surface force from synchronized face quantities.
+template <class CellView, class FaceView, class Spacing>
+struct CapillaryForce
+{
+    CellView u, r;
+    FaceView fx, fy;
+    Spacing inv_dx;
+
+    KOKKOS_INLINE_FUNCTION void operator()( int b, int i, int j ) const
+    {
+        using M = model::TwoPhaseModel;
+        constexpr int capillary_pressure = M::ncons() + 1;
+        constexpr int tension_curvature = M::ncons() + 2;
+        const Scalar alpha = u( b, i, j, M::CIdx::alpha );
+        // div(sigma*kappa*alpha_face) - alpha*div(sigma*kappa).
+        // Constant-curvature Laplace pressure cancels the matching
+        // synchronized hydrodynamic pressure gradient, including at
+        // coarse/fine faces. Variable curvature retains
+        // kappa*grad(alpha).
+        const Scalar force[2] = {
+            ( fx( b, i + 1, j, capillary_pressure ) -
+              fx( b, i, j, capillary_pressure ) -
+              alpha * ( fx( b, i + 1, j, tension_curvature ) -
+                        fx( b, i, j, tension_curvature ) ) ) *
+                inv_dx( b, 0 ),
+            ( fy( b, i, j + 1, capillary_pressure ) -
+              fy( b, i, j, capillary_pressure ) -
+              alpha * ( fy( b, i, j + 1, tension_curvature ) -
+                        fy( b, i, j, tension_curvature ) ) ) *
+                inv_dx( b, 1 ) };
+        const Scalar rho = cellAt( u, b, i, j, 0, M::CIdx::rho );
+        Scalar work = 0.0;
+        for ( int d = 0; d < 2; ++d )
+        {
+            cellAt( r, b, i, j, 0, M::CIdx::rhou + d ) += force[d];
+            work += cellAt( u, b, i, j, 0, M::CIdx::rhou + d ) / rho * force[d];
+        }
+        cellAt( r, b, i, j, 0, M::CIdx::E ) += work;
+    }
+};
 
 /*! \brief Add planar surface-tension momentum and mechanical work sources.
     Fluid total energy receives u dot f_sigma. Interfacial free energy is not
@@ -373,7 +467,6 @@ void addSurfaceTensionRhs( const Field& state, Field& rhs,
     {
         if ( params.surface_tension == 0.0 )
             return;
-        using M = model::TwoPhaseModel;
         const auto owned = mesh.localGrid()->indexSpace(
             Cabana::Grid::Own(), Cabana::Grid::Cell(), Cabana::Grid::Local() );
         const auto inv_dx =
@@ -386,36 +479,8 @@ void addSurfaceTensionRhs( const Field& state, Field& rhs,
             "level_set_surface_tension",
             Cabana::Grid::createExecutionPolicy(
                 owned, typename Field::execution_space() ),
-            KOKKOS_LAMBDA( int b, int i, int j ) {
-                constexpr int capillary_pressure = M::ncons() + 1;
-                constexpr int tension_curvature = M::ncons() + 2;
-                const Scalar alpha = u( b, i, j, M::CIdx::alpha );
-                // div(sigma*kappa*alpha_face) - alpha*div(sigma*kappa).
-                // Constant-curvature Laplace pressure cancels the matching
-                // synchronized hydrodynamic pressure gradient, including at
-                // coarse/fine faces. Variable curvature retains
-                // kappa*grad(alpha).
-                const Scalar force[2] = {
-                    ( fx( b, i + 1, j, capillary_pressure ) -
-                      fx( b, i, j, capillary_pressure ) -
-                      alpha * ( fx( b, i + 1, j, tension_curvature ) -
-                                fx( b, i, j, tension_curvature ) ) ) *
-                        inv_dx( b, 0 ),
-                    ( fy( b, i, j + 1, capillary_pressure ) -
-                      fy( b, i, j, capillary_pressure ) -
-                      alpha * ( fy( b, i, j + 1, tension_curvature ) -
-                                fy( b, i, j, tension_curvature ) ) ) *
-                        inv_dx( b, 1 ) };
-                const Scalar rho = cellAt( u, b, i, j, 0, M::CIdx::rho );
-                Scalar work = 0.0;
-                for ( int d = 0; d < 2; ++d )
-                {
-                    cellAt( r, b, i, j, 0, M::CIdx::rhou + d ) += force[d];
-                    work += cellAt( u, b, i, j, 0, M::CIdx::rhou + d ) / rho *
-                            force[d];
-                }
-                cellAt( r, b, i, j, 0, M::CIdx::E ) += work;
-            } );
+            CapillaryForce<decltype( u ), decltype( fx ), decltype( inv_dx )>{
+                u, r, fx, fy, inv_dx } );
     }
 }
 

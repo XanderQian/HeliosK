@@ -237,20 +237,28 @@ class TwoPhaseModel : public Model<TwoPhaseModel, TwoPhaseEOS::Params>
     //! Evaluating this ratio directly avoids subtracting nearly equal alpha
     //! and -K for a stiff liquid mixed with a compressible ambient gas.
     KOKKOS_INLINE_FUNCTION static Scalar
-    volumeDilatationCoefficient( const Scalar* u, const Params& params )
+    volumeDilatationCoefficient( Scalar alpha, Scalar pressure,
+                                 const Params& params )
     {
-        const Scalar alpha = u[CIdx::alpha];
         if ( !params.compressible_volume_fraction )
             return alpha;
-        Scalar p[PIdx::nprim];
-        consToPrim_impl( u, p, params );
         const Scalar liquid_bulk =
-            params.liquid.gamma *
-            ( p[PIdx::p] + params.liquid.pressure_offset );
+            params.liquid.gamma * ( pressure + params.liquid.pressure_offset );
         const Scalar gas_bulk =
-            params.gas.gamma * ( p[PIdx::p] + params.gas.pressure_offset );
+            params.gas.gamma * ( pressure + params.gas.pressure_offset );
         return alpha * gas_bulk /
                ( alpha * gas_bulk + ( 1.0 - alpha ) * liquid_bulk );
+    }
+
+    KOKKOS_INLINE_FUNCTION static Scalar
+    volumeDilatationCoefficient( const Scalar* u, const Params& params )
+    {
+        if ( !params.compressible_volume_fraction )
+            return u[CIdx::alpha];
+        Scalar p[PIdx::nprim];
+        consToPrim_impl( u, p, params );
+        return volumeDilatationCoefficient( p[PIdx::alpha], p[PIdx::p],
+                                            params );
     }
 
     KOKKOS_INLINE_FUNCTION static void fluxFromPrim_impl( const Scalar* p,

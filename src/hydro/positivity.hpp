@@ -88,6 +88,28 @@ KOKKOS_INLINE_FUNCTION Scalar limitFaceState( const Scalar* center,
             theta = 0;
             break;
         }
+        if constexpr ( requires { M::has_level_set; } )
+        {
+            if ( c == M::PIdx::alpha || c == M::PIdx::liquid_mass_fraction )
+            {
+                // Roundoff on a pure-phase plateau must not flatten a
+                // smooth pressure or velocity profile.
+                constexpr Scalar tol = 32 * Kokkos::epsilon_v<Scalar>;
+                if ( face[c] < -tol )
+                    theta = Kokkos::min(
+                        theta, center[c] > 0
+                                   ? center[c] / ( center[c] - face[c] )
+                                   : Scalar( 0 ) );
+                else if ( face[c] > 1 + tol )
+                    theta = Kokkos::min(
+                        theta, center[c] < 1
+                                   ? ( 1 - center[c] ) / ( face[c] - center[c] )
+                                   : Scalar( 0 ) );
+                else
+                    face[c] =
+                        Kokkos::clamp( face[c], Scalar( 0 ), Scalar( 1 ) );
+            }
+        }
         if ( c == M::PIdx::rho || c == M::PIdx::p )
         {
             const Scalar bound = c == M::PIdx::rho ? density_min : pressure_min;
@@ -106,6 +128,13 @@ KOKKOS_INLINE_FUNCTION Scalar limitFaceState( const Scalar* center,
     for ( int c = 0; c < M::nprim(); ++c )
         face[c] = theta == 0 ? center[c]
                              : ( 1 - theta ) * center[c] + theta * face[c];
+    if constexpr ( requires { M::has_level_set; } )
+    {
+        // Cell averages admit roundoff beyond the pure-phase endpoints.
+        // Bound the two face fractions only, never the conserved cell data.
+        for ( int c = M::PIdx::liquid_mass_fraction; c <= M::PIdx::alpha; ++c )
+            face[c] = Kokkos::clamp( face[c], Scalar( 0 ), Scalar( 1 ) );
+    }
     return theta;
 }
 

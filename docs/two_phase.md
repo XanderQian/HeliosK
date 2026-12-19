@@ -33,6 +33,37 @@ OMP_NUM_THREADS=1 mpiexec -np 2 \
 | [Oscillating drop](../examples/oscillating_drop_2d.yaml) | [Capillary period and liquid mass](oscillating_drop.md) |
 | [Tin target](../examples/two_phase_laser_2d.yaml) | Planar laser heating in neutral argon with surface tension and AMR |
 
+## Face reconstruction
+
+`HELIOSK_TWO_PHASE_RECONSTRUCTION` selects the hydro reconstruction at build
+time in both 2D and 3D. The default `Weno1` uses piecewise-constant states.
+To run the droplet with WENO5-Z, reconfigure the build above and rebuild.
+
+```bash
+cmake -S . -B build/two_phase2d -DHELIOSK_TWO_PHASE_RECONSTRUCTION=Weno5Z
+cmake --build build/two_phase2d --parallel 2 --target heliosk heliosk_multiphase_tests
+```
+
+| Ghost layers per side | Supported values |
+| --- | --- |
+| 2 | `Weno1`, `Linear`, `Upwind3`, `Weno3JS`, `Weno3Z`, `Weno3N`, `Weno3FP` |
+| 3 | `Upwind5`, `Weno5JS`, `Weno5Z`, `Weno6CU`, `Weno6CUM1`, `Weno6CUM2`, `Teno5`, `Teno5A`, `Teno6`, `Teno6A` |
+| 4 | `Weno7JS`, `Weno7Z` |
+| 5 | `Weno9JS` |
+
+The solver reserves at least two ghost layers for interface geometry.
+On each refined axis, `amr.block_cells` must divide the root cell count,
+be even and span at least twice the halo width. With `Weno9JS`, change the
+tin target's `block_cells` to `[16, 16]`.
+
+The solver reconstructs density, velocity, pressure, liquid mass fraction
+and `alpha` from the first step. If a face state is inadmissible, a single
+factor contracts all its components towards the adjacent cell state to keep
+density and pressure positive and both fractions in [0, 1]. HLLC uses the
+resulting states with Roe wave estimates and no low-Mach correction. The
+Kapila response in the HLLC star state uses the upwind face composition
+and pressure. SSPRK3 advances the solution in time.
+
 ## Conservative level set
 
 The state contains total density, momentum, total fluid energy, liquid
@@ -75,9 +106,10 @@ These terms preserve a contact with uniform pressure and velocity.
 Set `compression_speed` in velocity units, or use zero to disable
 regularization. The time step includes its advective and diffusive limits.
 
-The spatial discretization is first order. It uses piecewise-constant states
-with HLLC, Roe wave estimates and no low-Mach correction. SSPRK3 advances
-the solution in time.
+Regularization uses differences between adjacent cell averages. This keeps
+the diffusive flux active when the two reconstructed traces agree. The
+selected reconstruction order applies to convective face states. Interface
+geometry, regularization and AMR transfers retain their own discretizations.
 
 ## Material properties
 
@@ -118,10 +150,12 @@ so a circle has positive curvature `1/R`.
 
 Momentum receives the continuum surface force
 `sigma*kappa_interface*grad(alpha)`. Its dot product with velocity enters
-the energy equation. The HLLC reconstruction subtracts the capillary
-pressure difference using the same curvature and indicator jump. If this
-would produce nonpositive pressure, the solver retains the original face
-states. At coarse/fine boundaries it area-averages capillary face pressure
+the energy equation. Before interpolation, the solver shifts each stencil
+pressure by `sigma*kappa_face*(alpha_mid-alpha)`, where `alpha_mid` is the
+mean of the two adjacent indicators. This cancels the Laplace jump for
+constant curvature. If either adjacent pressure would fall below the
+admissibility threshold, the stencil keeps its original pressures.
+At coarse/fine boundaries the solver area-averages capillary face pressure
 and `sigma*kappa` alongside the hydrodynamic fluxes. The discrete force uses
 `div(sigma*kappa*alpha_face) - alpha*div(sigma*kappa)` with those synchronized
 faces. Curvature errors can still drive parasitic currents.
@@ -230,7 +264,7 @@ beam and diffraction is neglected.
 The 64 × 64 root grid uses 8 × 8 blocks with `amr.enable: true`,
 `max_level: 1` and `regrid_interval: 20`. Refinement reduces the cell width
 from 0.25 µm to 0.125 µm. When surface tension or metal optics is active,
-blocks intersecting the 0.05–0.95 indicator band, including two ghost layers,
+blocks intersecting the 0.05–0.95 indicator band, including their full halo,
 remain at maximum refinement. Elsewhere, density, pressure and indicator
 estimates drive refinement. Initial refinement resamples the initial data.
 Subsequent regrids transfer conserved states and deposited power.

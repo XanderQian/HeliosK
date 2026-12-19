@@ -699,9 +699,14 @@ SimulationInput parseNode( const YAML::Node& root )
         {
             throw std::runtime_error( "amr.lohner_eps must be positive" );
         }
+#ifdef HELIOSK_MODEL_TWO_PHASE
+        constexpr int halo = two_phase_halo_width;
+#else
+        constexpr int halo = ReconstructorType::requiredNumGhost();
+#endif
         (void)Cabana::Grid::resolveAdaptiveBlockShape<Dim>(
-            cfg.num_cells, ReconstructorType::requiredNumGhost(),
-            cfg.amr.max_level, cfg.amr.block_cells, cfg.amr.refine_dim );
+            cfg.num_cells, halo, cfg.amr.max_level, cfg.amr.block_cells,
+            cfg.amr.refine_dim );
     }
 
     // 8. Optional cut-cell immersed boundary geometry & solver settings.

@@ -86,7 +86,7 @@ Solver::Solver( MPI_Comm comm, const io::SimulationInput& input )
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
              4, // MUSCL's two ghost cells plus the ghost-extension radius.
 #elif defined( HELIOSK_MODEL_TWO_PHASE )
-             2,
+             two_phase_halo_width,
 #else
              input.laser.enabled && input.laser.hydro_scheme == "pcm_hlle"
                  ? hydro::Weno1::requiredNumGhost()

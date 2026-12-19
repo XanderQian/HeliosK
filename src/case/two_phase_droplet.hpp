@@ -33,7 +33,24 @@ template <class M>
 struct TwoPhaseDroplet
 {
     using ModelType = M;
-    TwoPhaseDropletConfig config;
+    // Copy the host input once. Device kernels cannot index std::array
+    // with all supported CUDA toolchains.
+    explicit TwoPhaseDroplet( const TwoPhaseDropletConfig& config = {} )
+        : strain_rate( config.strain_rate )
+        , radius( config.radius )
+        , liquid_density( config.liquid_density )
+        , gas_density( config.gas_density )
+        , pressure( config.pressure )
+    {
+        for ( std::size_t d = 0; d < Dim; ++d )
+        {
+            center[d] = config.center[d];
+            velocity[d] = config.velocity[d];
+        }
+    }
+
+    Kokkos::Array<Scalar, Dim> center, velocity;
+    Scalar strain_rate, radius, liquid_density, gas_density, pressure;
 
     KOKKOS_INLINE_FUNCTION void
     operator()( const Kokkos::Array<Scalar, Dim>& x,
@@ -42,57 +59,54 @@ struct TwoPhaseDroplet
     {
         Scalar distance2 = 0.0;
         for ( std::size_t d = 0; d < Dim; ++d )
-            distance2 +=
-                ( x[d] - config.center[d] ) * ( x[d] - config.center[d] );
+            distance2 += ( x[d] - center[d] ) * ( x[d] - center[d] );
         if constexpr ( requires { M::has_sharp_interface; } )
         {
             using Phase = model::SharpPhaseModel;
             for ( int phase = 0; phase < 2; ++phase )
             {
                 Scalar p[Dim + 2]{};
-                p[0] = phase == 0 ? config.liquid_density : config.gas_density;
+                p[0] = phase == 0 ? liquid_density : gas_density;
                 p[Dim + 1] =
-                    config.pressure +
-                    ( phase == 0 ? params.surface_tension / config.radius
-                                 : 0.0 );
+                    pressure +
+                    ( phase == 0 ? params.surface_tension / radius : 0.0 );
                 for ( std::size_t d = 0; d < Dim; ++d )
-                    p[1 + d] = config.velocity[d];
+                    p[1 + d] = velocity[d];
                 if ( phase == 0 )
                 {
-                    p[1] -= config.strain_rate * ( x[0] - config.center[0] );
-                    p[2] += config.strain_rate * ( x[1] - config.center[1] );
+                    p[1] -= strain_rate * ( x[0] - center[0] );
+                    p[2] += strain_rate * ( x[1] - center[1] );
                 }
                 Phase::primToCons( p, u + phase * ( Dim + 2 ),
                                    phase == 0 ? params.liquid : params.gas );
             }
-            u[M::CIdx::phi] = config.radius - Kokkos::sqrt( distance2 );
+            u[M::CIdx::phi] = radius - Kokkos::sqrt( distance2 );
             u[M::CIdx::alpha] = u[M::CIdx::phi] >= 0.0 ? 1.0 : 0.0;
         }
         else
         {
             const Scalar alpha = multiphase::liquidIndicator(
-                Kokkos::sqrt( distance2 ) - config.radius,
-                params.interface_width );
+                Kokkos::sqrt( distance2 ) - radius, params.interface_width );
             Scalar p[M::nprim()]{};
             p[M::PIdx::alpha] = alpha;
-            p[M::PIdx::rho] = alpha * config.liquid_density +
-                              ( 1.0 - alpha ) * config.gas_density;
+            p[M::PIdx::rho] =
+                alpha * liquid_density + ( 1.0 - alpha ) * gas_density;
             p[M::PIdx::liquid_mass_fraction] =
-                alpha * config.liquid_density / p[M::PIdx::rho];
-            p[M::PIdx::p] = config.pressure;
+                alpha * liquid_density / p[M::PIdx::rho];
+            p[M::PIdx::p] = pressure;
             if constexpr ( Dim == 2 )
-                p[M::PIdx::p] += params.surface_tension / config.radius * alpha;
+                p[M::PIdx::p] += params.surface_tension / radius * alpha;
             for ( std::size_t d = 0; d < Dim; ++d )
-                p[M::PIdx::u + d] = config.velocity[d];
+                p[M::PIdx::u + d] = velocity[d];
             if constexpr ( Dim == 2 )
             {
                 // Average the prescribed phase momenta across the diffuse
                 // interface; the ambient gas has no imposed strain.
                 const Scalar liquid_fraction = p[M::PIdx::liquid_mass_fraction];
-                p[M::PIdx::u] -= liquid_fraction * config.strain_rate *
-                                 ( x[0] - config.center[0] );
-                p[M::PIdx::u + 1] += liquid_fraction * config.strain_rate *
-                                     ( x[1] - config.center[1] );
+                p[M::PIdx::u] -=
+                    liquid_fraction * strain_rate * ( x[0] - center[0] );
+                p[M::PIdx::u + 1] +=
+                    liquid_fraction * strain_rate * ( x[1] - center[1] );
             }
             M::primToCons( p, u, params );
         }
