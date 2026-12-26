@@ -6,11 +6,15 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
 
 #include <Kokkos_Core.hpp>
+#ifdef KOKKOS_ENABLE_CUDA
+#include <cuda_runtime_api.h>
+#endif
 
 #include "amr/refinement_indicator.hpp"
 #include "finite_volume/flux_divergence.hpp"
@@ -28,6 +32,81 @@ namespace heliosk
 {
 namespace solver
 {
+
+#if defined( KOKKOS_ENABLE_CUDA ) && !defined( HELIOSK_MODEL_TWO_PHASE ) &&    \
+    !defined( HELIOSK_MODEL_SHARP_INTERFACE )
+//! Capture only the geometry-dependent operations preceding a stage. The
+//! two SSPRK fields have separate halo plans and device addresses. Their
+//! first exchange creates the plans before capture is allowed to start.
+class StageGhostGraph
+{
+  public:
+    StageGhostGraph() = default;
+    StageGhostGraph( const StageGhostGraph& ) = delete;
+    StageGhostGraph& operator=( const StageGhostGraph& ) = delete;
+
+    ~StageGhostGraph()
+    {
+        if ( _graph )
+            cudaGraphExecDestroy( _graph );
+    }
+
+    void prepare( const CompressibleFlow& flow, ConservedField& state,
+                  const Kokkos::Cuda& capture )
+    {
+        if ( _layout.lock() != state.layout() )
+        {
+            if ( _graph )
+            {
+                check( cudaGraphExecDestroy( _graph ) );
+                _graph = nullptr;
+            }
+            flow.prepareStateForRhs( state );
+            _layout = state.layout();
+            return;
+        }
+
+        if ( !_graph )
+        {
+            cudaGraph_t nodes = nullptr;
+            auto stream = capture.cuda_stream();
+            check( cudaStreamBeginCapture( stream,
+                                           cudaStreamCaptureModeThreadLocal ) );
+            try
+            {
+                flow.prepareStateForRhs( state, capture );
+            }
+            catch ( ... )
+            {
+                cudaStreamEndCapture( stream, &nodes );
+                if ( nodes )
+                    cudaGraphDestroy( nodes );
+                throw;
+            }
+            check( cudaStreamEndCapture( stream, &nodes ) );
+            const auto result =
+                cudaGraphInstantiate( &_graph, nodes, nullptr, nullptr, 0 );
+            cudaGraphDestroy( nodes );
+            check( result );
+        }
+        // Replay on the solver stream so reads follow the last RK update
+        // and all subsequent flux kernels see the completed ghost cells.
+        check( cudaGraphLaunch( _graph, Kokkos::Cuda().cuda_stream() ) );
+    }
+
+  private:
+    static void check( cudaError_t result )
+    {
+        if ( result != cudaSuccess )
+            throw std::runtime_error(
+                std::string( "CUDA ghost exchange graph failed: " ) +
+                cudaGetErrorString( result ) );
+    }
+
+    std::weak_ptr<ConservedField::ArrayLayout> _layout;
+    cudaGraphExec_t _graph = nullptr;
+};
+#endif
 
 //---------------------------------------------------------------------------//
 CompressibleFlow::CompressibleFlow(
@@ -323,14 +402,15 @@ void CompressibleFlow::validateState( const ConservedField& state,
 }
 
 void CompressibleFlow::prepareGhosts(
-    ConservedField& u, const std::function<void()>& interior ) const
+    ConservedField& u, const std::function<void()>& interior,
+    const ConservedField::ExecutionSpace& exec ) const
 {
     // Device-copyable predicate: params held by value so halo pack kernels
     // can invoke it on any execution space.
     const amr::AdmissibleProlongation<ModelType> is_admissible{ _params };
-    auto fill_level_bc = [this, &u]( const int level )
-    { _boundaries.fillPhysicalBoundaries( _mesh, u, _params, level ); };
-    u.fillGhosts( is_admissible, fill_level_bc, interior );
+    auto fill_level_bc = [this, &u, &exec]( const int level )
+    { _boundaries.fillPhysicalBoundaries( _mesh, u, _params, level, exec ); };
+    u.fillGhosts( is_admissible, fill_level_bc, interior, exec );
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
     int bad = multiphase::sharp::extendPhaseStates( u, _mesh, _params );
     int global_bad = 0;
@@ -347,15 +427,18 @@ void CompressibleFlow::prepareGhosts(
 }
 
 //---------------------------------------------------------------------------//
-void CompressibleFlow::prepareStateForRhs( ConservedField& u ) const
+void CompressibleFlow::prepareStateForRhs(
+    ConservedField& u, const ConservedField::ExecutionSpace& exec ) const
 {
-    prepareGhosts( u );
+    prepareGhosts( u, {}, exec );
     if ( hasIbm() )
     {
         const std::function<void( ConservedField& )> sync_fn =
-            [this]( ConservedField& fld ) { prepareGhosts( fld ); };
-        ibm::extrapolateSolidGhosts<ModelType>(
-            u, *_cut_mesh, _params, _ibm_cfg.extrapolation_order, sync_fn );
+            [this, &exec]( ConservedField& fld )
+        { prepareGhosts( fld, {}, exec ); };
+        ibm::extrapolateSolidGhosts<ModelType>( u, *_cut_mesh, _params,
+                                                _ibm_cfg.extrapolation_order,
+                                                sync_fn, exec );
     }
 }
 
@@ -500,16 +583,43 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
     Scalar last_dt = Scalar( 0.0 );
     Scalar step_dt = Scalar( 0.0 );
 
+#if defined( KOKKOS_ENABLE_CUDA ) && !defined( HELIOSK_MODEL_TWO_PHASE ) &&    \
+    !defined( HELIOSK_MODEL_SHARP_INTERFACE )
+    std::optional<Kokkos::Cuda> capture;
+    StageGhostGraph initial_ghosts, stage_ghosts;
+    if ( _amr_cfg.cuda_graph && _mesh.globalGrid()->commSize() == 1 )
+        capture.emplace(
+            Kokkos::Experimental::partition_space( Kokkos::Cuda(), 1 )
+                .front() );
+#endif
+    auto prepare_stage =
+        [&]( ConservedField& state, const std::function<void()>& interior = {} )
+    {
+#if defined( KOKKOS_ENABLE_CUDA ) && !defined( HELIOSK_MODEL_TWO_PHASE ) &&    \
+    !defined( HELIOSK_MODEL_SHARP_INTERFACE )
+        if ( capture )
+        {
+            auto& ghosts = &state == &_state ? initial_ghosts : stage_ghosts;
+            ghosts.prepare( *this, state, *capture );
+            return;
+        }
+#endif
+        if ( hasIbm() )
+            prepareStateForRhs( state );
+        else
+            prepareGhosts( state, interior );
+    };
+
     int stage_number = 0;
-    auto rhs_fn = [this, &step_dt, &stage_number]( ConservedField& stage_state,
-                                                   ConservedField& rhs_out,
-                                                   const Scalar /*stage_time*/ )
+    auto rhs_fn = [this, &step_dt, &stage_number, &prepare_stage](
+                      ConservedField& stage_state, ConservedField& rhs_out,
+                      const Scalar /*stage_time*/ )
     {
 #if !defined( HELIOSK_MODEL_TWO_PHASE ) &&                                     \
     !defined( HELIOSK_MODEL_SHARP_INTERFACE )
         if ( hasIbm() )
         {
-            prepareStateForRhs( stage_state );
+            prepare_stage( stage_state );
             ibm::computeCutCellFluxBalance<ModelType, ReconstructorType,
                                            RiemannType, SoundSpeedType>(
                 rhs_out, stage_state, _face_flux, _tentative_state, _mesh,
@@ -520,7 +630,7 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
         {
             if ( _laser && _laser->config().hydro_scheme == "pcm_hlle" )
             {
-                prepareGhosts( stage_state );
+                prepare_stage( stage_state );
                 using RoeWaves = riemann::RoeAverage<ModelType, SoundSpeedType>;
                 using EinfeldtFlux = riemann::HLLE<ModelType, RoeWaves>;
                 finite_volume::computeFluxBalance<ModelType, hydro::Weno1,
@@ -537,7 +647,7 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
     !defined( HELIOSK_MODEL_SHARP_INTERFACE )
                 if constexpr ( !Kokkos::SpaceAccessibility<
                                    Kokkos::HostSpace, MemorySpace>::accessible )
-                    prepareGhosts(
+                    prepare_stage(
                         stage_state,
                         [&]
                         {
@@ -549,7 +659,7 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
                         } );
                 else
 #endif
-                    prepareGhosts( stage_state );
+                    prepare_stage( stage_state );
                 finite_volume::computeFluxBalance<ModelType, ReconstructorType,
                                                   RiemannType>(
                     rhs_out, stage_state, _face_flux, _mesh, _params, step_dt,

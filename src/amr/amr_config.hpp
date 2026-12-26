@@ -23,6 +23,8 @@ struct AmrConfig
         Cabana::Grid::AdaptiveBlockOrder::Morton;
     //! Master switch: false runs single-level multi-block mode (max_level = 0).
     bool enabled = false;
+    //! Replay single-rank CUDA ghost preparation for Euler and Navier-Stokes.
+    bool cuda_graph = false;
     //! Finest refinement level above the root grid (0 = uniform multi-block).
     int max_level = 0;
     //! Logical cell count per block along each axis (0 = infer from ncells).

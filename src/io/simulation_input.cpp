@@ -641,6 +641,8 @@ SimulationInput parseNode( const YAML::Node& root )
             else if ( amr_node["enabled"] )
                 cfg.amr.enabled = amr_node["enabled"].as<bool>();
 
+            if ( amr_node["cuda_graph"] )
+                cfg.amr.cuda_graph = amr_node["cuda_graph"].as<bool>();
             if ( amr_node["order"] )
                 cfg.amr.order =
                     amr::blockOrder( amr_node["order"].as<std::string>() );

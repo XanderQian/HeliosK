@@ -9,6 +9,7 @@
 #include <silo.h>
 
 #include "../mesh/conserved_integral.hpp"
+#include "initial_conditions/sod_shock_tube.hpp"
 #include "io/simulation_input.hpp"
 #include "solver/compressible_flow.hpp"
 
@@ -238,4 +239,84 @@ TEST_CASE( "Dynamic multi-level AMR conserves mass and energy across coarse-"
         std::filesystem::remove_all( out_dir );
     }
     MPI_Barrier( MPI_COMM_WORLD );
+}
+
+TEST_CASE( "Stage ghost replay follows the evolving mesh and both RK fields",
+           "[amr][solver][cuda_graph]" )
+{
+    SimulationInput input;
+    input.case_name = "mach3_flow";
+    input.num_cells.fill( 8 );
+    input.num_cells[0] = 64;
+    input.amr.enabled = true;
+    input.amr.max_level = 2;
+    input.amr.block_cells.fill( 8 );
+    input.amr.regrid_interval = 4;
+    input.amr.safety_zone = 0;
+    input.periodic.fill( true );
+    input.periodic[0] = false;
+    for ( int side = 0; side < 2; ++side )
+    {
+        input.boundaries.setFace( 0, side, Condition::ZeroGradient );
+        for ( std::size_t d = 1; d < Dim; ++d )
+            input.boundaries.setFace( d, side, Condition::Periodic );
+    }
+
+    SECTION( "shock tube" ) {}
+    SECTION( "immersed wall" )
+    {
+        input.num_cells.fill( 16 );
+        input.amr.max_level = 1;
+        input.ibm.enable = true;
+        input.ibm.extrapolation_order =
+            heliosk::ibm::ExtrapolationOrder::Linear;
+        auto& sphere = input.ibm.spheres.emplace_back();
+        sphere.center.fill( 0.5 );
+        sphere.radius = 0.12;
+    }
+
+    // Both runs include changing CFL steps and dynamic adaptation. CPU and
+    // multi-rank builds exercise the ordinary exchange with the flag set.
+    CompressibleFlow reference( MPI_COMM_WORLD, input );
+    input.amr.cuda_graph = true;
+    CompressibleFlow replay( MPI_COMM_WORLD, input );
+    // Introduce the jump after constructing the uniform mesh. The graph
+    // must already be in use when the first adaptation replaces the fields.
+    const int before = replay.mesh().numGlobalBlocks();
+    if ( !input.ibm.enable )
+        for ( auto* flow : { &reference, &replay } )
+            heliosk::initial_conditions::initializeCase(
+                flow->mesh(), flow->state(), flow->params(),
+                heliosk::initial_conditions::SodShockTube<ModelType>{} );
+
+    reference.evolve( 1.0, 0.3, {}, 10 );
+    replay.evolve( 1.0, 0.3, {}, 10 );
+    REQUIRE( replay.stepCount() == 10 );
+    if ( !input.ibm.enable )
+        REQUIRE( replay.mesh().numGlobalBlocks() > before );
+    REQUIRE( replay.time() == reference.time() );
+    REQUIRE( replay.mesh().numGlobalBlocks() ==
+             reference.mesh().numGlobalBlocks() );
+    REQUIRE( replay.mesh().numLocalBlocks() ==
+             reference.mesh().numLocalBlocks() );
+    const auto a = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), reference.state().view() );
+    const auto b = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                        replay.state().view() );
+    const auto own =
+        replay.state().indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
+    bool equal = true;
+    for ( int block = 0; block < replay.mesh().numLocalBlocks(); ++block )
+    {
+        REQUIRE( replay.mesh().globalGrid()->localLeaf( block ) ==
+                 reference.mesh().globalGrid()->localLeaf( block ) );
+        for ( int i = own.min( 1 ); i < own.max( 1 ); ++i )
+            for ( int j = own.min( 2 ); j < own.max( 2 ); ++j )
+                for ( int k = heliosk::test::firstK( own );
+                      k < heliosk::test::pastLastK( own ); ++k )
+                    for ( int c = 0; c < ModelType::ncons(); ++c )
+                        equal &= component( a, block, i, j, k, c ) ==
+                                 component( b, block, i, j, k, c );
+    }
+    REQUIRE( equal );
 }

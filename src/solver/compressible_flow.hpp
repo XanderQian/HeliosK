@@ -91,10 +91,13 @@ class CompressibleFlow
 
     //! Synchronize sibling/cross-rank ghosts and physical boundaries on u.
     void prepareGhosts( ConservedField& u,
-                        const std::function<void()>& interior = {} ) const;
+                        const std::function<void()>& interior = {},
+                        const ConservedField::ExecutionSpace& exec = {} ) const;
 
     //! Prepare ghosts and extrapolate solid-wall ghost layers for RHS.
-    void prepareStateForRhs( ConservedField& u ) const;
+    void
+    prepareStateForRhs( ConservedField& u,
+                        const ConservedField::ExecutionSpace& exec = {} ) const;
 
     //! Compute stable time step from the current state.
     Scalar computeDt( Scalar cfl ) const;
