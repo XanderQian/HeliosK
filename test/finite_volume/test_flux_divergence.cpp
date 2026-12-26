@@ -2,6 +2,7 @@
 #include <type_traits>
 
 #include <catch2/catch_approx.hpp>
+#include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include "../mesh/conserved_integral.hpp"
@@ -10,6 +11,7 @@
 #include "hydro/acoustics/adiabatic.hpp"
 #include "hydro/reconstruction/weno5.hpp"
 #include "hydro/reconstruction/weno7.hpp"
+#include "hydro/riemann/all_speed_hllc.hpp"
 #include "hydro/riemann/hllc.hpp"
 #include "hydro/riemann/wave_speed/pvrs.hpp"
 #include "initial_conditions/riemann_2d.hpp"
@@ -183,13 +185,16 @@ TEST_CASE( "Euler RHS flux divergence telescopes to zero on periodic mesh",
         REQUIRE( global_sum[m] == Catch::Approx( 0.0 ).margin( 1e-11 ) );
 }
 
-TEST_CASE(
+TEMPLATE_TEST_CASE(
     "Overlapped WENO faces match a complete halo followed by one flux pass",
-    "[amr][equation][overlap]" )
+    "[amr][equation][overlap]", heliosk::hydro::Weno7JS,
+    heliosk::hydro::HybridCentralWeno )
 {
     using FieldT = Field<Scalar, Dim, Euler::ConservedIndex::ncons>;
     using Region = heliosk::finite_volume::FaceRegion;
-    using Recon = heliosk::hydro::Weno7JS;
+    using Solver = std::conditional_t<
+        std::same_as<TestType, heliosk::hydro::HybridCentralWeno>,
+        heliosk::riemann::AllSpeedHLLC<Euler>, Riemann>;
     using Order = Cabana::Grid::AdaptiveBlockOrder;
     constexpr Euler::Params params{ 1.4 };
     std::array<Scalar, Dim> low{}, high{};
@@ -201,7 +206,9 @@ TEST_CASE(
     blocks.fill( 8 );
     cells[0] = 32;
     blocks[0] = 16;
-    if constexpr ( Dim == 3 )
+    // Exercise both a degenerate periodic axis and a full 3D interior
+    // bounded by the two transverse slabs of the hybrid shock sensor.
+    if constexpr ( Dim == 3 && std::same_as<TestType, heliosk::hydro::Weno7JS> )
     {
         cells[2] = 1;
         blocks[2] = 1;
@@ -218,8 +225,8 @@ TEST_CASE(
     const auto interior = [&]
     {
         ++launched;
-        computeEulerFlux<Euler, Recon, Riemann>( split, state, params,
-                                                 Region::Interior );
+        computeEulerFlux<Euler, TestType, Solver>( split, state, params,
+                                                   Region::Interior );
     };
     state.fillGhosts(
         heliosk::amr::AdmissibleProlongation<Euler>{ params }, []( int ) {},
@@ -229,9 +236,9 @@ TEST_CASE(
     REQUIRE( launched == int( ranks > 1 && mesh.numLocalBlocks() > 0 ) );
     if ( !launched )
         interior();
-    computeEulerFlux<Euler, Recon, Riemann>( split, state, params,
-                                             Region::Boundary );
-    computeEulerFlux<Euler, Recon, Riemann>( complete, state, params );
+    computeEulerFlux<Euler, TestType, Solver>( split, state, params,
+                                               Region::Boundary );
+    computeEulerFlux<Euler, TestType, Solver>( complete, state, params );
     auto check = [&]( const auto& actual, const auto& expected )
     {
         auto a = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),

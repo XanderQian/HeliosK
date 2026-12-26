@@ -25,6 +25,17 @@ elseif(HELIOSK_MODEL STREQUAL "ins_vof" AND NOT HELIOSK_DIM STREQUAL "3")
   message(FATAL_ERROR "ins_vof requires HELIOSK_DIM=3")
 endif()
 
+set(heliosk_gas_schemes Weno7JS CharacteristicWeno5Z AllSpeedHLLC
+  HybridCentralWeno KineticEnergyPreserving EntropyStable)
+set(HELIOSK_GAS_SCHEME Weno7JS CACHE STRING "Euler/Navier-Stokes inviscid discretization")
+set_property(CACHE HELIOSK_GAS_SCHEME PROPERTY STRINGS ${heliosk_gas_schemes})
+if(NOT HELIOSK_GAS_SCHEME IN_LIST heliosk_gas_schemes)
+  message(FATAL_ERROR "Unknown HELIOSK_GAS_SCHEME '${HELIOSK_GAS_SCHEME}'. Choose from ${heliosk_gas_schemes}")
+elseif(NOT HELIOSK_GAS_SCHEME STREQUAL "Weno7JS" AND
+       NOT HELIOSK_MODEL MATCHES "^(euler|navier_stokes)$")
+  message(FATAL_ERROR "HELIOSK_GAS_SCHEME only applies to euler and navier_stokes")
+endif()
+
 if(HELIOSK_MODEL STREQUAL "two_phase")
   set(heliosk_two_phase_reconstructions
     Weno1 Linear Upwind3 Upwind5
@@ -102,6 +113,7 @@ else()
   target_sources(heliosk_core PRIVATE
     src/ibm/stl_surface.cpp
     src/io/simulation_input.cpp
+    src/io/compressible_checkpoint.cpp
     src/laser/energy_deposition.cpp
     src/solver/compressible_flow.cpp
   )
@@ -126,6 +138,17 @@ if(Kokkos_ENABLE_CUDA AND Kokkos_CXX_COMPILER_ID STREQUAL "NVIDIA")
   target_compile_options(heliosk_core PUBLIC --expt-relaxed-constexpr)
 endif()
 target_compile_definitions(heliosk_core PUBLIC HELIOSK_DIM=${HELIOSK_DIM})
+if(HELIOSK_GAS_SCHEME STREQUAL "CharacteristicWeno5Z")
+  target_compile_definitions(heliosk_core PUBLIC HELIOSK_GAS_RECONSTRUCTION=CharacteristicWeno5Z)
+elseif(HELIOSK_GAS_SCHEME STREQUAL "AllSpeedHLLC" OR HELIOSK_GAS_SCHEME STREQUAL "HybridCentralWeno")
+  target_compile_definitions(heliosk_core PUBLIC HELIOSK_GAS_FLUX=AllSpeedHLLC)
+  if(HELIOSK_GAS_SCHEME STREQUAL "HybridCentralWeno")
+    target_compile_definitions(heliosk_core PUBLIC HELIOSK_GAS_RECONSTRUCTION=HybridCentralWeno)
+  endif()
+elseif(HELIOSK_GAS_SCHEME STREQUAL "KineticEnergyPreserving" OR HELIOSK_GAS_SCHEME STREQUAL "EntropyStable")
+  target_compile_definitions(heliosk_core PUBLIC HELIOSK_GAS_RECONSTRUCTION=Weno1
+    HELIOSK_GAS_FLUX=${HELIOSK_GAS_SCHEME})
+endif()
 if(HELIOSK_MODEL STREQUAL "navier_stokes")
   target_compile_definitions(heliosk_core PUBLIC HELIOSK_MODEL_NAVIER_STOKES=1)
 elseif(HELIOSK_MODEL STREQUAL "two_phase")
@@ -174,7 +197,9 @@ list(APPEND heliosk_test_sources test/math/test_vector.cpp test/math/test_slope_
   test/io/test_plot_frame.cpp test/io/test_plot_series.cpp test/io/test_hdf5_writer.cpp)
 if(NOT HELIOSK_MODEL STREQUAL "ins_vof")
   list(APPEND heliosk_test_sources test/model/eos/test_stiffened_gas.cpp
-    test/solver/test_ssprk3_graph.cpp)
+    test/solver/test_ssprk3_graph.cpp
+    test/io/test_compressible_checkpoint.cpp
+    test/finite_volume/test_axisymmetric.cpp)
 endif()
 list(REMOVE_DUPLICATES heliosk_test_sources)
 add_executable(heliosk_tests test/solver/test_parallel_execution.cpp ${heliosk_test_sources})
@@ -219,6 +244,7 @@ if(MPIEXEC_EXECUTABLE)
   elseif(HELIOSK_MODEL STREQUAL "sharp_interface")
     set(heliosk_mpi_test_filter "[sharp_interface]")
   endif()
+  string(APPEND heliosk_mpi_test_filter ",[axisymmetric],[checkpoint]")
   add_test(
     NAME mpi_solver
     COMMAND ${MPIEXEC_EXECUTABLE} -np 2 $<TARGET_FILE:heliosk_tests> "${heliosk_mpi_test_filter}" --order decl

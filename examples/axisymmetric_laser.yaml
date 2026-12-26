@@ -1,0 +1,58 @@
+case: laser_linear_ramp
+units:
+  system: SI
+mesh:
+  coordinates: axisymmetric
+  low: [0.0, 0.0]
+  high: [1.0e-4, 2.5e-5]
+  ncells: [64, 16]
+  periodic: [false, false]
+eos:
+  gamma: 1.6666666666666667
+boundary:
+  lo: [zero_gradient, symmetry]
+  hi: [zero_gradient, zero_gradient]
+time:
+  cfl: 0.3
+  max_time: 3.0e-11
+  max_steps: 100
+output:
+  dir: output/axisymmetric_laser
+  prefix: laser
+  plot_interval: 0
+  plot_time_interval: 1.0e-11
+  num_groups: 1
+plasma:
+  model: ideal_1t
+  atomic_mass_A: 12.0
+  ionization_Z: 6.0
+  T_floor: 300.0
+laser:
+  enabled: true
+  scheme: cell_avg
+  coupling: lie
+  coulomb_log_model: spitzer_flash
+  coulomb_log_min: 2.0
+  max_steps_per_launch: 128
+  dt_heating_cfl: 0.2
+  pulses:
+    - id: 0
+      type: flat_top
+      start: 0.0
+      end: 3.0e-11
+      peak_power: 3.0 # total power in W
+  beams:
+    - id: 0
+      pulse_id: 0
+      wavelength: 1.0e-6
+      num_rays: 64
+      grid_type: uniform_1d
+      profile: uniform
+      lens_position: [-1.0e-5, 0.0]
+      target_position: [1.0e-4, 0.0]
+      lens_semi_axes: [2.0e-5]
+      target_semi_axes: [2.0e-5]
+  diagnostics:
+    write_silo_fields: true
+    write_ray_paths_every: 0
+    summary_csv: output/axisymmetric_laser/laser_summary.csv

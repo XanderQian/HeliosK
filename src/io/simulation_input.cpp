@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -34,6 +35,254 @@ void readFixedSequence( const YAML::Node& node, const std::string& key_label,
         dst[i] = node[i].as<T>();
 }
 
+//! Validate the prescribed primitive state before and after conversion.
+//! Large kinetic energies can lose the internal energy in a round trip.
+auto boundaryState(
+    const std::array<Scalar, ModelType::PrimitiveIndex::nprim>& prim,
+    const EOSParams& params, const std::string& key )
+{
+    using P = ModelType::PrimitiveIndex;
+    for ( Scalar v : prim )
+        if ( !std::isfinite( v ) )
+            throw std::runtime_error( key + " entries must be finite" );
+#ifdef HELIOSK_MODEL_TWO_PHASE
+    const bool valid_pressure = EOSType::admissiblePressure(
+        prim[P::alpha], prim[P::p], params, hydro::pressure_min );
+#else
+    const bool valid_pressure = prim[P::p] > hydro::pressure_min;
+#endif
+    if ( prim[P::rho] <= hydro::density_min || !valid_pressure )
+        throw std::runtime_error( "inadmissible primitive boundary state at " +
+                                  key );
+    std::array<Scalar, ModelType::ConservedIndex::ncons> cons{};
+    ModelType::primToCons( prim.data(), cons.data(), params );
+    if ( !hydro::isAdmissibleState<ModelType>( cons.data(), params ) )
+        throw std::runtime_error( "inadmissible fixed boundary state at " +
+                                  key );
+    return cons;
+}
+
+//! A face uses either static data or a table evaluated at each RK stage.
+void readBoundaryFace( const YAML::Node& bc, SimulationInput& cfg, int d,
+                       int side, const std::string& tag )
+{
+    using boundary::Condition;
+    using P = ModelType::PrimitiveIndex;
+    auto& faces = cfg.boundaries;
+    const int f = boundary::faceIndex( d, side );
+    const std::string key = "boundary." + tag;
+    const auto fail = [&]( const std::string& message )
+    { throw std::runtime_error( key + message ); };
+    const auto positive = [&]( Scalar x, const std::string& name )
+    {
+        if ( !std::isfinite( x ) || x <= 0 )
+            fail( name + " must be finite and positive" );
+    };
+    auto& type = faces.types[f];
+    if ( bc[tag] )
+        type = boundary::parseCondition( bc[tag].as<std::string>() );
+    else if ( bc[tag + "_prim"] && !bc[side == 0 ? "lo" : "hi"] )
+        type = Condition::FixedValue;
+
+    const bool wall = type == Condition::MovingWall ||
+                      type == Condition::NoSlipAdiabatic ||
+                      type == Condition::NoSlipIsothermal;
+    const bool total = type == Condition::TotalInlet;
+    const bool outlet = type == Condition::PressureOutlet;
+    const bool primitive = type == Condition::FixedValue ||
+                           type == Condition::SupersonicInlet ||
+                           type == Condition::CharacteristicFarfield;
+    const auto table = bc[tag + "_profile"];
+    const auto sponge = bc[tag + "_sponge"];
+#if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
+    defined( HELIOSK_MODEL_SHARP_INTERFACE )
+    if ( total || outlet || type == Condition::CharacteristicFarfield ||
+         type == Condition::SupersonicInlet || type == Condition::MovingWall ||
+         table || sponge )
+        fail( " requires a single-phase ideal gas" );
+#endif
+
+    if ( bc[tag + "_temperature"] )
+    {
+        if ( type != Condition::NoSlipIsothermal )
+            fail( "_temperature requires a noslip_isothermal boundary type" );
+        const Scalar temperature = bc[tag + "_temperature"].as<Scalar>();
+        positive( temperature, "_temperature" );
+        faces.setWallTemperature( d, side, temperature );
+    }
+    else if ( type == Condition::NoSlipIsothermal )
+        fail( "_temperature is required for noslip_isothermal" );
+
+    // The inlet direction is fixed even when the reservoir varies in time.
+    auto& data = faces.exterior[f];
+    if ( total )
+    {
+        std::array<Scalar, Dim> direction{};
+        direction[d] = side == 0 ? 1 : -1;
+        if ( bc[tag + "_direction"] )
+            readFixedSequence( bc[tag + "_direction"], key + "_direction",
+                               direction );
+        Scalar norm = 0;
+        for ( Scalar component : direction )
+            norm = std::hypot( norm, component );
+        if ( !std::isfinite( norm ) ||
+             ( side == 0 ? direction[d] : -direction[d] ) <= 0 )
+            fail( "_direction must point into the domain" );
+        for ( std::size_t m = 0; m < Dim; ++m )
+            data[m + 2] = direction[m] / norm;
+    }
+    else if ( bc[tag + "_direction"] )
+        fail( "_direction requires total_inlet" );
+
+    const auto prim = bc[tag + "_prim"];
+    const auto velocity = bc[tag + "_velocity"];
+    const auto pressure = bc[tag + "_pressure"];
+    const auto p0 = bc[tag + "_total_pressure"];
+    const auto t0 = bc[tag + "_total_temperature"];
+    if ( ( prim && !primitive ) || ( velocity && !wall ) ||
+         ( pressure && !outlet ) || ( ( p0 || t0 ) && !total ) )
+        fail( " has incompatible prescribed data" );
+
+    const auto validate = [&]( const auto& values )
+    {
+        if ( total || outlet )
+        {
+            positive( values[0], total ? "_total_pressure" : "_pressure" );
+            if ( total )
+                positive( values[1], "_total_temperature" );
+        }
+        else if ( wall )
+        {
+            if ( type == Condition::MovingWall && values[d] != 0 )
+                fail( " moving_wall requires tangential velocity" );
+            for ( std::size_t k = 0; k < Dim; ++k )
+                if ( !std::isfinite( values[k] ) )
+                    fail( "_velocity entries must be finite" );
+        }
+        else if ( primitive )
+        {
+            const auto state =
+                boundaryState( values, cfg.eos_params, key + "_prim" );
+            if ( type == Condition::SupersonicInlet )
+            {
+                const Scalar inward = ( side == 0 ? 1 : -1 ) * values[P::u + d];
+                if ( !( inward > std::sqrt( cfg.eos_params.gamma *
+                                            values[P::p] / values[P::rho] ) ) )
+                    fail( " requires supersonic inward normal velocity" );
+            }
+            if ( !table && type != Condition::CharacteristicFarfield )
+                faces.fixed_states[f] = state;
+        }
+    };
+
+    if ( table )
+    {
+        if ( prim || velocity || pressure || p0 || t0 )
+            fail( "_profile conflicts with static data" );
+        if ( !( primitive || total || outlet || wall ) || !table.IsSequence() ||
+             table.size() < 2 )
+            fail( "_profile requires a prescribed boundary and two or more "
+                  "rows" );
+        const std::size_t count = primitive ? data.size()
+                                  : wall    ? Dim
+                                  : total   ? 2
+                                            : 1;
+        auto& profile = faces.profiles[f];
+        for ( const auto& row : table )
+        {
+            if ( !row.IsSequence() || row.size() != count + 1 )
+                fail( "_profile row requires time and " +
+                      std::to_string( count ) + " values" );
+            const Scalar time = row[0].as<Scalar>();
+            if ( !std::isfinite( time ) ||
+                 ( !profile.empty() && time <= profile.back()[0] ) )
+                fail( "_profile times must be finite and strictly increasing" );
+            auto values = data;
+            auto& entry = profile.emplace_back();
+            entry[0] = time;
+            for ( std::size_t k = 0; k < count; ++k )
+                values[k] = entry[k + 1] = row[k + 1].as<Scalar>();
+            validate( values );
+            // Supersonic samples need not give a supersonic interpolation.
+            // Check the interior minimum of rho*u_n^2 - gamma*p. Its
+            // derivative in the interpolation fraction is a*s^2 + b*s + c.
+            if ( type != Condition::SupersonicInlet || profile.size() < 2 )
+                continue;
+            const auto& prev = profile[profile.size() - 2];
+            const Scalar rho = prev[1 + P::rho], u = prev[1 + P::u + d];
+            const Scalar drho = values[P::rho] - rho;
+            const Scalar du = values[P::u + d] - u;
+            const Scalar dp = values[P::p] - prev[1 + P::p];
+            const Scalar a = 3 * drho * du * du;
+            const Scalar b = 2 * du * ( rho * du + 2 * u * drho );
+            const Scalar c =
+                u * ( drho * u + 2 * rho * du ) - cfg.eos_params.gamma * dp;
+            const Scalar discriminant = b * b - 4 * a * c;
+            if ( discriminant <= 0 || ( a == 0 && b <= 0 ) )
+                continue;
+            const Scalar root = std::sqrt( discriminant );
+            const Scalar s =
+                b > 0 ? -2 * c / ( b + root ) : ( root - b ) / ( 2 * a );
+            if ( s > 0 && s < 1 )
+            {
+                for ( std::size_t k = 0; k < count; ++k )
+                    values[k] = std::lerp( prev[k + 1], values[k], s );
+                validate( values );
+            }
+        }
+    }
+    else
+    {
+        if ( primitive )
+        {
+            if ( !prim )
+                fail( "_prim is required" );
+            readFixedSequence( prim, key + "_prim", data );
+        }
+        if ( total )
+        {
+            if ( !p0 || !t0 )
+                fail( " requires total pressure and total temperature" );
+            data[0] = p0.as<Scalar>();
+            data[1] = t0.as<Scalar>();
+        }
+        if ( outlet )
+        {
+            if ( !pressure )
+                fail( "_pressure is required" );
+            data[0] = pressure.as<Scalar>();
+        }
+        if ( wall )
+        {
+            if ( type == Condition::MovingWall && !velocity )
+                fail( "_velocity is required" );
+            if ( velocity )
+                readFixedSequence( velocity, key + "_velocity",
+                                   faces.wall_velocities[f] );
+            std::copy_n( faces.wall_velocities[f].begin(), Dim, data.begin() );
+        }
+        validate( data );
+    }
+    if ( sponge )
+    {
+        if ( type == Condition::Periodic || !sponge.IsMap() ||
+             !sponge["width"] || !sponge["rate"] || !sponge["prim"] )
+            fail( "_sponge needs a physical face, width, rate and prim" );
+        const Scalar width = sponge["width"].as<Scalar>();
+        const Scalar rate = sponge["rate"].as<Scalar>();
+        positive( width, "_sponge.width" );
+        positive( rate, "_sponge.rate" );
+        if ( width > cfg.high_corner[d] - cfg.low_corner[d] )
+            fail( "_sponge.width exceeds domain extent" );
+        auto reference = data;
+        readFixedSequence( sponge["prim"], key + "_sponge.prim", reference );
+        faces.sponge_states[f] =
+            boundaryState( reference, cfg.eos_params, key + "_sponge.prim" );
+        faces.sponge_rate[f] = rate;
+        faces.sponge_width[f] = width;
+    }
+}
+
 SimulationInput parseNode( const YAML::Node& root )
 {
     if ( !root || !root.IsMap() )
@@ -61,6 +310,12 @@ SimulationInput parseNode( const YAML::Node& root )
     // 2. Structured mesh geometry and periodicity.
     if ( const YAML::Node mesh = root["mesh"] )
     {
+        const auto coordinates =
+            mesh["coordinates"].as<std::string>( "cartesian" );
+        cfg.axisymmetric = coordinates == "axisymmetric";
+        if ( !cfg.axisymmetric && coordinates != "cartesian" )
+            throw std::runtime_error(
+                "mesh.coordinates must be cartesian or axisymmetric" );
         if ( mesh["low"] )
             readFixedSequence( mesh["low"], "mesh.low", cfg.low_corner );
         if ( mesh["high"] )
@@ -86,6 +341,11 @@ SimulationInput parseNode( const YAML::Node& root )
         if ( cfg.num_cells[d] <= 0 )
             throw std::runtime_error( "mesh.ncells entries must be positive" );
     }
+
+    if ( cfg.axisymmetric &&
+         ( Dim != 2 || cfg.low_corner[1] != 0 || cfg.periodic[1] ) )
+        throw std::runtime_error( "axisymmetric mesh requires 2D (z,r) with a "
+                                  "nonperiodic axis at r=0" );
 
     // 3. EOS thermodynamic parameters.
 #if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
@@ -341,7 +601,10 @@ SimulationInput parseNode( const YAML::Node& root )
         const auto def_type = cfg.periodic[d]
                                   ? boundary::Condition::Periodic
                                   : boundary::Condition::ZeroGradient;
-        cfg.boundaries.setFace( d, 0, def_type );
+        cfg.boundaries.setFace( d, 0,
+                                cfg.axisymmetric && d == 1
+                                    ? boundary::Condition::Symmetry
+                                    : def_type );
         cfg.boundaries.setFace( d, 1, def_type );
     }
 
@@ -371,124 +634,7 @@ SimulationInput parseNode( const YAML::Node& root )
             {
                 const std::string face_tag =
                     std::string( axes[d] ) + ( side == 0 ? "_lo" : "_hi" );
-                if ( bc[face_tag] )
-                {
-                    cfg.boundaries.setFace(
-                        d, side,
-                        boundary::parseCondition(
-                            bc[face_tag].as<std::string>() ) );
-                }
-
-                const int f = boundary::faceIndex( d, side );
-                const std::string prim_key = face_tag + "_prim";
-                if ( cfg.boundaries.types[f] ==
-                         boundary::Condition::FixedValue ||
-                     bc[prim_key] )
-                {
-                    if ( !bc[prim_key] )
-                    {
-                        throw std::runtime_error(
-                            "FixedValue boundary requires boundary." +
-                            prim_key );
-                    }
-                    std::array<Scalar, ModelType::PrimitiveIndex::nprim> prim{};
-                    readFixedSequence( bc[prim_key], "boundary." + prim_key,
-                                       prim );
-                    for ( Scalar v : prim )
-                    {
-                        if ( !std::isfinite( v ) )
-                        {
-                            throw std::runtime_error(
-                                "boundary." + prim_key +
-                                " entries must be finite" );
-                        }
-                    }
-                    // A kinetic-energy round trip can move a marginal
-                    // pressure across the bound. Check both representations.
-                    using P = ModelType::PrimitiveIndex;
-#ifdef HELIOSK_MODEL_TWO_PHASE
-                    const bool valid_pressure = EOSType::admissiblePressure(
-                        prim[P::alpha], prim[P::p], cfg.eos_params,
-                        hydro::pressure_min );
-#else
-                    const bool valid_pressure =
-                        prim[P::p] > hydro::pressure_min;
-#endif
-                    if ( prim[P::rho] <= hydro::density_min || !valid_pressure )
-                        throw std::runtime_error(
-                            "inadmissible primitive boundary state at " +
-                            prim_key );
-                    std::array<Scalar, ModelType::ConservedIndex::ncons> cons{};
-                    ModelType::primToCons( prim.data(), cons.data(),
-                                           cfg.eos_params );
-                    if ( !hydro::isAdmissibleState<ModelType>(
-                             cons.data(), cfg.eos_params ) )
-                        throw std::runtime_error(
-                            "inadmissible fixed boundary state at " +
-                            prim_key );
-                    cfg.boundaries.setFixedFace( d, side, cons );
-                }
-
-                const bool is_no_slip =
-                    ( cfg.boundaries.types[f] ==
-                          boundary::Condition::NoSlipAdiabatic ||
-                      cfg.boundaries.types[f] ==
-                          boundary::Condition::NoSlipIsothermal );
-                const std::string velocity_key = face_tag + "_velocity";
-                if ( bc[velocity_key] )
-                {
-                    if ( !is_no_slip )
-                    {
-                        throw std::runtime_error(
-                            "boundary." + velocity_key +
-                            " requires a no-slip boundary type" );
-                    }
-                    std::array<Scalar, Dim> wall_velocity{};
-                    readFixedSequence( bc[velocity_key],
-                                       "boundary." + velocity_key,
-                                       wall_velocity );
-                    for ( Scalar v : wall_velocity )
-                    {
-                        if ( !std::isfinite( v ) )
-                        {
-                            throw std::runtime_error(
-                                "boundary." + velocity_key +
-                                " entries must be finite" );
-                        }
-                    }
-                    cfg.boundaries.setWallVelocity( d, side, wall_velocity );
-                }
-
-                const std::string temperature_key = face_tag + "_temperature";
-                if ( bc[temperature_key] )
-                {
-                    if ( cfg.boundaries.types[f] !=
-                         boundary::Condition::NoSlipIsothermal )
-                    {
-                        throw std::runtime_error(
-                            "boundary." + temperature_key +
-                            " requires a noslip_isothermal boundary type" );
-                    }
-                    const Scalar wall_temperature =
-                        bc[temperature_key].as<Scalar>();
-                    if ( !( std::isfinite( wall_temperature ) &&
-                            wall_temperature > Scalar( 0.0 ) ) )
-                    {
-                        throw std::runtime_error(
-                            "boundary." + temperature_key +
-                            " must be finite and positive" );
-                    }
-                    cfg.boundaries.setWallTemperature( d, side,
-                                                       wall_temperature );
-                }
-                if ( cfg.boundaries.types[f] ==
-                         boundary::Condition::NoSlipIsothermal &&
-                     !bc[temperature_key] )
-                {
-                    throw std::runtime_error(
-                        "noslip_isothermal boundary requires boundary." +
-                        temperature_key );
-                }
+                readBoundaryFace( bc, cfg, d, side, face_tag );
             }
         }
     }
@@ -512,6 +658,10 @@ SimulationInput parseNode( const YAML::Node& root )
 
 #if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
     defined( HELIOSK_MODEL_SHARP_INTERFACE )
+    if ( cfg.axisymmetric &&
+         ( cfg.two_phase.center[1] != 0 || cfg.two_phase.velocity[1] != 0 ) )
+        throw std::runtime_error( "axisymmetric spherical drops require "
+                                  "center[1] = velocity[1] = 0" );
     // A centered symmetry plane may cut a droplet in half. Other boundaries
     // retain the original strictly-contained-droplet requirement.
     for ( int d = 0; d < static_cast<int>( Dim ); ++d )
@@ -573,6 +723,9 @@ SimulationInput parseNode( const YAML::Node& root )
     {
         throw std::runtime_error( "time.cfl must be finite and in (0, 1]" );
     }
+    if ( !time_node["max_time"] && !time_node["stop_time"] )
+        cfg.max_time = std::numeric_limits<Scalar>::max();
+    cfg.readCheckpoints( root );
     if ( !( std::isfinite( cfg.max_time ) && cfg.max_time >= Scalar( 0.0 ) ) )
     {
         throw std::runtime_error(
@@ -906,7 +1059,23 @@ SimulationInput parseNode( const YAML::Node& root )
         }
     }
 
+    if ( cfg.axisymmetric &&
+         ( cfg.ibm.hasGeometry() || cfg.ibm.enable ||
+           cfg.boundaries.types[boundary::faceIndex( 1, 0 )] !=
+               boundary::Condition::Symmetry ) )
+        throw std::runtime_error( "axisymmetric flow requires symmetry at y_lo "
+                                  "and no Cartesian cut cells" );
+
+    if ( cfg.boundaries.spongeRate() > 0 && cfg.ibm.hasGeometry() )
+        throw std::runtime_error(
+            "boundary sponge layers cannot overlap an IBM calculation" );
     cfg.laser = laser::parseLaserInput( root, cfg.eos_params.gamma );
+    if ( cfg.axisymmetric && cfg.laser.enabled )
+        for ( const auto& beam : cfg.laser.beams )
+            if ( beam.lens_position[1] != 0 || beam.target_position[1] != 0 ||
+                 !beam.azimuthal_modes.empty() )
+                throw std::runtime_error( "axisymmetric beams must be coaxial "
+                                          "with no azimuthal modes" );
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
     if ( cfg.ibm.hasGeometry() || cfg.laser.enabled )
         throw std::runtime_error( "sharp_interface currently supports "
@@ -965,10 +1134,13 @@ SimulationInput parseNode( const YAML::Node& root )
                 "and positive ionization_Z" );
         const auto& drop = cfg.laser.droplet;
         for ( std::size_t d = 0; d < Dim; ++d )
-            if ( drop.center[d] - drop.radius <= cfg.low_corner[d] ||
+            if ( ( cfg.axisymmetric && d == 1
+                       ? drop.center[d] != 0
+                       : drop.center[d] - drop.radius <= cfg.low_corner[d] ) ||
                  drop.center[d] + drop.radius >= cfg.high_corner[d] )
                 throw std::runtime_error(
-                    "droplet must fit strictly inside mesh bounds" );
+                    "droplet must fit inside the mesh and be centered on the "
+                    "axis in axisymmetric mode" );
     }
     if ( cfg.laser.enabled && cfg.ibm.hasGeometry() )
         throw std::runtime_error( "laser: heating cut-cell IBM solids is not "

@@ -6,7 +6,6 @@
 #include "solver/incompressible_vof.hpp"
 
 #include <algorithm>
-#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -201,7 +200,7 @@ IncompressibleVof::IncompressibleVof( MPI_Comm comm,
 void IncompressibleVof::run()
 {
     const double start = MPI_Wtime();
-    const auto& cfg = _input;
+    auto cfg = _input;
     const auto comm = _comm;
     int rank;
     MPI_Comm_rank( comm, &rank );
@@ -214,6 +213,12 @@ void IncompressibleVof::run()
 #endif
     io::PlotSeries plots( cfg.output, comm );
     const auto& directory = cfg.output.output_dir;
+    if ( cfg.restart == "latest" )
+        cfg.restart = io::checkpoint::latest( comm,
+                                              cfg.checkpoint_directory.empty()
+                                                  ? directory
+                                                  : cfg.checkpoint_directory,
+                                              ".hkv" );
     vof::Mesh mesh( comm, cfg.low, cfg.high, cfg.cells, cfg.periodic, 4,
                     cfg.level, cfg.blocks, vof::Mesh::defaultRefineDim(),
                     cfg.order );
@@ -274,10 +279,10 @@ void IncompressibleVof::run()
         if ( !ec && restarting && !std::filesystem::is_empty( directory, ec ) )
             ec = std::make_error_code( std::errc::directory_not_empty );
     }
-    vof::checkpoint::requireAll( comm, !ec,
-                                 "Cannot create VOF output directory " +
-                                     directory +
-                                     " (restart requires an empty directory)" );
+    io::checkpoint::requireAll( comm, !ec,
+                                "Cannot create VOF output directory " +
+                                    directory +
+                                    " (restart requires an empty directory)" );
     if ( rank == 0 )
     {
         if ( !restarting && cfg.illumination.enabled )
@@ -315,34 +320,23 @@ void IncompressibleVof::run()
                                       directory );
     };
     check_output();
-    auto finished = [&]()
-    {
-        return time >= cfg.end ||
-               ( cfg.segment_steps && step - first_step >= cfg.segment_steps );
-    };
-    std::deque<std::string> checkpoints;
+    io::checkpoint::Series checkpoints( comm, cfg, first_step, time );
+    const auto finished = [&]()
+    { return time >= cfg.end || checkpoints.finished(); };
     auto output = [&]()
     {
-        // Sample connectivity near pinch-off independently of full plots.
-        const bool endpoint = step == first_step || finished();
-        if ( step > first_step && cfg.checkpoint_interval &&
-             ( endpoint || step % cfg.checkpoint_interval == 0 ) )
+        if ( checkpoints.due( step, time,
+                              time >= cfg.end || step >= cfg.max_steps ) )
         {
             check_output();
             const auto file = vof::checkpoint::write(
                 mesh, state, fields->pressure, fields->velocity, cfg, instant );
+            checkpoints.keep( step, file );
             if ( rank == 0 )
-            {
                 std::cout << "checkpoint=" << file << std::endl;
-                checkpoints.push_back( file );
-                if ( int( checkpoints.size() ) > cfg.checkpoint_keep )
-                {
-                    std::filesystem::remove( checkpoints.front(), ec );
-                    checkpoints.pop_front();
-                }
-            }
-            check_output();
         }
+        // Sample connectivity near pinch-off independently of full plots.
+        const bool endpoint = step == first_step || finished();
         const bool fragments_due =
             cfg.fragments &&
             ( endpoint ||

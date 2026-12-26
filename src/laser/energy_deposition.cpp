@@ -39,6 +39,18 @@ struct TraceRay
     CoulombLog log_model;
     MetalOptics metal_optics;
 
+    KOKKOS_INLINE_FUNCTION Scalar cellVolume( int leaf, int j ) const
+    {
+        Scalar volume = geometry.dx( leaf, 0 ) * geometry.dx( leaf, 1 );
+        if constexpr ( Dim == 3 )
+            volume *= geometry.dx( leaf, 2 );
+        else if ( geometry.axisymmetric )
+            volume *= 2 * physics::pi *
+                      ( geometry.low( leaf, 1 ) +
+                        ( j + 0.5 ) * geometry.dx( leaf, 1 ) );
+        return volume;
+    }
+
     KOKKOS_INLINE_FUNCTION void sample( int leaf, const Scalar* x, int* cell,
                                         int& n, Scalar& ne, Scalar& te,
                                         Scalar& z, Scalar* grad_ne,
@@ -126,7 +138,7 @@ struct TraceRay
                 const int b = geometry.address( leaf, Dim + 2 );
                 Scalar normal2 = 0.0, velocity2 = 0.0, dot = 0.0;
                 int owned = cell[0], stride = geometry.block_cells[0];
-                Scalar volume = geometry.dx( leaf, 0 );
+                const Scalar volume = cellVolume( leaf, cell[1] );
                 for ( std::size_t d = 0; d < Dim; ++d )
                 {
                     const Scalar normal = -plasma.liquid( b, n, 1 + d );
@@ -137,7 +149,6 @@ struct TraceRay
                     {
                         owned += stride * cell[d];
                         stride *= geometry.block_cells[d];
-                        volume *= geometry.dx( leaf, d );
                     }
                 }
                 const Scalar cosine =
@@ -211,6 +222,12 @@ struct TraceRay
                     if ( v[d] == 0.0 )
                         v[d] = -0.0;
                     pending = 2 * d;
+                    if ( geometry.axisymmetric && x[1] < 0 )
+                    {
+                        x[1] = -x[1];
+                        v[1] = -v[1];
+                        pending = -1;
+                    }
                     ne_previous = ne;
                     leaf = geometry.locate( x );
                     relocate = true;
@@ -262,12 +279,11 @@ struct TraceRay
             const Scalar lost = power * ( -Kokkos::expm1( -tau ) );
             const int b = geometry.address( leaf, Dim + 2 );
             int owned = cell[0], stride = geometry.block_cells[0];
-            Scalar volume = geometry.dx( leaf, 0 );
+            const Scalar volume = cellVolume( leaf, cell[1] );
             for ( std::size_t d = 1; d < Dim; ++d )
             {
                 owned += stride * cell[d];
                 stride *= geometry.block_cells[d];
-                volume *= geometry.dx( leaf, d );
             }
             Kokkos::atomic_add( &deposition( b, owned, 0 ), lost / volume );
             const Scalar average =
@@ -319,8 +335,15 @@ struct TraceRay
                     x[d] = Kokkos::fmin( hi - eps,
                                          Kokkos::fmax( lo + eps, x[d] ) );
             }
-            leaf = geometry.locate( x );
             pending = hit;
+            // A ray crossing the rotation axis stays in the same plasma.
+            if ( geometry.axisymmetric && x[1] < 0 )
+            {
+                x[1] = -x[1];
+                v[1] = -v[1];
+                pending = -1;
+            }
+            leaf = geometry.locate( x );
             ne_previous = Kokkos::fmax( ne_exit, 0.0 );
             if ( leaf < 0 )
             {
@@ -497,8 +520,8 @@ Rays<MemorySpace> EnergyDeposition::generate( const FlowMesh& mesh, Scalar time,
             const auto pulse = std::find_if(
                 _config.pulses.begin(), _config.pulses.end(),
                 [&]( const Pulse& p ) { return p.id == beam.pulse_id; } );
-            const auto incident =
-                incidentRays( beam, _config.random_seed, _sample_step );
+            const auto incident = incidentRays(
+                beam, _config.random_seed, _sample_step, mesh.axisymmetric() );
             if ( pulse == _config.pulses.end() || incident.empty() )
             {
                 generation_error = 1;
@@ -607,6 +630,25 @@ Rays<MemorySpace> EnergyDeposition::generate( const FlowMesh& mesh, Scalar time,
 }
 
 //---------------------------------------------------------------------------//
+void EnergyDeposition::restoreSource( const FlowMesh& mesh, Scalar source_dt,
+                                      Scalar deposited_energy )
+{
+    _grid = mesh.globalGrid();
+    _geometry = makeLeafGeometry<MemorySpace>( mesh );
+    _diagnostics =
+        DiagnosticView( "laser_diagnostics", mesh.numLocalBlocks(),
+                        ray_tracing::cellsPerBlock( mesh ), num_diagnostics );
+    _source_dt = source_dt;
+    _deposited_energy = deposited_energy;
+    if ( _grid->commRank() == 0 && !_config.summary_csv.empty() )
+    {
+        std::error_code ec;
+        const auto bytes =
+            std::filesystem::file_size( _config.summary_csv, ec );
+        _summary_started = !ec && bytes > 0;
+    }
+}
+
 void EnergyDeposition::refresh( const ConservedField& state,
                                 const FlowMesh& mesh, const EOSParams& params )
 {
@@ -819,6 +861,8 @@ PowerAudit EnergyDeposition::trace( const ConservedField& state,
         throw std::runtime_error(
             "laser: max_global_hops exceeded; no source applied" );
     const auto dx = mesh.blockCellSizes<MemorySpace>();
+    const auto radial = mesh.radialIndices();
+    const int nx = mesh.blockCells()[0], ng = mesh.haloWidth();
     Scalar deposited = 0.0;
     Kokkos::parallel_reduce(
         "laser_deposited_power",
@@ -829,6 +873,10 @@ PowerAudit EnergyDeposition::trace( const ConservedField& state,
             Scalar volume = 1.0;
             for ( std::size_t d = 0; d < Dim; ++d )
                 volume *= dx( b, d );
+            if ( radial.data() )
+                volume *= 2 * physics::pi *
+                          ( radial( b ) + ng + q % cells / nx + 0.5 ) *
+                          dx( b, 1 );
             sum += diagnostics( b, q % cells, 0 ) * volume;
         },
         deposited );
@@ -858,7 +906,7 @@ Scalar EnergyDeposition::limitDt( const ConservedField& state,
         return proposed;
     for ( const auto& pulse : _config.pulses )
         proposed = std::min( proposed, pulse.nextEvent( time ) - time );
-    if ( _grid != mesh.globalGrid() || _source_dt == 0.0 )
+    if ( sourceDt( mesh ) == 0.0 )
         return proposed;
     const auto u = state.view();
     const auto q = _diagnostics;
@@ -1022,6 +1070,7 @@ void EnergyDeposition::deposit(
                       total.cutoff - total.missed ) /
             total.input;
     _source_dt = dt;
+    _deposited_energy += dt * total.deposited;
     if ( !defer_output )
         writeSummary( mesh, step, time + dt, dt );
 }

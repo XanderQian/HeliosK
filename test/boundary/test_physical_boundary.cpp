@@ -1,4 +1,5 @@
 #include <array>
+#include <cmath>
 #include <vector>
 
 #include <catch2/catch_approx.hpp>
@@ -6,10 +7,12 @@
 
 #include "../mesh/conserved_integral.hpp"
 #include "boundary/physical_boundary.hpp"
+#include "io/simulation_input.hpp"
 #include "mesh/field.hpp"
 #include "mesh/mesh.hpp"
 #include "model/eos/ideal_gas.hpp"
 #include "model/euler_model.hpp"
+#include "solver/compressible_flow.hpp"
 
 using heliosk::Dim;
 using heliosk::Scalar;
@@ -399,4 +402,287 @@ TEST_CASE( "moving no-slip wall mirrors velocity about the wall state",
             REQUIRE( component( host, b, 1, j, k, c ) ==
                      Catch::Approx( C_expected[c] ).margin( 1e-13 ) );
     }
+
+    bc.setWallTemperature( 0, 0, 0.25 );
+    bc.fillPhysicalBoundaries( mesh, U, params );
+    host = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), view );
+    for ( int b = 0; b < ggrid.numLocalLeaves(); ++b )
+    {
+        if ( !ggrid.isPhysicalBoundary( ggrid.localLeaf( b ), 0, 0 ) )
+            continue;
+        for ( int c = 0; c < Euler::ncons(); ++c )
+            C_expected[c] = component( host, b, 1, j, k, c );
+        Euler::consToPrim( C_expected, P_ghost, params );
+        CHECK( P_ghost[Euler::PrimitiveIndex::p] ==
+               Catch::Approx( 0.25 * 0.25 / temperature_inner ) );
+    }
+}
+
+TEST_CASE( "Repeated reflections on a one-cell axis use completed ghost layers",
+           "[boundary]" )
+{
+    std::array<double, Dim> high;
+    high.fill( 1 );
+    std::array<int, Dim> cells;
+    cells.fill( 8 );
+    cells[0] = 1;
+    Mesh<double, Dim> mesh( MPI_COMM_SELF, {}, high, cells, {}, 4 );
+    Field<double, Dim, Euler::ncons()> u( "one_cell", mesh.localGrid() );
+    auto host = Kokkos::create_mirror_view( u.view() );
+    Kokkos::deep_copy( host, 0.0 );
+    const auto own = u.indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
+    const int i = own.min( 1 ), j = own.min( 2 ), k = firstK( own );
+    component( host, 0, i, j, k, Euler::ConservedIndex::rhou ) = 2;
+    Kokkos::deep_copy( u.view(), host );
+    heliosk::boundary::DomainBoundary<Euler> walls;
+    walls.types.fill( heliosk::boundary::Condition::Symmetry );
+    walls.fillPhysicalBoundaries( mesh, u, {} );
+    Kokkos::deep_copy( host, u.view() );
+    for ( int d = -4; d <= 4; ++d )
+        CHECK( component( host, 0, i + d, j, k, Euler::ConservedIndex::rhou ) ==
+               ( d % 2 ? -2 : 2 ) );
+}
+
+TEST_CASE( "Ideal-gas open boundaries use outgoing characteristics",
+           "[boundary]" )
+{
+    using heliosk::boundary::Condition;
+    using P = Euler::PrimitiveIndex;
+    using State = std::array<Scalar, Euler::nprim()>;
+    for ( int side : { 0, 1 } )
+    {
+        CAPTURE( side );
+        const int sign = 2 * side - 1;
+        State fluid{}, data{};
+        fluid[P::rho] = 1.4;
+        fluid[P::p] = 1;
+        fluid[P::u] = sign * 0.3;
+        fluid[P::u + 1] = 0.2;
+        const auto prescribed = [&]( Condition type )
+        {
+            Scalar ghost[Euler::ncons()];
+            Euler::primToCons( fluid.data(), ghost, {} );
+            heliosk::boundary::characteristicState<Euler>( ghost, data.data(),
+                                                           type, 0, side, {} );
+            State answer;
+            Euler::consToPrim( ghost, answer.data(), {} );
+            return answer;
+        };
+        data[0] = 0.8;
+        auto result = prescribed( Condition::PressureOutlet );
+        CHECK( result[P::p] == Catch::Approx( 0.8 ) );
+        CHECK( result[P::rho] ==
+               Catch::Approx( 1.4 * std::pow( 0.8, 1 / 1.4 ) ) );
+        CHECK( result[P::u + 1] == Catch::Approx( 0.2 ) );
+        CHECK( sign * result[P::u] +
+                   5 * std::sqrt( 1.4 * result[P::p] / result[P::rho] ) ==
+               Catch::Approx( 5.3 ) );
+
+        // The oblique inlet has |u| = 0.5, c = 1 and R = 1.
+        fluid[P::u] = -sign * 0.4;
+        data[0] = std::pow( 1.05, 3.5 );
+        data[1] = 1.05 / 1.4;
+        data[2] = -sign * 0.8;
+        data[3] = 0.6;
+        result = prescribed( Condition::TotalInlet );
+        CHECK( result[P::p] == Catch::Approx( 1 ) );
+        CHECK( result[P::rho] == Catch::Approx( 1.4 ) );
+        CHECK( result[P::u] == Catch::Approx( -sign * 0.4 ) );
+        CHECK( result[P::u + 1] == Catch::Approx( 0.3 ) );
+
+        data = fluid;
+        data[P::u] = -sign * 1.5;
+        data[P::u + 1] = -0.6;
+        for ( Scalar un : { -2., 2. } )
+        {
+            fluid[P::u] = sign * un;
+            result = prescribed( Condition::CharacteristicFarfield );
+            const auto& expected = un < 0 ? data : fluid;
+            for ( int i = 0; i < Euler::nprim(); ++i )
+                CHECK( result[i] == Catch::Approx( expected[i] ) );
+        }
+    }
+}
+
+TEST_CASE( "A subsonic acoustic pulse clears a non-reflecting outlet",
+           "[boundary]" )
+{
+    using M = heliosk::ModelType;
+    using P = M::PrimitiveIndex;
+    heliosk::io::SimulationInput input;
+    input.case_name = "mach3_flow";
+    input.num_cells.fill( 1 );
+    input.num_cells[0] = 64;
+    input.periodic.fill( true );
+    input.periodic[0] = false;
+    for ( int side : { 0, 1 } )
+    {
+        input.boundaries.setFace(
+            0, side, heliosk::boundary::Condition::CharacteristicFarfield );
+        auto& reference = input.boundaries.exterior[side];
+        reference[P::rho] = 1.4;
+        reference[P::u] = 0.2;
+        reference[P::p] = 1;
+    }
+
+    heliosk::solver::CompressibleFlow flow( MPI_COMM_WORLD, input );
+    auto& state = flow.state();
+    const auto cells =
+        state.indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
+    const auto low = flow.mesh().blockLowCorners<Kokkos::HostSpace>();
+    const auto dx = flow.mesh().blockCellSizes<Kokkos::HostSpace>();
+    auto host = Kokkos::create_mirror_view( state.view() );
+    const int j = cells.min( 2 ), k = firstK( cells );
+    constexpr Scalar amplitude = 1e-3;
+    // Right-running isentropic wave with uniform u - 5 c and c_inf=1.
+    for ( int b = 0; b < cells.max( 0 ); ++b )
+        for ( int i = cells.min( 1 ); i < cells.max( 1 ); ++i )
+        {
+            const Scalar x =
+                low( b, 0 ) + ( i - cells.min( 1 ) + 0.5 ) * dx( b, 0 );
+            const Scalar du =
+                amplitude * std::exp( -std::pow( ( x - 0.65 ) / 0.07, 2 ) );
+            const Scalar sound = 1 + 0.2 * du;
+            auto p = input.boundaries.exterior[0];
+            p[P::u] += du;
+            p[P::rho] *= std::pow( sound, 5 );
+            p[P::p] *= std::pow( sound, 7 );
+            Scalar u[M::ncons()];
+            M::primToCons( p.data(), u, flow.params() );
+            for ( int c = 0; c < M::ncons(); ++c )
+                component( host, b, i, j, k, c ) = u[c];
+        }
+    Kokkos::deep_copy( state.view(), host );
+    flow.evolve( 0.55, 0.3, {}, 500 );
+    REQUIRE( flow.time() == Catch::Approx( 0.55 ) );
+    Kokkos::deep_copy( host, state.view() );
+    Scalar max_pressure_error = 0;
+    for ( int b = 0; b < cells.max( 0 ); ++b )
+        for ( int i = cells.min( 1 ); i < cells.max( 1 ); ++i )
+        {
+            Scalar u[M::ncons()], p[M::nprim()];
+            for ( int c = 0; c < M::ncons(); ++c )
+                u[c] = component( host, b, i, j, k, c );
+            M::consToPrim( u, p, flow.params() );
+            max_pressure_error =
+                std::max( max_pressure_error, std::abs( p[P::p] - 1 ) );
+        }
+    MPI_Allreduce( MPI_IN_PLACE, &max_pressure_error, 1, MPI_DOUBLE, MPI_MAX,
+                   MPI_COMM_WORLD );
+    CHECK( max_pressure_error < 0.02 * 1.4 * amplitude );
+}
+
+TEST_CASE( "An inlet uses the stage time and a sponge damps only its own strip",
+           "[boundary]" )
+{
+    auto input = heliosk::io::parseInputString(
+        "case: mach3_flow\ntime: {max_steps: 2}\nboundary:\n"
+        "  x_lo: supersonic_inlet\n"
+#if HELIOSK_DIM == 2
+        "  x_lo_profile: [[0, 1.4, 3, 0, 1], [2.0e-6, 1.4, 3.2, 0, 1]]\n"
+        "  x_hi_sponge: {width: 0.25, rate: 1.0e6, prim: [1,3,0,1]}\n"
+#else
+        "  x_lo_profile: [[0, 1.4, 3, 0, 0, 1], [2.0e-6, 1.4, 3.2, 0, 0, 1]]\n"
+        "  x_hi_sponge: {width: 0.25, rate: 1.0e6, prim: [1,3,0,0,1]}\n"
+#endif
+        "  x_hi: non_reflecting\n"
+#if HELIOSK_DIM == 2
+        "  x_hi_prim: [1.4,3,0,1]\n"
+#else
+        "  x_hi_prim: [1.4,3,0,0,1]\n"
+#endif
+    );
+    auto& bc = input.boundaries;
+    REQUIRE( bc.timeDependent() );
+    bc.setTime( -1 );
+    CHECK( bc.faceData( 0 )[1] == 3 );
+    bc.setTime( 1 );
+    CHECK( bc.faceData( 0 )[1] == 3.2 );
+    bc.setTime( 0 );
+
+    heliosk::solver::CompressibleFlow flow( MPI_COMM_WORLD, input );
+    bc.sponge_rate.fill( 0 );
+    heliosk::solver::CompressibleFlow undamped( MPI_COMM_WORLD, input );
+    CHECK( 1 / flow.computeDt( 0.4 ) ==
+           Catch::Approx( 1 / undamped.computeDt( 0.4 ) + 1e6 ) );
+    flow.evolve( 1e-6, 0.4 );
+    flow.prepareGhosts( flow.state() );
+    const auto cells =
+        flow.state().indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
+    const auto host = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), flow.state().view() );
+    const auto& grid = *flow.mesh().globalGrid();
+    const int j = cells.min( 2 ), k = firstK( cells );
+    for ( int b = 0; b < cells.max( 0 ); ++b )
+    {
+        if ( grid.isPhysicalBoundary( grid.localLeaf( b ), 0, 0 ) )
+        {
+            CHECK( component( host, b, cells.min( 1 ) - 1, j, k, 1 ) ==
+                   Catch::Approx( 1.4 * 3.1 ) );
+            // The first stage is unperturbed. Later stages must see the ramp.
+            CHECK( component( host, b, cells.min( 1 ), j, k, 1 ) >
+                   1.4 * 3.0 + 1e-8 );
+        }
+        if ( grid.isPhysicalBoundary( grid.localLeaf( b ), 0, 1 ) )
+        {
+            CHECK( component( host, b, cells.max( 1 ) - 1, j, k, 0 ) < 1.3 );
+            CHECK( component( host, b, cells.max( 1 ) - 6, j, k, 0 ) ==
+                   Catch::Approx( 1.4 ) );
+        }
+    }
+}
+
+TEST_CASE( "Boundary tables and reservoir input are checked before the run",
+           "[boundary]" )
+{
+    const auto read = []( const std::string& bc )
+    {
+        return heliosk::io::parseInputString(
+            "case: mach3_flow\ntime: {max_steps: 1}\nboundary:\n  " + bc );
+    };
+    auto input = read( "x_lo: total_inlet\n  x_lo_profile: [[0,1,2],[1,3,4]]\n "
+                       " x_hi: pressure_outlet\n  x_hi_pressure: 0.8" );
+    input.boundaries.setTime( 0.25 );
+    auto reservoir = input.boundaries.faceData( 0 );
+    CHECK( reservoir[0] == Catch::Approx( 1.5 ) );
+    CHECK( reservoir[1] == Catch::Approx( 2.5 ) );
+    CHECK( reservoir[2] == 1 );
+    CHECK( input.boundaries.faceData( 1 )[0] == 0.8 );
+    REQUIRE_THROWS( read( "x_hi: pressure_outlet" ) );
+    REQUIRE_THROWS( read( "x_hi: total_inlet\n  x_hi_total_temperature: -1\n  "
+                          "x_hi_total_pressure: 1" ) );
+    REQUIRE_THROWS( read( "x_hi: pressure_outlet\n  x_hi_pressure: 0.2\n  "
+                          "x_hi_profile: [[0,1],[1,2]]" ) );
+    REQUIRE_THROWS(
+        read( "x_hi: pressure_outlet\n  x_hi_profile: [[1,1],[1,2]]" ) );
+    REQUIRE_THROWS(
+        read( "x_hi: pressure_outlet\n  x_hi_profile: [[0,1],[1,-2]]" ) );
+    REQUIRE_THROWS( read( "x_lo: symmetry\n  x_lo_profile: [[0,1],[1,2]]" ) );
+    REQUIRE_THROWS( read( "x_lo: moving_wall" ) );
+#if HELIOSK_DIM == 2
+    auto lid = read( "y_hi: moving_wall\n  y_hi_profile: [[0,0,0],[1,1,0]]" );
+    REQUIRE_THROWS( read( "y_hi: moving_wall\n  y_hi_velocity: [0,1]" ) );
+    REQUIRE_THROWS( read( "x_lo: supersonic_inlet\n  x_lo_profile: "
+                          "[[0,1.4,1.01,0,1],[1,1.4,3.01,0,9]]" ) );
+#else
+    auto lid =
+        read( "y_hi: moving_wall\n  y_hi_profile: [[0,0,0,0],[1,1,0,0]]" );
+    REQUIRE_THROWS( read( "y_hi: moving_wall\n  y_hi_velocity: [0,1,0]" ) );
+    REQUIRE_THROWS( read( "x_lo: supersonic_inlet\n  x_lo_profile: "
+                          "[[0,1.4,1.01,0,0,1],[1,1.4,3.01,0,0,9]]" ) );
+#endif
+    heliosk::solver::CompressibleFlow flow( MPI_COMM_WORLD, lid );
+    lid.boundaries.setTime( 0.25 );
+    lid.boundaries.fillPhysicalBoundaries( flow.mesh(), flow.state(),
+                                           flow.params() );
+    const auto host = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), flow.state().view() );
+    const auto& grid = *flow.mesh().globalGrid();
+    const auto own =
+        flow.state().indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
+    for ( int b = 0; b < grid.numLocalLeaves(); ++b )
+        if ( grid.isPhysicalBoundary( grid.localLeaf( b ), 1, 1 ) )
+            CHECK( component( host, b, own.min( 1 ), own.max( 2 ),
+                              firstK( own ),
+                              1 ) == Catch::Approx( 1.4 * ( 2 * 0.25 - 3 ) ) );
 }

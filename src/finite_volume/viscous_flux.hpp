@@ -208,6 +208,7 @@ void computeViscousFluxDir(
         Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
 
     const auto inv_dx = mesh.template blockInvCellSizes<FieldMemory>();
+    const auto radial = mesh.radialIndices();
     auto u_view = state.view();
     auto f_view = flux_field.view();
 
@@ -226,6 +227,22 @@ void computeViscousFluxDir(
                 flux[c] = mesh::component( f_view, b, i, j, k, c );
             computeViscousFluxAtFace<Dir, ModelType, NSD>(
                 u_view, flux, inv_dx, b, right, params, pl, pr );
+            if ( NSD == 2 && radial.data() )
+            {
+                // The third normal strain v/r also enters lambda div(u)
+                // on both faces. At the axis its regular limit is dv/dr.
+                constexpr int u = ModelType::PrimitiveIndex::u;
+                const Scalar radius = radial( b ) + j + ( Dir == 1 ? 0 : 0.5 );
+                const Scalar hoop =
+                    inv_dx( b, 1 ) *
+                    ( radius == 0 ? pr[u + 1] - pl[u + 1]
+                                  : 0.5 * ( pr[u + 1] + pl[u + 1] ) / radius );
+                const Scalar normal_stress =
+                    ModelType::secondViscosity( params ) * hoop;
+                flux[ModelType::ConservedIndex::rhou + Dir] -= normal_stress;
+                flux[ModelType::ConservedIndex::E] -=
+                    0.5 * ( pl[u + Dir] + pr[u + Dir] ) * normal_stress;
+            }
             for ( int c = 0; c < ModelType::ncons(); ++c )
                 mesh::component( f_view, b, i, j, k, c ) = flux[c];
         } );

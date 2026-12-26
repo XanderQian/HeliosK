@@ -80,6 +80,10 @@ class CompressibleFlow
 
     Scalar time() const { return _time; }
     int stepCount() const { return _step; }
+    Scalar depositedEnergy() const
+    {
+        return _laser ? _laser->depositedEnergy() : 0;
+    }
 
     struct PositivityCounts
     {
@@ -161,6 +165,8 @@ class CompressibleFlow
     Scalar _max_time = 0.0;
     int _max_steps = 1000000;
     io::SiloConfig _output_cfg{};
+    io::CheckpointSchedule _checkpoints{};
+    std::uint64_t _checkpoint_identity = 0;
     std::unique_ptr<laser::EnergyDeposition> _laser;
     Scalar _time = 0.0;
     int _step = 0;

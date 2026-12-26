@@ -4,7 +4,7 @@ HeliosK is a C++23 finite-volume solver for compressible and incompressible flow
 It uses Kokkos, Cabana and MPI for parallel execution with block-based
 adaptive mesh refinement (AMR). Applications include laser heating of plasmas and droplet dynamics.
 
-[Build and test](docs/guide.md) · [Examples](examples/) · [Gallery](docs/gallery.md) · [Lasers](docs/guide.md#laser-coupling) · [Source map](docs/guide.md#source-map)
+[Build and test](docs/guide.md) · [Examples](examples/) · [Restart](docs/restart.md) · [Gallery](docs/gallery.md) · [Lasers](docs/guide.md#laser-coupling) · [Source map](docs/guide.md#source-map)
 
 <table>
   <tr valign="top">
@@ -37,6 +37,10 @@ OMP_NUM_THREADS=1 mpiexec -np 2 ./build/release/heliosk examples/sod.yaml
 Open `output/sod/plt.visit` in [VisIt](https://visit-dav.github.io/visit-website/) to view the solution.
 
 ## Flow models
+
+The four compressible models support [axisymmetric flow](docs/axisymmetric.md).
+For ideal gases, see [boundary conditions](docs/boundaries.md) and
+[spatial discretization](docs/spatial_discretization.md).
 
 Set `HELIOSK_MODEL` and `HELIOSK_DIM` at configure time. Use a separate build directory for each combination.
 

@@ -19,6 +19,7 @@
 #include "boundary/physical_boundary.hpp"
 #include "ibm/ibm_config.hpp"
 #include "initial_conditions/two_phase_droplet.hpp"
+#include "io/checkpoint.hpp"
 #include "io/plot_schedule.hpp"
 #include "laser/laser_config.hpp"
 #include "model/compressible_state.hpp"
@@ -27,9 +28,10 @@ namespace heliosk
 {
 namespace io
 {
-struct SimulationInput
+struct SimulationInput : CheckpointSchedule
 {
     std::string case_name;
+    bool axisymmetric = false; //!< In 2D use (z,r) without swirl.
 
     std::array<Scalar, Dim> low_corner{};
     std::array<Scalar, Dim> high_corner{};

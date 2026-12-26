@@ -39,6 +39,14 @@ class EnergyDeposition
     bool enabled() const { return _config.enabled; }
     const DiagnosticView& diagnostics() const { return _diagnostics; }
     const PowerAudit& lastAudit() const { return _audit; }
+    Scalar depositedEnergy() const { return _deposited_energy; }
+    Scalar sourceDt( const FlowMesh& mesh ) const
+    {
+        return _grid == mesh.globalGrid() ? _source_dt : 0;
+    }
+    //! Allocate the saved heat source before reconstructing the plasma.
+    void restoreSource( const FlowMesh& mesh, Scalar source_dt,
+                        Scalar deposited_energy );
 
     struct PathPoint
     {
@@ -78,6 +86,7 @@ class EnergyDeposition
     PowerAudit _audit;
     std::vector<PathPoint> _paths;
     Scalar _source_dt = 0.0;
+    Scalar _deposited_energy = 0.0;
     struct RaySample
     {
         Scalar time;

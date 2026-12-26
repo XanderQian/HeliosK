@@ -84,9 +84,9 @@ python "$root/docs/ins_vof/amr_figures.py" second report/forecast.png --forecast
 | 配置项 | 含义 |
 | --- | --- |
 | `output.checkpoint_interval` | 默认 0 关闭。正数时每隔指定全局步数写出，段末和物理终点也写出。 |
-| `output.checkpoint_keep` | 默认保留本次运行最近 2 份成功发布的检查点，示例保留 3 份。旧段的存档不参与轮换。 |
+| `output.checkpoint_keep` | 默认保留最近 2 份成功发布的检查点，示例保留 3 份。在同一检查点目录从已记录的最新检查点续算时，轮换跨段生效。各段使用独立目录时保留旧段存档。 |
 | `time.segment_steps` | 每次启动最多推进的步数。默认 0 表示直接朝 `time.end` 推进。分段需打开检查点。全局步数保护仍由 `max_steps` 控制。 |
-| 顶层 `restart` | 已发布的 .hkv 文件路径，相对路径从求解器工作目录解析。续算的 `output.directory` 必须为空或尚未创建。 |
+| 顶层 `restart` | 已发布的 .hkv 文件路径，或从独立 `checkpoint.directory` 选择 `latest`。相对路径从求解器工作目录解析。续算的 `output.directory` 必须为空或尚未创建。 |
 
 检查点写在完整投影步之后。文件保存时刻、全局步号、上一步步长、压力迭代数、初始液量、相参数、根网格、周期性、Morton 顺序叶块表、逐格 \(C,\rho\mathbf u,p\) 以及每个块三向投影面速度，含高端面。各进程按全局编号写入互不重叠的文件区间。每块与元数据均有校验值，所有进程同步关闭后才将 `.part` 改名。中断时选择最近的完整 `.hkv`。格式为当前 CPU 构建的原生二进制，跨端序或不同布局不保证兼容。
 

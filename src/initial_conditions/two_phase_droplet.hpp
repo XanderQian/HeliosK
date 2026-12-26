@@ -20,12 +20,13 @@ struct TwoPhaseDropletConfig
 {
     std::array<Scalar, Dim> center{};
     std::array<Scalar, Dim> velocity{};
-    //! Planar liquid strain: du/dx=-strain_rate, dv/dy=+strain_rate.
+    //! Divergence-free strain, with twice the axial rate for a sphere.
     Scalar strain_rate = 0.0;
     Scalar radius = 0.2;
     Scalar liquid_density = 10.0;
     Scalar gas_density = 1.0;
-    //! Ambient gas pressure; capillary runs add sigma/R across the interface.
+    //! Ambient gas pressure. The jump is sigma/R in a plane and 2 sigma/R for a
+    //! sphere.
     Scalar pressure = 1.0;
 };
 
@@ -35,8 +36,10 @@ struct TwoPhaseDroplet
     using ModelType = M;
     // Copy the host input once. Device kernels cannot index std::array
     // with all supported CUDA toolchains.
-    explicit TwoPhaseDroplet( const TwoPhaseDropletConfig& config = {} )
-        : strain_rate( config.strain_rate )
+    explicit TwoPhaseDroplet( const TwoPhaseDropletConfig& config = {},
+                              bool axisymmetric = false )
+        : principal_directions( axisymmetric ? 2 : 1 )
+        , strain_rate( config.strain_rate )
         , radius( config.radius )
         , liquid_density( config.liquid_density )
         , gas_density( config.gas_density )
@@ -50,6 +53,7 @@ struct TwoPhaseDroplet
     }
 
     Kokkos::Array<Scalar, Dim> center, velocity;
+    int principal_directions;
     Scalar strain_rate, radius, liquid_density, gas_density, pressure;
 
     KOKKOS_INLINE_FUNCTION void
@@ -67,14 +71,16 @@ struct TwoPhaseDroplet
             {
                 Scalar p[Dim + 2]{};
                 p[0] = phase == 0 ? liquid_density : gas_density;
-                p[Dim + 1] =
-                    pressure +
-                    ( phase == 0 ? params.surface_tension / radius : 0.0 );
+                p[Dim + 1] = pressure +
+                             ( phase == 0 ? principal_directions *
+                                                params.surface_tension / radius
+                                          : 0.0 );
                 for ( std::size_t d = 0; d < Dim; ++d )
                     p[1 + d] = velocity[d];
                 if ( phase == 0 )
                 {
-                    p[1] -= strain_rate * ( x[0] - center[0] );
+                    p[1] -= principal_directions * strain_rate *
+                            ( x[0] - center[0] );
                     p[2] += strain_rate * ( x[1] - center[1] );
                 }
                 Phase::primToCons( p, u + phase * ( Dim + 2 ),
@@ -96,8 +102,9 @@ struct TwoPhaseDroplet
                 alpha * liquid_density / p[M::PrimitiveIndex::rho];
             p[M::PrimitiveIndex::p] = pressure;
             if constexpr ( Dim == 2 )
-                p[M::PrimitiveIndex::p] +=
-                    params.surface_tension / radius * alpha;
+                p[M::PrimitiveIndex::p] += principal_directions *
+                                           params.surface_tension / radius *
+                                           alpha;
             for ( std::size_t d = 0; d < Dim; ++d )
                 p[M::PrimitiveIndex::u + d] = velocity[d];
             if constexpr ( Dim == 2 )
@@ -106,8 +113,9 @@ struct TwoPhaseDroplet
                 // interface; the ambient gas has no imposed strain.
                 const Scalar liquid_fraction =
                     p[M::PrimitiveIndex::liquid_mass_fraction];
-                p[M::PrimitiveIndex::u] -=
-                    liquid_fraction * strain_rate * ( x[0] - center[0] );
+                p[M::PrimitiveIndex::u] -= liquid_fraction *
+                                           principal_directions * strain_rate *
+                                           ( x[0] - center[0] );
                 p[M::PrimitiveIndex::u + 1] +=
                     liquid_fraction * strain_rate * ( x[1] - center[1] );
             }
