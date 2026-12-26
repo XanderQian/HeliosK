@@ -53,7 +53,7 @@ KOKKOS_INLINE_FUNCTION Scalar levelSetDistance( Scalar alpha, Scalar width )
 template <class View>
 KOKKOS_INLINE_FUNCTION Scalar curvature2D( const View& state, int b, int i,
                                            int j, Scalar dx, Scalar dy,
-                                           Scalar width )
+                                           Scalar width, Scalar radius = 0 )
 {
     using M = model::TwoPhaseModel;
     // The logit distance is constant where the whole stencil is clamped to
@@ -99,8 +99,15 @@ KOKKOS_INLINE_FUNCTION Scalar curvature2D( const View& state, int b, int i,
     const Scalar denominator = 1.0 - phi[1][1] * local_curvature;
     // The logit is only distance-like after transport. Retain the bounded
     // local value if the parallel-level correction becomes singular.
-    const Scalar curvature =
+    Scalar curvature =
         denominator > 1.0e-12 ? local_curvature / denominator : local_curvature;
+    if ( radius != 0 )
+    {
+        // The parallel-surface correction acts on each principal curvature.
+        const Scalar hoop = gy / ( Kokkos::sqrt( norm2 ) * radius );
+        const Scalar scale = 1 - phi[1][1] * hoop;
+        curvature += scale > 1.0e-12 ? hoop / scale : hoop;
+    }
     const Scalar limit = 1.0 / Kokkos::fmin( dx, dy );
     return Kokkos::fmin( limit, Kokkos::fmax( -limit, curvature ) );
 }
@@ -258,6 +265,7 @@ struct LevelSetFace
     SpacingView dx;
     model::TwoPhaseModel::Params params;
     Counts counts;
+    Kokkos::View<const int*, typename StateView::memory_space> radial;
 
     KOKKOS_INLINE_FUNCTION void evaluate( int b, int i, int j, int k ) const
     {
@@ -285,11 +293,18 @@ struct LevelSetFace
         {
             if ( params.surface_tension > 0.0 )
             {
+                const Scalar rl =
+                    radial.data() ? ( radial( b ) + l[1] + 0.5 ) * dx( b, 1 )
+                                  : 0;
+                const Scalar rr =
+                    radial.data() ? ( radial( b ) + r[1] + 0.5 ) * dx( b, 1 )
+                                  : 0;
                 const Scalar curvature =
-                    0.5 * ( curvature2D( state, b, l[0], l[1], dx( b, 0 ),
-                                         dx( b, 1 ), params.interface_width ) +
-                            curvature2D( state, b, r[0], r[1], dx( b, 0 ),
-                                         dx( b, 1 ), params.interface_width ) );
+                    0.5 *
+                    ( curvature2D( state, b, l[0], l[1], dx( b, 0 ), dx( b, 1 ),
+                                   params.interface_width, rl ) +
+                      curvature2D( state, b, r[0], r[1], dx( b, 0 ), dx( b, 1 ),
+                                   params.interface_width, rr ) );
                 tension_curvature = params.surface_tension * curvature;
                 // Reconstruct the pressure perturbation about a common
                 // face Laplace pressure. The same mean alpha enters CSF.
@@ -412,7 +427,7 @@ void computeLevelSetFlux(
         LevelSetFace<Dir, Reconstruction, typename Field::FieldValues,
                      typename Face::FieldValues, decltype( dx ),
                      decltype( counts )>{ state.view(), face.view(), dx, params,
-                                          counts } );
+                                          counts, mesh.radialIndices() } );
 }
 
 //! Discrete planar surface force from synchronized face quantities.
@@ -422,6 +437,7 @@ struct CapillaryForce
     CellView u, r;
     FaceView fx, fy;
     Spacing inv_dx;
+    Kokkos::View<const int*, typename CellView::memory_space> radial;
 
     KOKKOS_INLINE_FUNCTION void operator()( int b, int i, int j ) const
     {
@@ -434,17 +450,25 @@ struct CapillaryForce
         // synchronized hydrodynamic pressure gradient, including at
         // coarse/fine faces. Variable curvature retains
         // kappa*grad(alpha).
-        const Scalar force[2] = {
-            ( fx( b, i + 1, j, capillary_pressure ) -
-              fx( b, i, j, capillary_pressure ) -
-              alpha * ( fx( b, i + 1, j, tension_curvature ) -
-                        fx( b, i, j, tension_curvature ) ) ) *
-                inv_dx( b, 0 ),
-            ( fy( b, i, j + 1, capillary_pressure ) -
-              fy( b, i, j, capillary_pressure ) -
-              alpha * ( fy( b, i, j + 1, tension_curvature ) -
-                        fy( b, i, j, tension_curvature ) ) ) *
-                inv_dx( b, 1 ) };
+        Scalar force[2] = { ( fx( b, i + 1, j, capillary_pressure ) -
+                              fx( b, i, j, capillary_pressure ) -
+                              alpha * ( fx( b, i + 1, j, tension_curvature ) -
+                                        fx( b, i, j, tension_curvature ) ) ) *
+                                inv_dx( b, 0 ),
+                            ( fy( b, i, j + 1, capillary_pressure ) -
+                              fy( b, i, j, capillary_pressure ) -
+                              alpha * ( fy( b, i, j + 1, tension_curvature ) -
+                                        fy( b, i, j, tension_curvature ) ) ) *
+                                inv_dx( b, 1 ) };
+        if ( radial.data() )
+        {
+            const Scalar inv_r = inv_dx( b, 1 ) / ( radial( b ) + j + 0.5 );
+            force[1] += 0.5 * inv_r *
+                        ( fy( b, i, j + 1, capillary_pressure ) +
+                          fy( b, i, j, capillary_pressure ) -
+                          alpha * ( fy( b, i, j + 1, tension_curvature ) +
+                                    fy( b, i, j, tension_curvature ) ) );
+        }
         const Scalar rho =
             mesh::component( u, b, i, j, 0, M::ConservedIndex::rho );
         Scalar work = 0.0;
@@ -491,7 +515,7 @@ void addSurfaceTensionRhs( const Field& state, Field& rhs,
             "level_set_surface_tension",
             Cells( exec, owned.min(), owned.max() ),
             CapillaryForce<decltype( u ), decltype( fx ), decltype( inv_dx )>{
-                u, r, fx, fy, inv_dx } );
+                u, r, fx, fy, inv_dx, mesh.radialIndices() } );
     }
 }
 

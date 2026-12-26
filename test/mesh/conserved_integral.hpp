@@ -6,6 +6,7 @@
 #define HELIOSK_TEST_MESH_CONSERVED_INTEGRAL_HPP
 
 #include <array>
+#include <numbers>
 #include <type_traits>
 
 #include <Cabana_Grid.hpp>
@@ -63,9 +64,21 @@ conservedVolumeIntegral( const MeshType& mesh, const FieldType& state )
         std::array<Scalar, ncons> bsum{};
         for ( long k = firstK( own ); k < pastLastK( own ); ++k )
             for ( long j = own.min( 2 ); j < own.max( 2 ); ++j )
+            {
+                Scalar weight = 1;
+                if ( mesh.axisymmetric() )
+                {
+                    const auto row =
+                        ggrid.localLeaf( lid ).coord[1] * mesh.blockCells()[1] +
+                        j - own.min( 2 );
+                    weight = 2 * std::numbers::pi * ( row + 0.5 ) *
+                             ggrid.cellSize( lvl, 1 );
+                }
                 for ( long i = own.min( 1 ); i < own.max( 1 ); ++i )
                     for ( int m = 0; m < ncons; ++m )
-                        bsum[m] += mesh::component( h, lid, i, j, k, m );
+                        bsum[m] +=
+                            weight * mesh::component( h, lid, i, j, k, m );
+            }
         for ( int m = 0; m < ncons; ++m )
             loc[m] += bsum[m] * cell_vol;
     }

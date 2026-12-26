@@ -162,7 +162,8 @@ outwardNormal( const View& u, int b, int i, int j, Scalar dx, Scalar dy )
 
 template <class View>
 KOKKOS_INLINE_FUNCTION Scalar curvature( const View& u, int b, int i, int j,
-                                         Scalar dx, Scalar dy )
+                                         Scalar dx, Scalar dy,
+                                         Scalar radius = 0 )
 {
     constexpr int c = M::ConservedIndex::phi;
     const Scalar phi = u( b, i, j, c );
@@ -184,15 +185,22 @@ KOKKOS_INLINE_FUNCTION Scalar curvature( const View& u, int b, int i, int j,
         -( hxx * gy * gy - 2.0 * hxy * gx * gy + hyy * gx * gx ) /
         ( norm2 * Kokkos::sqrt( norm2 ) );
     const Scalar denominator = 1.0 + phi / Kokkos::sqrt( norm2 ) * local;
-    const Scalar value = denominator > 1.0e-12 ? local / denominator : local;
+    Scalar value = denominator > 1.0e-12 ? local / denominator : local;
+    if ( radius != 0 )
+    {
+        const Scalar hoop = -gy / ( Kokkos::sqrt( norm2 ) * radius );
+        const Scalar scale = 1 + phi / Kokkos::sqrt( norm2 ) * hoop;
+        value += scale > 1.0e-12 ? hoop / scale : hoop;
+    }
     const Scalar limit = 1.0 / Kokkos::fmin( dx, dy );
     return Kokkos::fmax( -limit, Kokkos::fmin( limit, value ) );
 }
 
-//! Exact area fraction of the positive half-plane in a rectangular cell.
+//! Exact positive half-plane fraction. For an annulus, include the first
+//! radial moment of the trapezoid or corner triangle in the volume.
 KOKKOS_INLINE_FUNCTION Scalar liquidAreaFraction( Scalar phi, Scalar gx,
                                                   Scalar gy, Scalar dx,
-                                                  Scalar dy )
+                                                  Scalar dy, Scalar radius = 0 )
 {
     const Scalar x = Kokkos::abs( gx ) * dx;
     const Scalar y = Kokkos::abs( gy ) * dy;
@@ -205,18 +213,28 @@ KOKKOS_INLINE_FUNCTION Scalar liquidAreaFraction( Scalar phi, Scalar gx,
     // Between opposite edges the cut is a trapezoid. Beyond that interval
     // its smaller side is a corner triangle with intercepts t/a and t/b.
     const Scalar a = Kokkos::max( x, y ), b = Kokkos::min( x, y );
+    const Scalar weight = radius != 0 ? ( gy < 0 ? -dy : dy ) / radius : 0;
     if ( Kokkos::abs( phi ) <= 0.5 * ( a - b ) )
-        return 0.5 + phi / a;
+    {
+        const Scalar area = 0.5 + phi / a;
+        if ( weight == 0 )
+            return area;
+        const Scalar moment =
+            x >= y ? y / ( 12 * x )
+                   : 0.5 * ( 0.25 - ( phi * phi + x * x / 12 ) / ( y * y ) );
+        return area + weight * moment;
+    }
     const Scalar t = reach - Kokkos::abs( phi );
     const Scalar corner = 0.5 * ( t / a ) * ( t / b );
-    return phi < 0 ? corner : 1.0 - corner;
+    return ( phi < 0 ? corner : 1.0 - corner ) +
+           weight * corner * ( 0.5 - t / ( 3 * y ) );
 }
 
 //! Extrapolate the inactive phase using physical donors on the opposite side.
 template <class View>
 KOKKOS_INLINE_FUNCTION bool
 extendGhostPhase( const View& u, int b, int i, int j, Scalar phi, Scalar dx,
-                  Scalar dy, const M::Params& params )
+                  Scalar dy, const M::Params& params, Scalar radius = 0 )
 {
     const int ni = u.extent_int( 1 ), nj = u.extent_int( 2 );
     const int inactive = phi >= 0.0 ? 1 : 0;
@@ -249,7 +267,7 @@ extendGhostPhase( const View& u, int b, int i, int j, Scalar phi, Scalar dx,
     const auto normal = outwardNormal( u, b, i, j, dx, dy );
     const Scalar jump =
         params.surface_tension > 0
-            ? params.surface_tension * curvature( u, b, i, j, dx, dy )
+            ? params.surface_tension * curvature( u, b, i, j, dx, dy, radius )
             : 0;
     const auto star = solveInterface( inactive == 0 ? extrapolated : physical,
                                       inactive == 1 ? extrapolated : physical,
@@ -289,6 +307,7 @@ struct PhaseExtension
     M::Params params;
     int ng;
     int* phase_error;
+    Kokkos::View<const int*, typename Field::FieldMemory> radial;
 
     KOKKOS_INLINE_FUNCTION void operator()( int b, int i, int j,
                                             int& bad ) const
@@ -301,10 +320,12 @@ struct PhaseExtension
         const Scalar gy = ( u( b, i, j + 1, M::ConservedIndex::phi ) -
                             u( b, i, j - 1, M::ConservedIndex::phi ) ) /
                           ( 2.0 * dy );
+        const Scalar radius =
+            radial.data() ? ( radial( b ) + j + 0.5 ) * dy : 0;
         u( b, i, j, M::ConservedIndex::alpha ) =
-            liquidAreaFraction( phi, gx, gy, dx, dy );
+            liquidAreaFraction( phi, gx, gy, dx, dy, radius );
         if ( Kokkos::abs( phi ) <= 4.0 * Kokkos::fmax( dx, dy ) &&
-             !extendGhostPhase( u, b, i, j, phi, dx, dy, params ) )
+             !extendGhostPhase( u, b, i, j, phi, dx, dy, params, radius ) )
             bad |= invalid_extension;
 
         // Check both material states after the local extension. Neighbours
@@ -346,7 +367,8 @@ int extendPhaseStates( Field& state, const Mesh& mesh, const M::Params& params,
         Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
     const Policy cells( exec, { 0, 1, 1 },
                         { mesh.numLocalBlocks(), ni - 1, nj - 1 } );
-    const PhaseExtension<Field> extend{ u, spacing, params, ng, phase_error };
+    const PhaseExtension<Field> extend{ u,  spacing,     params,
+                                        ng, phase_error, mesh.radialIndices() };
     if ( phase_error )
     {
         Kokkos::parallel_for( "sharp_ghost_states", cells, extend );
@@ -477,6 +499,7 @@ void computeRhs( Field& rhs, const Field& state, FaceFlux& faces,
     computeFlux<0>( state, faces, mesh, params, dt, exec );
     computeFlux<1>( state, faces, mesh, params, dt, exec );
     faces.synchronize( exec );
+    const auto radial = mesh.radialIndices();
     const auto u = state.view(), r = rhs.view();
     const auto fx = faces.template flux<0>().view(),
                fy = faces.template flux<1>().view();
@@ -500,6 +523,18 @@ void computeRhs( Field& rhs, const Field& state, FaceFlux& faces,
                     -( fx( b, i + 1, j, c ) - fx( b, i, j, c ) ) / dx -
                     ( fy( b, i, j + 1, c ) - fy( b, i, j, c ) ) / dy;
             const int offset = active * M::phase_components;
+            const Scalar radius =
+                radial.data() ? ( radial( b ) + j + 0.5 ) * dy : 0;
+            if ( radial.data() )
+            {
+                Scalar primitive[4];
+                phasePrimitive( u, b, i, j, active, primitive, params );
+                for ( int c = offset; c < offset + M::phase_components; ++c )
+                    r( b, i, j, c ) -=
+                        ( 0.5 * ( fy( b, i, j + 1, c ) + fy( b, i, j, c ) ) -
+                          ( c == offset + 2 ? primitive[3] : 0 ) ) /
+                        radius;
+            }
             const Scalar rho = u( b, i, j, offset );
             Scalar velocity[2] = { u( b, i, j, offset + 1 ) / rho,
                                    u( b, i, j, offset + 2 ) / rho };
@@ -509,10 +544,11 @@ void computeRhs( Field& rhs, const Field& state, FaceFlux& faces,
                 phasePrimitive( u, b, i, j, 0, liquid, params );
                 phasePrimitive( u, b, i, j, 1, gas, params );
                 const auto normal = outwardNormal( u, b, i, j, dx, dy );
-                const Scalar jump = params.surface_tension > 0
-                                        ? params.surface_tension *
-                                              curvature( u, b, i, j, dx, dy )
-                                        : 0;
+                const Scalar jump =
+                    params.surface_tension > 0
+                        ? params.surface_tension *
+                              curvature( u, b, i, j, dx, dy, radius )
+                        : 0;
                 const auto star =
                     solveInterface( liquid, gas, normal, jump, params );
                 const Scalar tangential[2] = { 0.5 * ( liquid[1] + gas[1] ),

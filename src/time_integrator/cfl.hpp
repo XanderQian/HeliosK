@@ -153,6 +153,7 @@ struct StabilityLimit
         constexpr std::size_t NSD = Field::num_space_dim;
         using Space = typename Field::FieldMemory;
         const auto inv_dx = mesh.template blockInvCellSizes<Space>();
+        const auto radial = mesh.radialIndices();
         const auto u = state.view();
         const bool cut = cut_mesh && cut_mesh->isActive();
         Kokkos::View<int*, Space> classes, to_cut;
@@ -184,6 +185,9 @@ struct StabilityLimit
             Kokkos::Array<Scalar, NSD> metric;
             for ( std::size_t d = 0; d < NSD; ++d )
                 metric[d] = inv_dx( b, d );
+            // Bound the larger, outer radial face area per unit volume.
+            if ( NSD == 2 && radial.data() )
+                metric[1] *= 1 + 0.5 / ( radial( b ) + j + 0.5 );
             const Scalar wave = HyperbolicCFL<M, SoundSpeed>::inverseDt(
                 p, metric, params, device_cfl ? *device_cfl : cfl );
             peak = Kokkos::isfinite( wave ) ? Kokkos::max( peak, wave )

@@ -9,6 +9,9 @@ For a signed-distance field and separate phase states, see the
 [sharp-interface model](sharp_interface.md). For an incompressible pressure
 projection, see [geometric VOF](ins_vof/README.md).
 
+For a sphere on the rotation axis, use the [axisymmetric drop](../examples/axisymmetric_drop.yaml).
+Both coordinate systems support [restart](restart.md).
+
 ## Run a droplet case
 
 After [building the dependencies](guide.md#cpu-build), run the 2D transport
@@ -187,7 +190,9 @@ The geometry calculation reconstructs
 Centered differences give local curvature. The parallel-level correction
 `kappa_interface = kappa_local/(1-phi*kappa_local)` maps it to the interface
 with a grid-scale bound. The outward normal has negative `phi` in liquid,
-so a circle has positive curvature `1/R`.
+so a circle has positive curvature `1/R`. In [axisymmetric flow](axisymmetric.md)
+the azimuthal contribution is corrected separately. A sphere then has
+curvature `2/R` and initial pressure `p_gas + 2*sigma*alpha/R`.
 
 Momentum receives the continuum surface force
 `sigma*kappa_interface*grad(alpha)`. Its dot product with velocity enters

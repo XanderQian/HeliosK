@@ -13,6 +13,7 @@
 #include <algorithm>
 
 #include "hydro/acoustics/adiabatic.hpp"
+#include "hydro/reconstruction/characteristic.hpp"
 #include "hydro/reconstruction/linear.hpp"
 #include "hydro/reconstruction/teno5.hpp"
 #include "hydro/reconstruction/teno6.hpp"
@@ -23,6 +24,8 @@
 #include "hydro/reconstruction/weno6cu.hpp"
 #include "hydro/reconstruction/weno7.hpp"
 #include "hydro/reconstruction/weno9.hpp"
+#include "hydro/riemann/all_speed_hllc.hpp"
+#include "hydro/riemann/entropy_flux.hpp"
 #include "hydro/riemann/hll.hpp"
 #include "hydro/riemann/hllc.hpp"
 #include "hydro/riemann/low_mach.hpp"
@@ -41,6 +44,8 @@ using SoundSpeedType = hydro::Adiabatic<ModelType>;
     defined( HELIOSK_MODEL_SHARP_INTERFACE )
 using WaveSpeedType = riemann::RoeAverage<ModelType, SoundSpeedType>;
 using RiemannType = riemann::HLLC<ModelType, WaveSpeedType>;
+#elif defined( HELIOSK_GAS_FLUX )
+using RiemannType = riemann::HELIOSK_GAS_FLUX<ModelType>;
 #else
 using WaveSpeedType = riemann::PVRS<ModelType, SoundSpeedType>;
 using RiemannType =
@@ -53,6 +58,8 @@ using ReconstructorType = hydro::HELIOSK_TWO_PHASE_RECONSTRUCTION;
 #elif defined( HELIOSK_MODEL_TWO_PHASE ) ||                                    \
     defined( HELIOSK_MODEL_SHARP_INTERFACE )
 using ReconstructorType = hydro::Weno1;
+#elif defined( HELIOSK_GAS_RECONSTRUCTION )
+using ReconstructorType = hydro::HELIOSK_GAS_RECONSTRUCTION;
 #else
 using ReconstructorType = hydro::Weno7JS;
 #endif

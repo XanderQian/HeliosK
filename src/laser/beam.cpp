@@ -40,10 +40,15 @@ Scalar azimuthalFactor( const std::vector<AzimuthalMode>& modes, Scalar x,
 }
 
 //---------------------------------------------------------------------------//
-std::vector<IncidentRay>
-incidentRays( const Beam& beam, std::uint64_t random_seed, int sample_step )
+std::vector<IncidentRay> incidentRays( const Beam& beam,
+                                       std::uint64_t random_seed,
+                                       int sample_step, bool axisymmetric )
 {
     if ( beam.num_rays < 1 || beam.num_rays > 10000000 )
+        return {};
+    if ( axisymmetric &&
+         ( Dim != 2 || beam.lens_position[1] != 0 ||
+           beam.target_position[1] != 0 || !beam.azimuthal_modes.empty() ) )
         return {};
     auto axis = math::difference( beam.target_position, beam.lens_position );
     const Scalar axis_length = math::norm( axis );
@@ -55,7 +60,7 @@ incidentRays( const Beam& beam, std::uint64_t random_seed, int sample_step )
     if constexpr ( Dim == 2 )
     {
         basis1[0] = -axis[1];
-        basis1[1] = axis[0];
+        basis1[1] = axisymmetric ? 1.0 : axis[0];
     }
     else
     {
@@ -77,7 +82,15 @@ incidentRays( const Beam& beam, std::uint64_t random_seed, int sample_step )
     for ( int r = 0; r < beam.num_rays; ++r )
     {
         Scalar a = 2.0 * ( r + 0.5 ) / beam.num_rays - 1.0, b = 0.0;
-        if ( beam.grid_type == "statistical" )
+        if ( axisymmetric )
+        {
+            // Equal-area annuli on the full circular aperture.
+            const Scalar fraction = beam.grid_type == "statistical"
+                                        ? uniform( random )
+                                        : ( r + 0.5 ) / beam.num_rays;
+            a = std::sqrt( fraction );
+        }
+        else if ( beam.grid_type == "statistical" )
         {
             if constexpr ( Dim == 2 )
                 a = 2.0 * uniform( random ) - 1.0;

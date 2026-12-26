@@ -86,10 +86,13 @@ struct IncidentRay
   \brief Sample a beam with total weight one.
   \param random_seed Common random seed for statistical aperture sampling.
   \param sample_step Step index used to reproduce the sampled directions.
+  \param axisymmetric Sample equal-area annuli of a coaxial circular beam.
   \return An empty vector for a degenerate beam or unresolvable profile.
 */
-std::vector<IncidentRay>
-incidentRays( const Beam& beam, std::uint64_t random_seed, int sample_step );
+std::vector<IncidentRay> incidentRays( const Beam& beam,
+                                       std::uint64_t random_seed,
+                                       int sample_step,
+                                       bool axisymmetric = false );
 
 //---------------------------------------------------------------------------//
 //! Aperture, timing and sampling settings independent of the target material.

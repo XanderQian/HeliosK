@@ -64,10 +64,14 @@ to momentum. `laser.enabled: false` bypasses the laser driver.
 
 ## Dimensional conventions
 
-In 3D, pulse powers are W and ray losses are divided by cell volume. In planar
-2D, pulse powers are **W/m of omitted depth**, and losses are divided by cell
-area. In both cases `laser_depo` is W/m^3. No implicit conversion from W/cm^2
-or total circular-beam power is performed. Cartesian 2D is not cylindrical RZ.
+| Geometry | Pulse power | Measure used to distribute ray losses |
+| --- | --- | --- |
+| Cartesian 3D | W | Cell volume |
+| Cartesian 2D | W/m of omitted depth | Cell area |
+| [Axisymmetric 2D](axisymmetric.md) | W for the circular beam | Full ring volume |
+
+All modes report `laser_depo` in W/m³. The [coaxial beam example](../examples/axisymmetric_laser.yaml)
+uses equal-area annuli. Its 3 W pulse lasts 30 ps and delivers 90 pJ.
 
 The current fixed-ionization SI source can be used with an Euler build, or an
 NS build with viscosity disabled. The present NS thermal closure uses R=1;
@@ -184,7 +188,7 @@ mode `ne`, `Te`, `Z_eff` report the full material mean-charge state; liquid
 
 `diagnostics.summary_csv` records globally reduced input, deposited, escaped,
 cutoff and missed powers. Multiply by its `dt` column to obtain energy (energy
-per depth in 2D). The driver checks relative power balance with a 1e-9 failure
+per depth in planar 2D). The driver checks relative power balance with a 1e-9 failure
 threshold; tests check tighter tolerances on simple media. These are numerical
 checks, not blanket accuracy guarantees for physical predictions.
 

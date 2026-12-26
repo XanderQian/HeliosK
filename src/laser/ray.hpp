@@ -54,6 +54,7 @@ struct LeafGeometry
     Kokkos::Array<Scalar, Dim> domain_low, domain_high, root_width;
     Kokkos::Array<int, Dim> block_cells, refine_ratio;
     int max_level = 0;
+    bool axisymmetric = false;
 
     KOKKOS_INLINE_FUNCTION int locate( const Scalar* x ) const
     {
@@ -95,6 +96,7 @@ template <class Space, class Mesh>
 LeafGeometry<Space> makeLeafGeometry( const Mesh& mesh )
 {
     LeafGeometry<Space> g;
+    g.axisymmetric = mesh.axisymmetric();
     const auto& grid = *mesh.globalGrid();
     std::vector<int> sorted( grid.numGlobalLeaves() );
     for ( int i = 0; i < static_cast<int>( sorted.size() ); ++i )

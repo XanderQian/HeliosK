@@ -90,6 +90,35 @@ struct HaloBlocks
 inline constexpr int device_halo_max_comp = CABANA_GRID_ADAPTIVE_MAX_COMPONENTS;
 static_assert( device_halo_max_comp > 0 );
 
+//! An axial face and its adjacent cell use the same annular weights.
+//! The child-centre radii are r +/- dr/2 in fine-cell units.
+//! A negative origin selects the original Cartesian average.
+template <class Scalar>
+KOKKOS_INLINE_FUNCTION Scalar radialWeight( int origin, int fine, int child,
+                                            int ratio ) noexcept
+{
+    if ( origin < 0 || ratio == 1 )
+        return Scalar( 1 );
+    return Scalar( 1 ) + ( child == 0 ? Scalar( -0.5 ) : Scalar( 0.5 ) ) /
+                             ( origin + fine + 1 );
+}
+
+//! Subtract the weighted mean offset from both minmod child slopes.
+//! This keeps the parent's integral unchanged even next to the axis.
+template <class Scalar>
+KOKKOS_INLINE_FUNCTION Scalar radialShift( int origin, int coarse ) noexcept
+{
+    return origin < 0
+               ? Scalar( 0 )
+               : Scalar( 0.25 ) / ( Scalar( origin + coarse ) + Scalar( 0.5 ) );
+}
+
+struct HaloLocation
+{
+    int level;
+    int radial_origin; //!< First global radial cell, or -1 on Cartesian grids.
+};
+
 //! Geometry/context constants shared by all pack/unpack device kernels.
 struct DeviceHaloCtx
 {
@@ -194,7 +223,7 @@ devicePackCell( const Impl::HaloPatchShape& t, const int sb, const int i,
     const int ng = ctx.ng;
     const int hw = ctx.hw;
     const int ncomp = ctx.ncomp;
-    const int src_lvl = levels( sb );
+    const int src_lvl = levels( sb ).level;
 
     if ( t.op == 1 ) // FineToCoarse restriction
     {
@@ -241,7 +270,10 @@ devicePackCell( const Impl::HaloPatchShape& t, const int sb, const int i,
             for ( int oy = 0; oy < ctx.rr[1]; ++oy )
                 for ( int ox = 0; ox < ctx.rr[0]; ++ox )
                     for ( int m = 0; m < ncomp; ++m )
-                        acc[m] += u( sb, f0[0] + ox, f0[1] + oy, m );
+                        acc[m] +=
+                            radialWeight<Scalar>( levels( sb ).radial_origin,
+                                                  f0[1] - ng, oy, ctx.rr[1] ) *
+                            u( sb, f0[0] + ox, f0[1] + oy, m );
         }
         for ( int m = 0; m < ncomp; ++m )
             out[m] = acc[m] * inv_nchild;
@@ -353,14 +385,17 @@ devicePackCell( const Impl::HaloPatchShape& t, const int sb, const int i,
             gz[m] = Scalar( 0 );
         }
 
+        const Scalar shift =
+            radialShift<Scalar>( levels( sb ).radial_origin, c[1] - ng );
+        sign[1] -= shift;
         bool ok = true;
         for ( int ty = -1; ty <= 1 && ok; ty += 2 )
             for ( int tx = -1; tx <= 1 && ok; tx += 2 )
             {
                 for ( int m = 0; m < ncomp; ++m )
-                    utest[m] =
-                        uc[m] + Scalar( 0.25 ) * ( Scalar( tx ) * gx[m] +
-                                                   Scalar( ty ) * gy[m] );
+                    utest[m] = uc[m] + Scalar( 0.25 ) *
+                                           ( Scalar( tx ) * gx[m] +
+                                             ( Scalar( ty ) - shift ) * gy[m] );
                 if ( !is_admissible( utest ) )
                     ok = false;
             }
@@ -409,7 +444,7 @@ struct DevicePackFunctor
             {
                 src[d] -= t.delta[d] * ctx.bc[d];
                 if ( ctx.bc[d] < ctx.hw && ctx.periodic[d] &&
-                     ctx.level_nb[levels( pair.src ) * 3 + d] == 1 )
+                     ctx.level_nb[levels( pair.src ).level * 3 + d] == 1 )
                     src[d] = wrapOwnedCell( src[d], ctx.ng, ctx.bc[d] );
             }
             for ( int m = 0; m < ctx.ncomp; ++m )
@@ -526,6 +561,7 @@ struct DeviceFacePatchTask
     int fine_local_id = -1;
     int coarse_local_id = -1;
     int fine_face_idx = 0;
+    int radial_origin = -1;
     int coarse_lo[3] = { 0, 0, 0 };
     int coarse_hi[3] = { 0, 0, 0 };
     long data_offset = 0; //!< scalar offset into target value array
@@ -603,7 +639,9 @@ struct DeviceFluxPackFunctor
             {
                 for ( int oy = 0; oy < ry; ++oy )
                     for ( int ox = 0; ox < rx; ++ox )
-                        acc += fv( fb, fi0 + ox, fj0 + oy, m );
+                        acc += radialWeight<Scalar>( t.radial_origin, fj0 - ng,
+                                                     oy, ry ) *
+                               fv( fb, fi0 + ox, fj0 + oy, m );
             }
             if ( ti < num_local )
             {
@@ -660,6 +698,7 @@ struct DeviceFluxUnpackFunctor
 //! Device-compatible regrid transfer descriptor.
 struct DeviceTransferTask
 {
+    int radial_origin = -1;
     int kind = 0; //!< 0 = SameBlock, 1 = ProlongChild, 2 = RestrictParent
     int src_local_id = -1;
     int dst_local_id = -1;
@@ -736,7 +775,9 @@ KOKKOS_INLINE_FUNCTION void deviceEvalTransferCell(
             for ( int oy = 0; oy < ry; ++oy )
                 for ( int ox = 0; ox < rx; ++ox )
                     for ( int m = 0; m < ncomp; ++m )
-                        out[m] += u_old( sb, ng + rx * ix + ox,
+                        out[m] += radialWeight<Scalar>( t.radial_origin,
+                                                        ry * jy, oy, ry ) *
+                                  u_old( sb, ng + rx * ix + ox,
                                          ng + ry * jy + oy, m );
         }
         for ( int m = 0; m < ncomp; ++m )
@@ -838,15 +879,17 @@ KOKKOS_INLINE_FUNCTION void deviceEvalTransferCell(
                                       uc[m] - u_old( sb, c[0], c[1] - 1, m ) )
                     : Scalar( 0 );
         }
+        const Scalar shift = radialShift<Scalar>( t.radial_origin, c[1] - ng );
+        sign[1] -= shift;
 
         bool ok = true;
         for ( int ty = -1; ty <= 1 && ok; ty += 2 )
             for ( int tx = -1; tx <= 1 && ok; tx += 2 )
             {
                 for ( int m = 0; m < ncomp; ++m )
-                    utest[m] =
-                        uc[m] + Scalar( 0.25 ) * ( Scalar( tx ) * gx[m] +
-                                                   Scalar( ty ) * gy[m] );
+                    utest[m] = uc[m] + Scalar( 0.25 ) *
+                                           ( Scalar( tx ) * gx[m] +
+                                             ( Scalar( ty ) - shift ) * gy[m] );
                 if ( !is_admissible( utest ) )
                     ok = false;
             }
@@ -1051,7 +1094,14 @@ class AdaptiveHalo
 
         _local_levels.resize( ggrid.numLocalLeaves() );
         for ( int lid = 0; lid < ggrid.numLocalLeaves(); ++lid )
-            _local_levels[lid] = ggrid.localLeaf( lid ).level;
+        {
+            const auto& leaf = ggrid.localLeaf( lid );
+            _local_levels[lid] = { leaf.level,
+                                   _shape.axisymmetric
+                                       ? static_cast<int>( leaf.coord[1] ) *
+                                             _shape.block_cells[1]
+                                       : -1 };
+        }
 
         _phase1_plan = RankExchangePlan{};
         _coarse_to_fine_plans.assign( _max_level + 1, RankExchangePlan{} );
@@ -1218,7 +1268,7 @@ class AdaptiveHalo
     AdaptiveBlockShape<num_space_dim> _shape{};
     std::array<bool, num_space_dim> _periodic{};
     std::vector<std::array<int, num_space_dim>> _level_num_blocks;
-    std::vector<int> _local_levels;
+    std::vector<Impl::HaloLocation> _local_levels;
 
     RankExchangePlan _phase1_plan;
     std::vector<RankExchangePlan> _coarse_to_fine_plans;
@@ -1231,7 +1281,7 @@ class AdaptiveHalo
     using device_view = Kokkos::View<T*, device_memory_space>;
 
     Impl::DeviceHaloCtx _dev_ctx{};
-    device_view<int> _dev_levels;
+    device_view<Impl::HaloLocation> _dev_levels;
     device_plan_type _dev_phase1;
     std::vector<device_plan_type> _dev_c2f;
 
@@ -1342,11 +1392,12 @@ class AdaptiveHalo
             for ( std::size_t d = 0; d < num_space_dim; ++d )
                 _dev_ctx.level_nb[lvl * 3 + d] = _level_num_blocks[lvl][d];
 
-        Kokkos::View<int*, Kokkos::HostSpace> h_levels( "halo_levels_host",
-                                                        _local_levels.size() );
+        Kokkos::View<Impl::HaloLocation*, Kokkos::HostSpace> h_levels(
+            "halo_levels_host", _local_levels.size() );
         for ( std::size_t idx = 0; idx < _local_levels.size(); ++idx )
             h_levels( idx ) = _local_levels[idx];
-        _dev_levels = device_view<int>( "halo_levels", _local_levels.size() );
+        _dev_levels = device_view<Impl::HaloLocation>( "halo_levels",
+                                                       _local_levels.size() );
         Kokkos::deep_copy( _dev_levels, h_levels );
 
         if ( _num_comp > Impl::device_halo_max_comp )
@@ -1379,12 +1430,13 @@ class AdaptiveHalo
             ExecutionSpace, long,
             Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
         constexpr std::size_t NSD = num_space_dim;
-        using send_f = Impl::DevicePackFunctor<false, NSD, value_type,
-                                               DeviceViewType, device_view<int>,
-                                               std::decay_t<AdmissiblePred>>;
+        using send_f =
+            Impl::DevicePackFunctor<false, NSD, value_type, DeviceViewType,
+                                    device_view<Impl::HaloLocation>,
+                                    std::decay_t<AdmissiblePred>>;
         using local_f =
             Impl::DevicePackFunctor<true, NSD, value_type, DeviceViewType,
-                                    device_view<int>,
+                                    device_view<Impl::HaloLocation>,
                                     std::decay_t<AdmissiblePred>>;
         using unpack_f =
             Impl::DeviceUnpackFunctor<NSD, value_type, DeviceViewType>;
@@ -1714,6 +1766,7 @@ class AdaptiveFluxSync
         int fine_rank = 0;
         int coarse_rank = 0;
         int fine_face_idx = 0;
+        int radial_origin = -1;
         int coarse_face_idx = 0;
         std::array<int, num_space_dim> coarse_lo{};
         std::array<int, num_space_dim> coarse_hi{};
@@ -1802,6 +1855,11 @@ class AdaptiveFluxSync
                         t.dir = dir;
                         t.fine_local_id = ggrid.globalToLocal( f_gid );
                         t.coarse_local_id = ggrid.globalToLocal( c_gid );
+                        if ( _shape.axisymmetric )
+                            t.radial_origin =
+                                static_cast<int>(
+                                    ggrid.globalLeaf( f_gid ).coord[1] ) *
+                                _shape.block_cells[1];
                         t.fine_rank = f_rank;
                         t.coarse_rank = c_rank;
                         t.fine_face_idx =
@@ -2066,6 +2124,7 @@ class AdaptiveFluxSync
                 patch.fine_local_id = t.fine_local_id;
                 patch.coarse_local_id = t.coarse_local_id;
                 patch.fine_face_idx = t.fine_face_idx;
+                patch.radial_origin = t.radial_origin;
                 patch.cell_offset = faces;
                 patch.data_offset = static_cast<long>( t.buf_offset );
                 int nfaces = 1;
@@ -2333,6 +2392,11 @@ void transferAdaptiveArrayOnRegrid(
             Impl::DeviceTransferTask dt;
             dt.kind = static_cast<int>( t.kind );
             dt.src_local_id = t.src_local_id;
+            if ( shape.axisymmetric && t.src_rank == my_rank )
+                dt.radial_origin =
+                    static_cast<int>(
+                        old_tree.localLeaf( t.src_local_id ).coord[1] ) *
+                    shape.block_cells[1];
             dt.dst_local_id = t.dst_local_id;
             int nc = 1;
             for ( std::size_t d = 0; d < NumDim; ++d )

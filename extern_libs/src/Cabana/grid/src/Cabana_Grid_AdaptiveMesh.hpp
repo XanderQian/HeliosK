@@ -212,6 +212,8 @@ struct AdaptiveBlockShape
     std::array<int, NumSpaceDim> refine_ratio{};
 
     AdaptiveBlockOrder order = AdaptiveBlockOrder::Morton;
+    //! Revolve a 2D (z,r) mesh about r = 0 when averaging or splitting cells.
+    bool axisymmetric = false;
 
     int numChildren() const noexcept
     {

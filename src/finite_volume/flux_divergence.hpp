@@ -35,6 +35,7 @@ struct FluxDivergence
     Spacing inv_dx;
     typename M::Params params;
     Kokkos::Array<FaceView, dim> flux;
+    Kokkos::View<const int*, typename CellView::memory_space> radial;
 
     KOKKOS_INLINE_FUNCTION Scalar divergence( int b, int i, int j, int k,
                                               int c ) const
@@ -45,6 +46,49 @@ struct FluxDivergence
                                       j + ( d == 1 ), k + ( d == 2 ), c ) -
                      mesh::component( flux[d], b, i, j, k, c ) ) *
                    inv_dx( b, d );
+        if constexpr ( dim == 2 )
+        {
+            if ( radial.data() )
+            {
+                // Integral over an annulus, written as a Cartesian difference
+                // plus the mean radial flux divided by r. Subtract pressure
+                // before multiplying by 1/r to preserve a quiescent fluid.
+                const Scalar inv_r = inv_dx( b, 1 ) / ( radial( b ) + j + 0.5 );
+                Scalar mean =
+                    0.5 * ( flux[1]( b, i, j + 1, c ) + flux[1]( b, i, j, c ) );
+                if ( c == M::ConservedIndex::rhou + 1 )
+                {
+                    const long center[2] = { i, j };
+                    Scalar p[M::nprim()];
+                    primitiveAt<M, 2>( state, b, center, p, params );
+                    mean -= p[M::PrimitiveIndex::p];
+                    if constexpr ( model::ViscousModel<M> )
+                    {
+                        if ( params.enabled )
+                        {
+                            const Scalar hoop_strain =
+                                p[M::PrimitiveIndex::u + 1] * inv_r;
+                            Scalar dilatation = hoop_strain;
+                            for ( int d = 0; d < 2; ++d )
+                            {
+                                const long lo[2] = { i - ( d == 0 ),
+                                                     j - ( d == 1 ) };
+                                const long hi[2] = { i + ( d == 0 ),
+                                                     j + ( d == 1 ) };
+                                dilatation +=
+                                    0.5 * inv_dx( b, d ) *
+                                    ( velocityAt<M, 2>( state, b, hi, d ) -
+                                      velocityAt<M, 2>( state, b, lo, d ) );
+                            }
+                            mean +=
+                                2 * M::shearViscosity( params ) * hoop_strain +
+                                M::secondViscosity( params ) * dilatation;
+                        }
+                    }
+                }
+                sum += mean * inv_r;
+            }
+        }
         return sum;
     }
 
@@ -109,18 +153,22 @@ void computeFluxBalance(
                     state, face_flux.template flux<2>(), mesh, params,
                     face_flux.limitCounts(), exec );
         }
-        else if ( remaining == FaceRegion::All )
+        else if ( remaining == FaceRegion::All &&
+                  !( model::ViscousModel<ModelType> && mesh.axisymmetric() ) )
             computeFaceFluxes<ModelType, ReconstructorType, RiemannType>(
                 face_flux, state, mesh, params, dt, exec );
         else
             computeEulerFlux<ModelType, ReconstructorType, RiemannType>(
-                face_flux, state, params, remaining, exec );
+                face_flux, state, params, remaining, exec, nullptr, 0,
+                mesh.template physicalBoundaryMasks<
+                    typename CellFieldType::FieldMemory>() );
 
         // The mixture limiter uses the stage dt to limit the contact velocity
         // and regularized flux together, before coarse-fine restriction.
         // Overlapped Euler faces also need a separate pass after halo exchange.
         if ( model::ConservativeLevelSet<ModelType> ||
-             remaining != FaceRegion::All )
+             remaining != FaceRegion::All ||
+             ( model::ViscousModel<ModelType> && mesh.axisymmetric() ) )
         {
             if constexpr ( model::ViscousModel<ModelType> )
                 addViscousFlux<ModelType>( face_flux, state, mesh, params,
@@ -144,7 +192,8 @@ void computeFluxBalance(
             FluxDivergence<ModelType, typename CellFieldType::FieldValues,
                            decltype( face_flux.template flux<0>().view() ),
                            decltype( inv_dx )>;
-        Kernel divergence{ rhs.view(), state.view(), inv_dx, params, {} };
+        Kernel divergence{ rhs.view(), state.view(), inv_dx,
+                           params,     {},           mesh.radialIndices() };
         divergence.flux[0] = face_flux.template flux<0>().view();
         divergence.flux[1] = face_flux.template flux<1>().view();
         if constexpr ( NSD == 3 )

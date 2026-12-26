@@ -22,6 +22,7 @@
 #include "ibm/cut_cell_flux_balance.hpp"
 #include "ibm/ghost_extrapolation.hpp"
 #include "initial_conditions/flow_cases.hpp"
+#include "io/compressible_checkpoint.hpp"
 #include "io/silo_writer.hpp"
 #include "solver/time_step_progress.hpp"
 #include "time_integrator/cfl.hpp"
@@ -56,6 +57,12 @@ CompressibleFlow::CompressibleFlow(
     , _rhs( "rhs", _mesh.localGrid() )
     , _face_flux( _mesh.localGrid() )
 {
+    if ( _mesh.axisymmetric() &&
+         ( _ibm_cfg.enable || _ibm_cfg.hasGeometry() ||
+           _boundaries.types[boundary::faceIndex( 1, 0 )] !=
+               boundary::Condition::Symmetry ) )
+        throw std::invalid_argument( "axisymmetric flow requires symmetry at "
+                                     "y_lo and no Cartesian cut cells" );
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
     if ( _mesh.haloWidth() < 4 )
         throw std::invalid_argument(
@@ -105,7 +112,7 @@ CompressibleFlow::CompressibleFlow( MPI_Comm comm,
                  : ReconstructorType::requiredNumGhost(),
 #endif
              input.amr.effectiveMaxLevel(), input.amr.block_cells,
-             input.amr.refine_dim, input.amr.order )
+             input.amr.refine_dim, input.amr.order, input.axisymmetric )
     , _state( "conserved_state", _mesh.localGrid() )
     , _stage( "rk_stage", _mesh.localGrid() )
     , _rhs( "rhs", _mesh.localGrid() )
@@ -114,7 +121,14 @@ CompressibleFlow::CompressibleFlow( MPI_Comm comm,
     , _max_time( input.max_time )
     , _max_steps( input.max_steps )
     , _output_cfg( input.output )
+    , _checkpoints( input )
 {
+    if ( _mesh.axisymmetric() &&
+         ( _ibm_cfg.enable || _ibm_cfg.hasGeometry() ||
+           _boundaries.types[boundary::faceIndex( 1, 0 )] !=
+               boundary::Condition::Symmetry ) )
+        throw std::invalid_argument( "axisymmetric flow requires symmetry at "
+                                     "y_lo and no Cartesian cut cells" );
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
     if ( input.laser.enabled || _ibm_cfg.hasGeometry() ||
          !EOSType::valid( _params ) )
@@ -139,6 +153,45 @@ CompressibleFlow::CompressibleFlow( MPI_Comm comm,
             ConservedField( "tentative_conserved_state", _mesh.localGrid() );
     }
 
+    if ( input.laser.enabled )
+        _laser = std::make_unique<laser::EnergyDeposition>( input.laser );
+
+    if ( _checkpoints.checkpoint_directory.empty() )
+        _checkpoints.checkpoint_directory = _output_cfg.output_dir;
+    if ( _checkpoints.writesCheckpoints() || !_checkpoints.restart.empty() )
+        _checkpoint_identity = io::checkpoint::flowIdentity( _mesh, input );
+    if ( !_checkpoints.restart.empty() )
+    {
+        auto& path = _checkpoints.restart;
+        if ( path == "latest" )
+            path = io::checkpoint::latest(
+                comm, _checkpoints.checkpoint_directory, ".hkc" );
+        const auto h = io::checkpoint::restoreMesh(
+            path, _mesh, _checkpoint_identity, input );
+        allocateFieldsForMesh( true );
+        rebuildCutCells();
+        io::checkpoint::readFlow( path, _mesh, _state, h, _laser.get() );
+        _time = h.time;
+        _step = h.step;
+        _boundaries.setTime( _time );
+        validateState( _state, "restart" );
+        // Do not extend the inactive GFM material twice on a restart.
+        exchangeGhosts( _state, {}, {} );
+        if ( _laser )
+            _laser->refresh( _state, _mesh, _params );
+        if ( _mesh.globalGrid()->commRank() == 0 )
+        {
+            // Only rank zero carries the pre-restart global totals.
+            const auto limits = _face_flux.limitCounts();
+            auto counts = Kokkos::create_mirror_view( limits );
+            std::copy( h.limits.begin(), h.limits.end(), counts.data() );
+            Kokkos::deep_copy( limits, counts );
+            std::cout << "Restarting from " << path << " at step " << _step
+                      << ", time=" << _time << std::endl;
+        }
+        return;
+    }
+
     initial_conditions::initializeCaseByName<ModelType>(
         input.case_name, _mesh, _state, _params, input.laser, input.two_phase );
     if ( useIbm() )
@@ -148,10 +201,6 @@ CompressibleFlow::CompressibleFlow( MPI_Comm comm,
     }
     prepareStateForRhs( _state );
 
-    if ( input.laser.enabled )
-    {
-        _laser = std::make_unique<laser::EnergyDeposition>( input.laser );
-    }
     const int max_lvl = _mesh.maxLevel();
     for ( int pass = 0; pass < max_lvl; ++pass )
     {
@@ -395,10 +444,15 @@ void CompressibleFlow::prepareStateForRhs(
 //---------------------------------------------------------------------------//
 Scalar CompressibleFlow::computeDt( const Scalar cfl ) const
 {
-    const Scalar dt =
+    Scalar dt =
         time_integrator::StabilityLimit<ModelType, SoundSpeedType>::computeDt(
             _state, _mesh, _params, cfl, _cut_mesh.get(),
             _ibm_cfg.mix_threshold );
+    const Scalar sponge_rate = _boundaries.spongeRate();
+    if ( sponge_rate > 0 )
+        // Add inverse time scales so the forward Euler stage is a convex
+        // combination of the advective update and explicit relaxation.
+        dt = Scalar( 1 ) / ( Scalar( 1 ) / dt + sponge_rate );
     return _laser ? _laser->limitDt( _state, _mesh, _time, dt ) : dt;
 }
 
@@ -511,6 +565,8 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
                                const int max_steps )
 {
     validateState( _state, "initial state" );
+    if ( _step > 0 && ( _time >= t_end || _step >= max_steps ) )
+        return;
     const bool timed_output = io_cfg.plot_time_interval > 0.0;
     const bool output_enabled = io_cfg.plot_interval > 0 || timed_output;
     long long output_index =
@@ -520,6 +576,12 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
                      : 0;
     Scalar next_output =
         timed_output ? output_index * io_cfg.plot_time_interval : t_end;
+    if ( timed_output && next_output - _time <=
+                             16 * std::numeric_limits<Scalar>::epsilon() *
+                                 std::max( _time, io_cfg.plot_time_interval ) )
+        next_output = ++output_index * io_cfg.plot_time_interval;
+    io::checkpoint::Series checkpoints( _mesh.globalGrid()->comm(),
+                                        _checkpoints, _step, _time );
     io::PlotSeries plots( io_cfg, _mesh.globalGrid()->comm() );
     const auto publish = [&]
     {
@@ -536,7 +598,8 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
 
 #ifdef HELIOSK_SSPRK3_GRAPH
     std::optional<SSPRK3Graph> graph;
-    if ( _amr_cfg.cuda_graph && !_laser && _mesh.globalGrid()->commSize() == 1 )
+    if ( _amr_cfg.cuda_graph && !_laser && !_boundaries.timeDependent() &&
+         _boundaries.spongeRate() == 0 && _mesh.globalGrid()->commSize() == 1 )
         graph.emplace();
 #endif
 
@@ -584,7 +647,9 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
                             finite_volume::computeEulerFlux<
                                 ModelType, ReconstructorType, RiemannType>(
                                 _face_flux, stage_state, _params,
-                                finite_volume::FaceRegion::Interior, exec );
+                                finite_volume::FaceRegion::Interior, exec,
+                                nullptr, 0,
+                                _mesh.physicalBoundaryMasks<MemorySpace>() );
                             remaining = finite_volume::FaceRegion::Boundary;
                         },
                         exec );
@@ -602,13 +667,15 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
     Scalar step_dt = 0;
     int stage_number = 0;
     auto rhs_fn = [&]( ConservedField& stage_state, ConservedField& rhs_out,
-                       Scalar /*stage_time*/ )
+                       Scalar stage_time )
     {
+        _boundaries.setTime( stage_time );
         // Graphs schedule material preparation before admitting the fluxes.
         if constexpr ( model::SharpInterface<ModelType> ||
                        model::ConservativeLevelSet<ModelType> )
             prepareStateForRhs( stage_state );
         spatial_rate( stage_state, rhs_out, step_dt, {} );
+        _boundaries.addSponge( _mesh, stage_state, rhs_out );
         validateState( stage_state, "forward Euler", ++stage_number, &rhs_out,
                        step_dt );
     };
@@ -641,6 +708,7 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
             if ( _laser )
             {
                 validateState( _state, "pre-deposition", stage_number );
+                _boundaries.setTime( _time + step_dt );
                 _laser->deposit(
                     _state, _mesh, _params, _time, dt, _step + 1,
                     [this]( ConservedField& u ) { prepareGhosts( u ); },
@@ -650,6 +718,7 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
                     IntegratorType::advance( rhs_fn, _state, _stage, _rhs,
                                              _time + step_dt, step_dt );
             }
+            _boundaries.setTime( _time + dt );
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
             if ( _params.reinitialization_interval > 0 &&
                  ( _step + 1 ) % _params.reinitialization_interval == 0 )
@@ -689,6 +758,26 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
             next_output = ++output_index * io_cfg.plot_time_interval;
 
         progress.update( _step, _time, dt, _mesh.numGlobalBlocks() );
+        if ( checkpoints.due( _step, _time,
+                              _time >= t_end || _step >= max_steps ) )
+        {
+            const auto counts = positivityCounts();
+            io::checkpoint::FlowHeader h;
+            h.identity = _checkpoint_identity;
+            h.time = _time;
+            h.dt = dt;
+            h.step = _step;
+            h.limits = { counts.reconstructions, counts.fluxes,
+                         counts.inconclusive_splits };
+            const auto path = io::checkpoint::writeFlow(
+                _checkpoints.checkpoint_directory, _mesh, _state, _params, h,
+                _laser.get() );
+            checkpoints.keep( _step, path );
+            if ( _mesh.globalGrid()->commRank() == 0 )
+                std::cout << "checkpoint=" << path << std::endl;
+            if ( checkpoints.finished() )
+                break;
+        }
     }
     prepareStateForRhs( _state );
 

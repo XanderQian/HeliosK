@@ -94,7 +94,8 @@ surface tension source. It also checks the second-stage combination before
 using it in the third stage.
 
 Regridding, output and progress reporting stay on the host. CPU, multi-rank,
-older CUDA and laser-coupled compressible runs use ordinary time integration.
+older CUDA, laser heating, time-dependent boundary profiles and sponge
+layers use ordinary time integration.
 Measure total elapsed time with replay on and off for the same mesh and output
 schedule. Frequent changes to the block layout increase the cost of recording.
 
@@ -215,6 +216,13 @@ The x index runs fastest. The patch arrays `low`, `spacing`, `level` and
 `index` record physical coordinates, resolution and the logical block
 index at the lower corner.
 
+## Checkpoint and restart
+
+All flow models can [save and resume a simulation](restart.md) on a
+different MPI partition. Choose a directory per case, then set
+`checkpoint.interval` in steps and `checkpoint.keep` for retention.
+Use `restart: latest` to continue the series from the last completed save.
+
 ## Adaptive block ordering
 
 HeliosK assigns contiguous ranges of leaf blocks to MPI ranks. The default
@@ -239,6 +247,14 @@ wait for all ghost levels. Cut cells, material extensions and the laser
 `pcm_hlle` option keep their original stage ordering.
 
 ## Compressible flow
+
+For 2D problems with rotational symmetry, use
+[`mesh.coordinates: axisymmetric`](axisymmetric.md). For single-phase gas
+flow, select a [gas scheme](spatial_discretization.md) with
+`HELIOSK_GAS_SCHEME`. The [boundary guide](boundaries.md) covers stagnation
+conditions, characteristic far fields, pressure outlets, moving walls,
+time histories and sponge layers. A [pulsed inlet](../examples/pulsed_inlet_2d.yaml)
+illustrates the profile and sponge settings.
 
 The [compressible scheme](../src/solver/compressible_scheme.hpp) selects the
 reconstruction, Riemann solver and time integrator. Euler flow supports WENO and TENO

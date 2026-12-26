@@ -22,10 +22,9 @@ center. They are never interpolated with a smoothed material indicator.
   second-order limited upwind derivatives, and the same SSPRK3 time integrator.
 * Narrow-band Godunov reinitialization is performed periodically. Cells adjacent
   to a sign change are held fixed to retain their subcell zero crossings.
-* `volume_fraction` is a **geometric area fraction** of a locally reconstructed
-  planar cut. It is derived from the distance and its gradient, used for output
-  and diagnostics, and does not enter a mixture EOS or an indicator transport
-  equation. Fractional cells do not imply a diffuse material model.
+* `volume_fraction` comes from a planar cut reconstructed from the distance
+  and its gradient. It measures area in Cartesian cells and ring volume in
+  axisymmetric cells. It is used only for output and diagnostics.
 
 The implementation follows the Ghost Fluid approach introduced by
 [Fedkiw et al. (1999)](https://doi.org/10.1006/jcph.1999.6236). ALPACA's
@@ -39,9 +38,11 @@ conservation as the interface crosses cells. Diagnostics reconstruct phase mass
 geometrically; mass drift and period convergence must be measured. No global
 volume correction or mass clipping conceals interface transport errors.
 
-The supported scope is a Cartesian **2D inviscid** mesh with optional block AMR,
-periodic, symmetry or zero-gradient boundaries, constant surface tension, and
-no phase change. Laser deposition, IBM and viscous/thermal walls are
+The solver supports **2D inviscid** Cartesian and [axisymmetric](axisymmetric.md)
+meshes with optional block AMR. It accepts periodic, symmetry or zero-gradient
+boundaries and constant surface tension. A sphere on the axis has a Laplace
+jump of `2*sigma/R`. Both geometries support [restart](restart.md).
+Phase change is outside this formulation. Laser deposition, IBM and viscous/thermal walls are
 explicitly rejected for this model. Existing diffuse-interface laser cases
 remain a separate `two_phase` build.
 

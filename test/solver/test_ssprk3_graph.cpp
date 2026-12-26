@@ -57,11 +57,19 @@ TEST_CASE( "A failed Euler trial suppresses the remaining graph stages",
         auto rate = [&]( ConservedField&, ConservedField& result, TimeStep,
                          const Kokkos::Cuda& exec )
         {
+            // Fill the synthetic RHS in the counted kernel. On a cold CUDA
+            // context, Kokkos' scalar deep_copy may initialize device symbols
+            // on the legacy stream and invalidate conditional graph capture.
+            auto values = result.view();
+            const Scalar sink = ++recorded == reject ? -1.e6 : 0.0;
             Kokkos::parallel_for(
-                "count_stage", Kokkos::RangePolicy<Kokkos::Cuda>( exec, 0, 1 ),
-                KOKKOS_LAMBDA( int ) { ++calls(); } );
-            Kokkos::deep_copy( exec, result.view(),
-                               ++recorded == reject ? -1.e6 : 0.0 );
+                "count_stage",
+                Kokkos::RangePolicy<Kokkos::Cuda>( exec, 0, values.span() ),
+                KOKKOS_LAMBDA( int n ) {
+                    if ( n == 0 )
+                        ++calls();
+                    values.data()[n] = sink;
+                } );
         };
         solver::SSPRK3Graph graph;
         REQUIRE_FALSE( graph.ready( flow.state() ) );

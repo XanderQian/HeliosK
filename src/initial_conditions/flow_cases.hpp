@@ -84,8 +84,9 @@ void initializeCaseByName( std::string_view name, const MeshType& mesh,
         if ( key != "two_phase_droplet" )
             throw std::invalid_argument(
                 "two_phase build requires case: two_phase_droplet" );
-        initializeCase( mesh, state, params,
-                        TwoPhaseDroplet<M>{ two_phase_cfg } );
+        initializeCase(
+            mesh, state, params,
+            TwoPhaseDroplet<M>{ two_phase_cfg, mesh.axisymmetric() } );
         return;
     }
     else if constexpr ( model::EulerFluxModel<M> )

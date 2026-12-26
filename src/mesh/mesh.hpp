@@ -77,6 +77,7 @@ class Mesh
       \param block_cells_hint Optional per-axis block size (0 = auto tile).
       \param refine_dim       Per-axis permission to refine by 2x per level.
       \param order            Leaf order for contiguous MPI rank partitions.
+      \param axisymmetric     Revolve the 2D axial-radial mesh around y = 0.
     */
     Mesh( MPI_Comm comm, const std::array<Scalar, NumDim>& low_corner,
           const std::array<Scalar, NumDim>& high_corner,
@@ -86,11 +87,19 @@ class Mesh
           const std::array<int, NumDim>& block_cells_hint = {},
           const std::array<bool, NumDim>& refine_dim = defaultRefineDim(),
           Cabana::Grid::AdaptiveBlockOrder order =
-              Cabana::Grid::AdaptiveBlockOrder::Morton )
+              Cabana::Grid::AdaptiveBlockOrder::Morton,
+          bool axisymmetric = false )
     {
         auto shape = Cabana::Grid::resolveAdaptiveBlockShape<NumDim>(
             num_cells, halo_width, max_level, block_cells_hint, refine_dim );
         shape.order = order;
+        if ( axisymmetric &&
+             ( NumDim != 2 || low_corner[1] != 0 || periodic[1] ||
+               shape.block_cells[1] < halo_width ) )
+            throw std::invalid_argument(
+                "axisymmetric mesh requires 2D, nonperiodic r >= 0 and enough "
+                "radial cells to mirror the axis ghosts" );
+        shape.axisymmetric = axisymmetric;
         _global_mesh = Cabana::Grid::createAdaptiveGlobalMesh(
             low_corner, high_corner, shape, max_level );
         _global_grid = Cabana::Grid::createAdaptiveGlobalGrid(
@@ -119,6 +128,10 @@ class Mesh
 
     std::shared_ptr<GlobalMesh> globalMesh() const { return _global_mesh; }
 
+    bool axisymmetric() const { return blockShape().axisymmetric; }
+    //! Add the local ghosted index j and 1/2 to get r/dr.
+    //! Cartesian meshes need no radial metrics.
+    auto radialIndices() const { return _radial_indices; }
     int haloWidth() const { return _local_grid->haloCellWidth(); }
     int numLocalBlocks() const { return _local_grid->numLocalBlocks(); }
     int numGlobalBlocks() const { return _global_grid->numGlobalLeaves(); }
@@ -318,6 +331,18 @@ class Mesh
             Kokkos::View<int**, Kokkos::LayoutRight, DefaultMemory>(
                 "mesh_phys_bc_masks", nlocal, 2 * NumDim );
 
+        if ( axisymmetric() )
+        {
+            _radial_indices =
+                Kokkos::View<int*, DefaultMemory>( "radial_indices", nlocal );
+            auto radial = Kokkos::create_mirror_view( _radial_indices );
+            for ( int b = 0; b < nlocal; ++b )
+                radial( b ) =
+                    static_cast<int>( _global_grid->localLeaf( b ).coord[1] ) *
+                        blockCells()[1] -
+                    haloWidth();
+            Kokkos::deep_copy( _radial_indices, radial );
+        }
         auto h_levels = Kokkos::create_mirror_view( _block_levels );
         auto h_masks = Kokkos::create_mirror_view( _phys_bc_masks );
         const int levels = maxLevel() + 1;
@@ -367,7 +392,7 @@ class Mesh
     Kokkos::View<Scalar**, Kokkos::LayoutRight, DefaultMemory> _block_dx;
     Kokkos::View<Scalar**, Kokkos::LayoutRight, DefaultMemory>
         _block_low_corner;
-    Kokkos::View<int*, DefaultMemory> _block_levels;
+    Kokkos::View<int*, DefaultMemory> _block_levels, _radial_indices;
     Kokkos::View<int**, Kokkos::LayoutRight, DefaultMemory> _phys_bc_masks;
     Kokkos::View<int*, DefaultMemory> _boundary_blocks;
     std::vector<int> _boundary_offsets;

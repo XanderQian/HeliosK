@@ -17,6 +17,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include "amr/amr_config.hpp"
+#include "io/checkpoint.hpp"
 #include "io/plot_schedule.hpp"
 #include "laser/ablation_pressure.hpp"
 #include "laser/laser_source.hpp"
@@ -29,7 +30,7 @@ namespace heliosk
 namespace vof
 {
 
-struct DropletInput
+struct DropletInput : io::CheckpointSchedule
 {
     std::array<Scalar, 3> low, high;
     std::array<int, 3> cells, blocks;
@@ -44,9 +45,8 @@ struct DropletInput
     laser::AblationPressure ablation;
     Scalar end, max_dt, cfl, tolerance;
     int max_steps, iterations, level, interval, fragment_interval,
-        geometry_interval, checkpoint_interval, checkpoint_keep, segment_steps;
+        geometry_interval;
     io::SiloConfig output;
-    std::string restart;
     bool fragments;
 
     //! Four height-function layers, a donor and the maximum front travel.
@@ -76,7 +76,7 @@ inline DropletInput readDropletInput( const YAML::Node& root )
 {
     checkKeys( root, "ins_vof",
                { "mesh", "amr", "phases", "droplet", "time", "projection",
-                 "output", "laser", "ablation", "restart" } );
+                 "output", "laser", "ablation", "restart", "checkpoint" } );
     const auto mesh = root["mesh"], amr = root["amr"], phases = root["phases"];
     const auto drop = root["droplet"], time = root["time"],
                projection = root["projection"];
@@ -93,7 +93,8 @@ inline DropletInput readDropletInput( const YAML::Node& root )
                  "width", "degree", "mode", "perturbation", "waves",
                  "modulation" } );
     checkKeys( time, "time",
-               { "end", "max_dt", "max_steps", "cfl", "segment_steps" } );
+               { "end", "max_dt", "max_steps", "cfl", "segment_steps",
+                 "segment_time", "segment_wall_time" } );
     checkKeys( projection, "projection", { "tolerance", "max_iterations" } );
     checkKeys( output, "output",
                { "directory", "plot_interval", "format", "merge_blocks",
@@ -101,12 +102,7 @@ inline DropletInput readDropletInput( const YAML::Node& root )
                  "geometry_interval", "checkpoint_interval",
                  "checkpoint_keep" } );
     DropletInput cfg{};
-    if ( root["restart"] )
-    {
-        cfg.restart = root["restart"].as<std::string>();
-        if ( cfg.restart.empty() || root["restart"].IsNull() )
-            throw std::invalid_argument( "Expected a restart file path" );
-    }
+    cfg.readCheckpoints( root );
     cfg.low = mesh["low_corner"].as<std::array<Scalar, 3>>();
     cfg.high = mesh["high_corner"].as<std::array<Scalar, 3>>();
     cfg.cells = mesh["num_cells"].as<std::array<int, 3>>();
@@ -201,7 +197,6 @@ inline DropletInput readDropletInput( const YAML::Node& root )
     cfg.end = time["end"].as<Scalar>();
     cfg.max_dt = time["max_dt"].as<Scalar>( cfg.end );
     cfg.max_steps = time["max_steps"].as<int>( 100000 );
-    cfg.segment_steps = time["segment_steps"].as<int>( 0 );
     cfg.cfl = time["cfl"].as<Scalar>( 0.4 );
     cfg.tolerance = projection["tolerance"].as<Scalar>( 1.e-11 );
     cfg.iterations = projection["max_iterations"].as<int>( 1000 );
@@ -214,14 +209,6 @@ inline DropletInput readDropletInput( const YAML::Node& root )
         throw std::invalid_argument( "output.format must be silo or hdf5" );
     cfg.output.merge_blocks = output["merge_blocks"].as<bool>( false );
     cfg.output.asynchronous = output["asynchronous"].as<bool>( false );
-    cfg.checkpoint_interval = output["checkpoint_interval"].as<int>( 0 );
-    cfg.checkpoint_keep = output["checkpoint_keep"].as<int>( 2 );
-    if ( cfg.checkpoint_interval < 0 || cfg.checkpoint_keep < 1 ||
-         cfg.segment_steps < 0 ||
-         ( cfg.segment_steps && !cfg.checkpoint_interval ) )
-        throw std::invalid_argument(
-            "Expected nonnegative checkpoint_interval and segment_steps, "
-            "positive checkpoint_keep and checkpointing for segmented runs" );
     cfg.fragment_interval =
         output["fragment_interval"].as<int>( cfg.output.plot_interval );
     cfg.geometry_interval =

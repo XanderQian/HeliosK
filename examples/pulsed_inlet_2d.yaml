@@ -1,0 +1,24 @@
+# An entropy pulse crosses a periodic channel at Mach 3.
+case: mach3_flow
+mesh:
+  high: [1.0, 0.125]
+  ncells: [128, 16]
+  periodic: [false, true]
+
+boundary:
+  x_lo: supersonic_inlet
+  # time, density, axial velocity, transverse velocity, pressure
+  x_lo_profile:
+    - [0.00, 1.4, 3.0, 0.0, 1.0]
+    - [0.03, 1.5, 3.0, 0.0, 1.0]
+    - [0.06, 1.4, 3.0, 0.0, 1.0]
+  x_hi: supersonic_outlet
+  x_hi_sponge: {width: 0.2, rate: 12.0, prim: [1.4, 3.0, 0.0, 1.0]}
+
+time:
+  cfl: 0.35
+  max_time: 0.45
+output:
+  dir: output/pulsed_inlet
+  prefix: pulse
+  plot_time_interval: 0.05
