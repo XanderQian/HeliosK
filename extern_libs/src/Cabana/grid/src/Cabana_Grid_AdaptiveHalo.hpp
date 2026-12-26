@@ -1107,10 +1107,11 @@ class AdaptiveHalo
 
     //! Standard Cabana Halo::gather interface (unconstrained TVD slopes).
     template <class ExecutionSpace>
-    void gather( const ExecutionSpace&, ArrayType& array ) const
+    void gather( const ExecutionSpace& exec, ArrayType& array ) const
     {
-        exchangeWithBoundaries( array, Impl::AlwaysAdmissible<value_type>{},
-                                []( const int ) {} );
+        exchangeWithBoundaries(
+            array, Impl::AlwaysAdmissible<value_type>{}, []( const int ) {}, {},
+            exec );
     }
 
     //! Standard Cabana Halo::scatter interface (no-op: ghosts already written).
@@ -1133,12 +1134,16 @@ class AdaptiveHalo
       \param interior       Optional owned-only computation, called once
                             while first-phase messages are pending, or never
                             if this rank has no such messages.
+      \param exec           Local updates are ordered on this instance.
+                            Launch dependent boundary work on the same
+                            instance or fence before switching instances.
     */
-    template <class AdmissiblePred, class LevelBcFn>
-    void
-    exchangeWithBoundaries( ArrayType& array, AdmissiblePred&& is_admissible,
-                            LevelBcFn&& fill_level_bc,
-                            const std::function<void()>& interior = {} ) const
+    template <class AdmissiblePred, class LevelBcFn,
+              class ExecutionSpace = typename memory_space::execution_space>
+    void exchangeWithBoundaries(
+        ArrayType& array, AdmissiblePred&& is_admissible,
+        LevelBcFn&& fill_level_bc, const std::function<void()>& interior = {},
+        const ExecutionSpace& exec = ExecutionSpace{} ) const
     {
         // Device-resident execution: the full exchange runs as kernel
         // sequences on the array's own memory space with zero bulk
@@ -1148,13 +1153,13 @@ class AdaptiveHalo
         auto dev_view = array.view();
 
         executePlanDevice( _dev_phase1, _phase1_plan, dev_view, is_admissible,
-                           3100, interior );
+                           3100, exec, interior );
         fill_level_bc( 0 );
 
         for ( int lvl = 1; lvl <= _max_level; ++lvl )
         {
             executePlanDevice( _dev_c2f[lvl], _coarse_to_fine_plans[lvl],
-                               dev_view, is_admissible, 3200 + lvl );
+                               dev_view, is_admissible, 3200 + lvl, exec );
             fill_level_bc( lvl );
         }
     }
@@ -1297,13 +1302,18 @@ class AdaptiveHalo
       Order: post Irecv, pack remote cells on device, Isend, fill local ghosts
       while MPI flies, wait, unpack recv.
     */
-    template <class DeviceViewType, class AdmissiblePred>
+    template <class DeviceViewType, class AdmissiblePred, class ExecutionSpace>
     void executePlanDevice( const device_plan_type& dp,
                             const RankExchangePlan& plan, DeviceViewType& u,
                             AdmissiblePred&& is_admissible, const int mpi_tag,
+                            const ExecutionSpace& exec,
                             const std::function<void()>& interior = {} ) const
     {
-        using exec_space = typename device_memory_space::execution_space;
+        // Pass the patch description as a kernel argument so that CUDA
+        // graph replay does not depend on host-side constant memory staging.
+        using CellRange = Kokkos::RangePolicy<
+            ExecutionSpace, long,
+            Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
         constexpr std::size_t NSD = num_space_dim;
         using send_f = Impl::DevicePackFunctor<false, NSD, value_type,
                                                DeviceViewType, device_view<int>,
@@ -1314,6 +1324,24 @@ class AdaptiveHalo
                                     std::decay_t<AdmissiblePred>>;
         using unpack_f =
             Impl::DeviceUnpackFunctor<NSD, value_type, DeviceViewType>;
+
+        // Local copies and level boundary kernels are stream ordered. Avoid
+        // querying MPI or synchronizing the device on an all-local pass.
+        auto fill_local = [&]()
+        {
+            if ( dp.local.cells > 0 )
+            {
+                local_f local{ dp.local, _dev_ctx, _dev_levels,
+                               u,        nullptr,  is_admissible };
+                Kokkos::parallel_for(
+                    "halo_local", CellRange( exec, 0, dp.local.cells ), local );
+            }
+        };
+        if ( plan.recv_ranks.empty() && plan.send_ranks.empty() )
+        {
+            fill_local();
+            return;
+        }
 
         const bool direct = Impl::mpiDeviceDirect<device_memory_space>();
         const MPI_Datatype mpi_type = MpiTraits<value_type>::type();
@@ -1348,22 +1376,23 @@ class AdaptiveHalo
         {
             send_f pf{ dp.send, _dev_ctx,           _dev_levels,
                        u,       dp.send_buf.data(), is_admissible };
-            Kokkos::parallel_for(
-                "halo_dev_pack",
-                Kokkos::RangePolicy<exec_space, long>( 0, dp.send.cells ), pf );
-            Kokkos::fence();
+            Kokkos::parallel_for( "halo_dev_pack",
+                                  CellRange( exec, 0, dp.send.cells ), pf );
         }
 
         // Stage send buffer through host when MPI is not device-aware.
         if ( !direct && dp.send_scalars > 0 )
         {
             Kokkos::deep_copy(
+                exec,
                 Kokkos::View<value_type*, Kokkos::HostSpace,
                              Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
                     h_send.data(), dp.send_scalars ),
                 dp.send_buf );
         }
 
+        if ( dp.send.cells > 0 )
+            exec.fence( "AdaptiveHalo before MPI_Isend" );
         for ( std::size_t idx = 0; idx < plan.send_ranks.size(); ++idx )
         {
             const int cnt = static_cast<int>( plan.send_offsets[idx + 1] -
@@ -1376,15 +1405,7 @@ class AdaptiveHalo
         }
 
         // Local work can proceed while MPI owns the remote buffers.
-        if ( dp.local.cells > 0 )
-        {
-            local_f local{ dp.local, _dev_ctx, _dev_levels,
-                           u,        nullptr,  is_admissible };
-            Kokkos::parallel_for(
-                "halo_local",
-                Kokkos::RangePolicy<exec_space, long>( 0, dp.local.cells ),
-                local );
-        }
+        fill_local();
 
         if ( !reqs.empty() )
         {
@@ -1400,7 +1421,7 @@ class AdaptiveHalo
         if ( !direct && dp.recv_scalars > 0 )
         {
             Kokkos::deep_copy(
-                dp.recv_buf,
+                exec, dp.recv_buf,
                 Kokkos::View<const value_type*, Kokkos::HostSpace,
                              Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
                     h_recv.data(), dp.recv_scalars ) );
@@ -1409,11 +1430,11 @@ class AdaptiveHalo
         if ( dp.recv.cells > 0 )
         {
             unpack_f uf{ dp.recv, _num_comp, u, dp.recv_buf.data() };
-            Kokkos::parallel_for(
-                "halo_dev_unpack_recv",
-                Kokkos::RangePolicy<exec_space, long>( 0, dp.recv.cells ), uf );
+            Kokkos::parallel_for( "halo_dev_unpack_recv",
+                                  CellRange( exec, 0, dp.recv.cells ), uf );
+            // MPI may reuse the receive storage on the next exchange.
+            exec.fence( "AdaptiveHalo after MPI unpack" );
         }
-        Kokkos::fence();
     }
 
     template <class Fn>
@@ -1816,7 +1837,9 @@ class AdaptiveFluxSync
             num_space_dim, ValueType, device_view<Impl::DeviceFacePatchTask>,
             FaceView>;
 
-        const bool direct = Impl::mpiDeviceDirect<memory_space>();
+        const execution_space exec;
+        const bool direct = ( _send_ranks.empty() && _recv_ranks.empty() ) ||
+                            Impl::mpiDeviceDirect<memory_space>();
         const MPI_Datatype mpi_type = MpiTraits<ValueType>::type();
 
         std::vector<ValueType> h_send, h_recv;
@@ -1859,21 +1882,22 @@ class AdaptiveFluxSync
             pf.num_local = _num_local_tasks;
             Kokkos::parallel_for( "flux_sync_pack",
                                   Kokkos::RangePolicy<execution_space, long>(
-                                      0, _total_pack_faces ),
+                                      exec, 0, _total_pack_faces ),
                                   pf );
         }
 
         if ( !_send_ranks.empty() )
         {
-            Kokkos::fence();
             if ( !direct && _send_scalars > 0 )
             {
                 Kokkos::deep_copy(
+                    exec,
                     Kokkos::View<ValueType*, Kokkos::HostSpace,
                                  Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
                         h_send.data(), _send_scalars ),
                     _dev_send_values );
             }
+            exec.fence( "AdaptiveFluxSync before MPI_Isend" );
             for ( std::size_t idx = 0; idx < _send_ranks.size(); ++idx )
             {
                 const int cnt = static_cast<int>( _send_offsets[idx + 1] -
@@ -1893,7 +1917,7 @@ class AdaptiveFluxSync
                          _num_comp, kfviews, _dev_local_values.data() };
             Kokkos::parallel_for( "flux_sync_unpack_local",
                                   Kokkos::RangePolicy<execution_space, long>(
-                                      0, _total_unpack_local ),
+                                      exec, 0, _total_unpack_local ),
                                   uf );
         }
 
@@ -1908,7 +1932,7 @@ class AdaptiveFluxSync
             if ( !direct && _recv_scalars > 0 )
             {
                 Kokkos::deep_copy(
-                    _dev_recv_values,
+                    exec, _dev_recv_values,
                     Kokkos::View<const ValueType*, Kokkos::HostSpace,
                                  Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
                         h_recv.data(), _recv_scalars ) );
@@ -1921,12 +1945,11 @@ class AdaptiveFluxSync
                 Kokkos::parallel_for(
                     "flux_sync_unpack_recv",
                     Kokkos::RangePolicy<execution_space, long>(
-                        0, _total_unpack_recv ),
+                        exec, 0, _total_unpack_recv ),
                     uf );
+                exec.fence( "AdaptiveFluxSync after MPI unpack" );
             }
         }
-
-        Kokkos::fence();
     }
 
   private:

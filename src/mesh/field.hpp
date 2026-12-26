@@ -26,9 +26,11 @@
 
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <Cabana_Grid.hpp>
 #include <Kokkos_Core.hpp>
@@ -114,42 +116,57 @@ class Field
 
     //-----------------------------------------------------------------------//
 
-    //! Standard Cabana halo gather/scatter ghost fill.
-    void fillGhosts()
+    //! Fill every allocated ghost layer.
+    void fillGhosts() { fillGhosts( haloWidth() ); }
+
+    //! Exchange only the inner stencil, including edges and corners.
+    void fillGhosts( const int width )
     {
-        ensureHalo();
-        _halo->gather( ExecutionSpace(), *_array );
-        _halo->scatter( ExecutionSpace(),
-                        Cabana::Grid::ScatterReduce::Replace(), *_array );
+        if ( width == 0 )
+            return;
+        auto& exchange = halo( width );
+        const ExecutionSpace exec;
+        exchange.gather( exec, *_array );
+        exchange.scatter( exec, Cabana::Grid::ScatterReduce::Replace(),
+                          *_array );
     }
 
     //! Multi-resolution ghost synchronization interleaved with per-level
     //! physical boundary fills and prolongation slope admissibility check.
     template <class AdmissiblePred, class LevelBcFn>
     void fillGhosts( AdmissiblePred&& is_admissible, LevelBcFn&& fill_level_bc,
-                     const std::function<void()>& interior = {} )
+                     const std::function<void()>& interior = {},
+                     const ExecutionSpace& exec = ExecutionSpace{} )
     {
-        ensureHalo();
-        _halo->exchangeWithBoundaries(
-            *_array, std::forward<AdmissiblePred>( is_admissible ),
-            std::forward<LevelBcFn>( fill_level_bc ), interior );
+        halo( haloWidth() )
+            .exchangeWithBoundaries(
+                *_array, std::forward<AdmissiblePred>( is_admissible ),
+                std::forward<LevelBcFn>( fill_level_bc ), interior, exec );
     }
 
   private:
-    void ensureHalo()
+    using Halo = decltype( Cabana::Grid::createHalo(
+        Cabana::Grid::NodeHaloPattern<NumDim>(), 0,
+        std::declval<GridArray&>() ) );
+
+    //! Build each stencil's exchange plan once for this field and grid.
+    auto& halo( const int width )
     {
-        if ( !_halo )
-        {
-            _halo = Cabana::Grid::createHalo(
-                Cabana::Grid::NodeHaloPattern<NumDim>(),
-                _layout->localGrid()->haloCellWidth(), *_array );
-        }
+        if ( width < 0 || width > haloWidth() )
+            throw std::invalid_argument(
+                "Field: exchange width outside allocated halo" );
+        if ( _halos.empty() )
+            _halos.resize( haloWidth() + 1 );
+        auto& plan = _halos[width];
+        if ( !plan )
+            plan = Cabana::Grid::createHalo(
+                Cabana::Grid::NodeHaloPattern<NumDim>(), width, *_array );
+        return *plan;
     }
 
     std::shared_ptr<ArrayLayout> _layout;
     std::shared_ptr<GridArray> _array;
-    decltype( Cabana::Grid::createHalo( Cabana::Grid::NodeHaloPattern<NumDim>(),
-                                        0, std::declval<GridArray&>() ) ) _halo;
+    std::vector<Halo> _halos;
 };
 
 //! Access one component of a block-packed field in two or three dimensions.
