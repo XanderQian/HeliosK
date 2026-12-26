@@ -93,7 +93,7 @@ if(HELIOSK_MODEL STREQUAL "ins_vof")
     message(FATAL_ERROR "ins_vof supports host and CUDA Kokkos builds")
   endif()
   target_sources(heliosk_core PRIVATE src/solver/incompressible_vof.cpp
-    src/vof/pressure_projection.cpp)
+    src/vof/pressure_projection.cpp src/vof/pressure_multigrid.cpp)
   add_executable(extract_vof_slice tools/extract_vof_slice.cpp)
   target_include_directories(extract_vof_slice SYSTEM PRIVATE "${SILO_INCLUDE_DIR}")
   target_link_libraries(extract_vof_slice PRIVATE silo)

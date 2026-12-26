@@ -82,13 +82,33 @@ class PressureProjection
         Weights weight;
         Kokkos::View<CoarseFace*> transition;
 
+        // On cubic power-of-two blocks only the six boundary planes
+        // need explicit neighbour indices. Interior strides are implicit.
+        int axis_bits = 0;
+
+        KOKKOS_INLINE_FUNCTION int adjacent( int i, int f ) const
+        {
+            if ( !axis_bits )
+                return neighbor( i, f );
+            const int shift = ( 2 - f / 2 ) * axis_bits;
+            const int stride = 1 << shift;
+            const int edge = ( 1 << axis_bits ) - 1;
+            const int coord = ( i >> shift ) & edge;
+            if ( coord != ( ( f & 1 ) ? edge : 0 ) )
+                return i + 1 + ( ( f & 1 ) ? stride : -stride );
+            // Remove the normal coordinate from the packed cell index.
+            const int slot = ( ( i >> ( shift + axis_bits ) ) << shift ) |
+                             ( i & ( stride - 1 ) );
+            return neighbor( slot, f );
+        }
+
         //! One row of B^T W B. A fine row receives -1/4 of the coarse flux.
         KOKKOS_INLINE_FUNCTION Scalar apply( int i, const Values& x ) const
         {
             Scalar sum = 0;
             for ( int f = 0; f < 6; ++f )
             {
-                const int other = neighbor( i, f );
+                const int other = adjacent( i, f );
                 if ( other > 0 )
                     sum += weight( i, f ) * ( x( i ) - x( other - 1 ) );
                 else if ( other < 0 )
@@ -128,6 +148,7 @@ class PressureProjection
     };
 
     explicit PressureProjection( const Mesh& mesh );
+    ~PressureProjection();
     //-----------------------------------------------------------------------//
     /*!
       \brief Project the tentative momentum and form transport velocities.
@@ -166,26 +187,22 @@ class PressureProjection
     Scalar gaussSeidel() const;
 
   public:
-    //! Combine convergence and Jacobi preconditioning in one GPU reduction.
+    //! Maximum dimensionless divergence of the projected face field.
     struct Defect
     {
-        Scalar norm = 0, maximum = 0;
+        Scalar maximum = 0;
 
         KOKKOS_INLINE_FUNCTION void operator+=( const Defect& other )
         {
-            norm += other.norm;
             maximum = Kokkos::max( maximum, other.maximum );
         }
 
-        KOKKOS_INLINE_FUNCTION void add( Scalar r, Scalar h, Scalar dt,
-                                         Scalar diagonal )
+        KOKKOS_INLINE_FUNCTION void add( Scalar r, Scalar h, Scalar dt )
         {
             const Scalar value = dt * Kokkos::abs( r ) / ( h * h * h );
             maximum = Kokkos::isfinite( value )
                           ? Kokkos::max( maximum, value )
                           : std::numeric_limits<Scalar>::infinity();
-            if constexpr ( !host )
-                norm += r * ( r / diagonal );
         }
     };
 
@@ -200,6 +217,10 @@ class PressureProjection
     int solve( Scalar dt, Scalar tolerance, int max_iterations );
 
   private:
+#ifdef KOKKOS_ENABLE_CUDA
+    friend class PressureCycle;
+    std::unique_ptr<class PressureCycle> _cycle;
+#endif
     std::shared_ptr<Mesh::GlobalGrid> _grid;
     MPI_Comm _comm;
     Index _n;

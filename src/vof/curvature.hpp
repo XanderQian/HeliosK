@@ -6,6 +6,7 @@
 #ifndef HELIOSK_VOF_CURVATURE_HPP
 #define HELIOSK_VOF_CURVATURE_HPP
 
+#include <algorithm>
 #include <array>
 #include <stdexcept>
 
@@ -173,26 +174,13 @@ KOKKOS_INLINE_FUNCTION int heightCurvature( const View& v, int b, int i, int j,
     return count == 4 ? FullHeight : PartialHeight;
 }
 
-} // namespace plic
-
 //---------------------------------------------------------------------------//
-/*!
-  \brief Sum of principal curvatures in a mixed cell, positive on liquid drops.
-  \param dx Isotropic mesh spacing. Four same-resolution ghost layers required.
-  \param method Optional diagnostic. 0 denotes a full height patch, 1 a
-  partial patch, 2 normal divergence and 3 a PLIC paraboloid.
-
-  Try the most normal column first. An incomplete height patch is retained
-  only when no other well-oriented direction has a complete stencil.
-*/
+//! Try the most normal column first. Retain a partial patch only if no
+//! other well-oriented direction has a complete stencil.
 template <class View>
-KOKKOS_INLINE_FUNCTION Scalar curvature( const View& v, int b, int i, int j,
-                                         int k, Scalar dx,
-                                         int* method = nullptr )
+KOKKOS_INLINE_FUNCTION int heightPatch( const View& v, int b, int i, int j,
+                                        int k, Vector n, Scalar& kappa )
 {
-    const Vector normal = plic::unitNormal( plic::youngs( v, b, i, j, k ) );
-    Vector n = normal;
-    Scalar kappa = 0;
     int best = NormalDivergence;
     for ( int pass = 0; pass < 3; ++pass )
     {
@@ -213,19 +201,46 @@ KOKKOS_INLINE_FUNCTION Scalar curvature( const View& v, int b, int i, int j,
             break;
         n[d] = 0;
     }
-    if ( best == NormalDivergence &&
-         plic::fitParaboloid( v, b, i, j, k, normal, kappa ) )
-        best = FacetFit;
+    return best;
+}
+
+//! Last resort for a patch without enough independent facet samples.
+template <class View>
+KOKKOS_INLINE_FUNCTION Scalar normalDivergence( const View& v, int b, int i,
+                                                int j, int k )
+{
+    Scalar kappa = 0;
+    for ( int d = 0; d < 3; ++d )
+    {
+        const int x = d == 0, y = d == 1, z = d == 2;
+        const auto plus =
+            plic::unitNormal( plic::youngs( v, b, i + x, j + y, k + z ) );
+        const auto minus =
+            plic::unitNormal( plic::youngs( v, b, i - x, j - y, k - z ) );
+        kappa += 0.5 * ( plus[d] - minus[d] );
+    }
+    return kappa;
+}
+
+} // namespace plic
+
+//---------------------------------------------------------------------------//
+//! Pointwise curvature, positive on liquid drops. Four halo layers required.
+template <class View>
+KOKKOS_INLINE_FUNCTION Scalar curvature( const View& v, int b, int i, int j,
+                                         int k, Scalar dx,
+                                         int* method = nullptr )
+{
+    const Vector normal = plic::unitNormal( plic::youngs( v, b, i, j, k ) );
+    Scalar kappa = 0;
+    int best = plic::heightPatch( v, b, i, j, k, normal, kappa );
     if ( best == NormalDivergence )
-        for ( int d = 0; d < 3; ++d )
-        {
-            const int x = d == 0, y = d == 1, z = d == 2;
-            const auto plus =
-                plic::unitNormal( plic::youngs( v, b, i + x, j + y, k + z ) );
-            const auto minus =
-                plic::unitNormal( plic::youngs( v, b, i - x, j - y, k - z ) );
-            kappa += 0.5 * ( plus[d] - minus[d] );
-        }
+    {
+        if ( plic::fitParaboloid( v, b, i, j, k, normal, kappa ) )
+            best = FacetFit;
+        else
+            kappa = plic::normalDivergence( v, b, i, j, k );
+    }
     if ( method )
         *method = best;
     return kappa / dx;
@@ -315,13 +330,31 @@ KOKKOS_INLINE_FUNCTION Scalar surfaceCurvature( const View& q,
 
 //---------------------------------------------------------------------------//
 /*!
-  \brief Compute curvature in two passes with halo exchange between passes.
+  \brief Owned fit centres and the union of their two-cell PLIC stencils.
+
+  The same physical location may appear at different resolutions in adjacent
+  blocks. Key facets by the receiving block and its local ghost coordinates.
+  Reuse the allocations, never the geometry, across successive projections.
+*/
+struct CurvatureStencils
+{
+    using Cell = Kokkos::Array<int, 4>;
+    Kokkos::View<Cell*> centres, cuts;
+    Kokkos::View<int****> index;
+    Kokkos::View<plic::CellFacet*> facets;
+    Kokkos::View<int> count{ "curvature_count" };
+};
+
+//---------------------------------------------------------------------------//
+/*!
+  \brief Estimate raw curvature on owned cells, then average across seams.
   \param patch Raw curvature, raw method and final method for Silo output.
   \return Local counts in history order. Pure cells on jumps are counted
   separately so that the first five bins always sum to the mixed-cell count.
 */
 inline CurvatureCounts computeCurvature( MixtureState& state, const Mesh& mesh,
-                                         Cells<1>& kappa, Cells<3>& patch )
+                                         Cells<1>& kappa, Cells<3>& patch,
+                                         CurvatureStencils& stencils )
 {
     if ( mesh.haloWidth() < 4 )
         throw std::invalid_argument( "VOF curvature needs four halo layers" );
@@ -330,21 +363,114 @@ inline CurvatureCounts computeCurvature( MixtureState& state, const Mesh& mesh,
     const auto h = mesh.blockCellSizes();
     const auto raw = patch.view();
     const auto values = kappa.view();
+    const auto n = mesh.blockCells();
+    const int blocks = mesh.numLocalBlocks();
+    const std::size_t owned = std::size_t( blocks ) * n[0] * n[1] * n[2];
+    const auto exec = Kokkos::DefaultExecutionSpace{};
+    if ( stencils.centres.extent( 0 ) < owned )
+        Kokkos::realloc( Kokkos::WithoutInitializing, stencils.centres, owned );
+    const auto centres = stencils.centres;
+    const auto count = stencils.count;
+    Kokkos::deep_copy( exec, count, 0 );
     Kokkos::parallel_for(
-        "vof_interface_geometry", cellRange( mesh ),
+        "vof_height_curvature", cellRange( mesh ),
         KOKKOS_LAMBDA( int b, int i, int j, int k ) {
             const Scalar c = q( b, i, j, k, 0 );
             int method = NoInterface;
             Scalar value = 0;
             if ( ( c > 0 && c < 1 ) || alignedInterface( q, b, i, j, k ) )
-                value = curvature( q, b, i, j, k, h( b, 0 ), &method );
-            raw( b, i, j, k, 0 ) = value;
+            {
+                const Vector normal =
+                    plic::unitNormal( plic::youngs( q, b, i, j, k ) );
+                method = plic::heightPatch( q, b, i, j, k, normal, value );
+                if ( method == NormalDivergence )
+                    centres( Kokkos::atomic_fetch_add( &count(), 1 ) ) = {
+                        b, i, j, k };
+            }
+            raw( b, i, j, k, 0 ) = value / h( b, 0 );
             raw( b, i, j, k, 1 ) = method;
             raw( b, i, j, k, 2 ) = method;
         } );
+
+    int fits = 0;
+    Kokkos::deep_copy( fits, count );
+    if ( fits )
+    {
+        // Each centre can request at most 125 cuts. A shared ghost or
+        // owned cell belongs to exactly one index in this block's stencil.
+        if ( stencils.index.extent( 0 ) != std::size_t( blocks ) ||
+             stencils.index.extent_int( 1 ) != n[0] + 4 ||
+             stencils.index.extent_int( 2 ) != n[1] + 4 ||
+             stencils.index.extent_int( 3 ) != n[2] + 4 )
+            Kokkos::realloc( Kokkos::WithoutInitializing, stencils.index,
+                             blocks, n[0] + 4, n[1] + 4, n[2] + 4 );
+        const auto index = stencils.index;
+        const std::size_t candidates = std::size_t( fits ) * 125;
+        const auto capacity = std::min( index.size(), candidates );
+        if ( stencils.cuts.extent( 0 ) < capacity )
+            Kokkos::realloc( Kokkos::WithoutInitializing, stencils.cuts,
+                             capacity );
+        const auto cuts = stencils.cuts;
+        const int shift = mesh.haloWidth() - 2;
+        Kokkos::deep_copy( exec, count, 0 );
+        Kokkos::deep_copy( exec, index, 0 );
+        Kokkos::parallel_for(
+            "vof_collect_facets", candidates, KOKKOS_LAMBDA( std::size_t t ) {
+                const auto cell = centres( t / 125 );
+                const int b = cell[0], i = cell[1] + int( t / 25 % 5 ) - 2,
+                          j = cell[2] + int( t / 5 % 5 ) - 2,
+                          k = cell[3] + int( t % 5 ) - 2;
+                const Scalar c = q( b, i, j, k, 0 );
+                if ( c <= 0 || c >= 1 )
+                    return;
+                int* id = &index( b, i - shift, j - shift, k - shift );
+                if ( Kokkos::atomic_compare_exchange( id, 0, -1 ) == 0 )
+                {
+                    const int m = Kokkos::atomic_fetch_add( &count(), 1 );
+                    cuts( m ) = { b, i, j, k };
+                    Kokkos::atomic_store( id, m + 1 );
+                }
+            } );
+        int size = 0;
+        Kokkos::deep_copy( size, count );
+        if ( stencils.facets.extent_int( 0 ) < size )
+            Kokkos::realloc( Kokkos::WithoutInitializing, stencils.facets,
+                             size + size / 4 );
+        const auto facets = stencils.facets;
+        Kokkos::parallel_for(
+            "vof_facet_moments", size, KOKKOS_LAMBDA( int m ) {
+                const auto cell = cuts( m );
+                facets( m ) = plic::reconstructFacet( q, cell[0], cell[1],
+                                                      cell[2], cell[3] );
+            } );
+        Kokkos::parallel_for(
+            "vof_paraboloid_curvature", fits, KOKKOS_LAMBDA( int m ) {
+                const auto cell = centres( m );
+                const int b = cell[0], i = cell[1], j = cell[2], k = cell[3];
+                const Vector normal =
+                    plic::unitNormal( plic::youngs( q, b, i, j, k ) );
+                const auto facet = [&]( int a, int x, int y,
+                                        int z ) -> const plic::CellFacet&
+                {
+                    return facets( index( a, x - shift, y - shift, z - shift ) -
+                                   1 );
+                };
+                Scalar value = 0;
+                int method = FacetFit;
+                if ( !plic::fitParaboloid( q, b, i, j, k, normal, value,
+                                           facet ) )
+                {
+                    method = NormalDivergence;
+                    value = plic::normalDivergence( q, b, i, j, k );
+                }
+                raw( b, i, j, k, 0 ) = value / h( b, 0 );
+                raw( b, i, j, k, 1 ) = method;
+                raw( b, i, j, k, 2 ) = method;
+            } );
+    }
     // The packed field holds the same unfiltered data on either side of
     // a block seam. The second kernel writes only the third component.
-    fillBoundary( patch, mesh );
+    fillBoundary<1>( patch, mesh );
     long long full = 0, partial = 0, divergence = 0, fit = 0, extended = 0,
               aligned = 0;
     Kokkos::parallel_reduce(
@@ -373,6 +499,15 @@ inline CurvatureCounts computeCurvature( MixtureState& state, const Mesh& mesh,
         },
         full, partial, divergence, fit, extended, aligned );
     return { full, partial, divergence, fit, extended, aligned };
+}
+
+//---------------------------------------------------------------------------//
+//! One-off curvature evaluation without retaining the local stencils.
+inline CurvatureCounts computeCurvature( MixtureState& state, const Mesh& mesh,
+                                         Cells<1>& kappa, Cells<3>& patch )
+{
+    CurvatureStencils stencils;
+    return computeCurvature( state, mesh, kappa, patch, stencils );
 }
 
 } // namespace vof

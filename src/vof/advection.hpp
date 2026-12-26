@@ -49,6 +49,16 @@ KOKKOS_INLINE_FUNCTION Scalar sweptFraction( const View& q, int b, const int* p,
 }
 
 //---------------------------------------------------------------------------//
+//! Capacity for one sweep, including each block's upper face.
+inline int maxSweptFaces( const Mesh& mesh )
+{
+    const auto n = mesh.blockCells();
+    const int cells = n[0] * n[1] * n[2];
+    return mesh.numLocalBlocks() *
+           ( cells + cells / std::min( { n[0], n[1], n[2] } ) );
+}
+
+//---------------------------------------------------------------------------//
 /*!
   \brief Weymouth-Yue splitting with one projected velocity for all sweeps.
 
@@ -66,33 +76,55 @@ KOKKOS_INLINE_FUNCTION Scalar sweptFraction( const View& q, int b, const int* p,
 inline void advect( MixtureState& state, MixtureState& previous, Faces<4>& flux,
                     const Faces<1>& velocity, const Mesh& mesh,
                     PhaseProperties properties, Scalar dt, int step,
-                    bool selective = false )
+                    bool selective = false,
+                    Kokkos::View<int*> mixed_faces = {} )
 {
     const auto q = state.view();
     const auto old = previous.view();
     const auto h = mesh.blockCellSizes();
     const auto w = faceViews( velocity );
     const auto f = faceViews( flux );
+    const int capacity = maxSweptFaces( mesh );
+    if ( mixed_faces.extent_int( 0 ) < capacity + 1 )
+        mixed_faces = Kokkos::View<int*>(
+            Kokkos::ViewAllocateWithoutInitializing( "vof_mixed_faces" ),
+            capacity + 1 );
+    const auto n = mesh.blockCells();
+    const int g = mesh.haloWidth();
     const int order[6][3] = { { 0, 1, 2 }, { 1, 2, 0 }, { 2, 0, 1 },
                               { 2, 1, 0 }, { 1, 0, 2 }, { 0, 2, 1 } };
     for ( int sweep = 0; sweep < 3; ++sweep )
     {
         const int d = order[step % 6][sweep];
         if ( selective && mesh.maxLevel() > 0 )
-            fillBoundary( state, mesh, true, PhaseTransfer{ properties } );
+            fillBoundary<2>( state, mesh, true, PhaseTransfer{ properties } );
         else
-            fillBoundary( state, mesh, true );
+            fillBoundary<2>( state, mesh, true );
         const auto fd = f[d];
         const auto wd = w[d];
+        const int ny = n[1] + ( d == 1 ), nz = n[2] + ( d == 2 );
+        const int faces = ( n[0] + ( d == 0 ) ) * ny * nz;
+        // The first entry counts mixed donors. Keep the queue and count
+        // on device so the PLIC pass needs no host-side synchronization.
+        Kokkos::deep_copy( Kokkos::DefaultExecutionSpace(),
+                           Kokkos::subview( mixed_faces, 0 ), 0 );
         Kokkos::parallel_for(
-            "vof_swept_slab", cellRange( mesh, d ),
+            "vof_pure_faces", cellRange( mesh, d ),
             KOKKOS_LAMBDA( int b, int i, int j, int k ) {
                 const Scalar un = wd( b, i, j, k, 0 );
                 const Scalar s = dt * un / h( b, d );
                 int p[3] = { i, j, k };
                 p[d] -= un > 0;
                 const Scalar donor = q( b, p[0], p[1], p[2], 0 );
-                const Scalar c = sweptFraction( q, b, p, d, s );
+                if ( donor != 0 && donor != 1 && un != 0 )
+                {
+                    const int slot =
+                        Kokkos::atomic_fetch_add( &mixed_faces( 0 ), 1 );
+                    mixed_faces( slot + 1 ) =
+                        b * faces + ( ( i - g ) * ny + j - g ) * nz + k - g;
+                    return;
+                }
+                const Scalar c = donor;
                 fd( b, i, j, k, 0 ) = un * c;
                 const Scalar mass = un * properties.density( c );
                 int left[3] = { p[0], p[1], p[2] },
@@ -116,6 +148,28 @@ inline void advect( MixtureState& state, MixtureState& previous, Faces<4>& flux,
                     const Scalar distance = 0.5 * ( ( un > 0 ? 1 : -1 ) - s );
                     fd( b, i, j, k, a + 1 ) = mass * ( u + distance * slope );
                 }
+            } );
+        // Only mixed donors reconstruct the interface. Their momentum
+        // uses the donor velocity without the pure-phase slope correction.
+        Kokkos::parallel_for(
+            "vof_plic_faces", mesh.numLocalBlocks() * faces,
+            KOKKOS_LAMBDA( int t ) {
+                if ( t >= mixed_faces( 0 ) )
+                    return;
+                const int index = mixed_faces( t + 1 );
+                const int b = index / faces,
+                          i = g + index % faces / ( ny * nz ),
+                          j = g + index / nz % ny, k = g + index % nz;
+                const Scalar un = wd( b, i, j, k, 0 );
+                int p[3] = { i, j, k };
+                p[d] -= un > 0;
+                const Scalar c =
+                    sweptFraction( q, b, p, d, dt * un / h( b, d ) );
+                fd( b, i, j, k, 0 ) = un * c;
+                const Scalar mass = un * properties.density( c );
+                for ( int a = 0; a < 3; ++a )
+                    fd( b, i, j, k, a + 1 ) =
+                        mass * speed( q, properties, b, p, a );
             } );
         flux.synchronize( {}, d );
 
@@ -154,8 +208,9 @@ inline void advect( MixtureState& state, MixtureState& previous, Faces<4>& flux,
                 c = Kokkos::min( Scalar( 1 ), Kokkos::max( Scalar( 0 ), c ) );
             },
             bad );
-        MPI_Allreduce( MPI_IN_PLACE, &bad, 1, MPI_INT, MPI_MAX,
-                       mesh.globalGrid()->comm() );
+        if ( mesh.globalGrid()->commSize() > 1 )
+            MPI_Allreduce( MPI_IN_PLACE, &bad, 1, MPI_INT, MPI_MAX,
+                           mesh.globalGrid()->comm() );
         if ( bad )
             throw std::runtime_error(
                 "Invalid VOF sweep: nonfinite state or unbounded fraction" );
@@ -174,7 +229,7 @@ inline void diffuse( MixtureState& state, Faces<4>& flux, const Mesh& mesh,
 {
     if ( properties.mu_gas == 0 && properties.mu_liquid == 0 )
         return;
-    fillBoundary( state, mesh, true );
+    fillBoundary<1>( state, mesh, true );
     const auto q = state.view();
     const auto h = mesh.blockCellSizes();
     const auto f = faceViews( flux );

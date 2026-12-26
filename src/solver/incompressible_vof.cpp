@@ -40,6 +40,9 @@ struct ProjectionFields
         , velocity( mesh.localGrid() )
         , flux( mesh.localGrid() )
         , projection( mesh )
+        , mixed_faces(
+              Kokkos::ViewAllocateWithoutInitializing( "vof_mixed_faces" ),
+              maxSweptFaces( mesh ) + 1 )
     {
         Kokkos::deep_copy( pressure.view(), Scalar( 0 ) );
         Kokkos::deep_copy( kappa.view(), Scalar( 0 ) );
@@ -51,13 +54,15 @@ struct ProjectionFields
     Faces<1> velocity;
     Faces<4> flux;
     PressureProjection projection;
+    Kokkos::View<int*> mixed_faces;
+    CurvatureStencils stencils;
     CurvatureCounts methods{};
 
     //! The initial impulse is already in q. A remap also contributes no time.
     int project( MixtureState& state, const Mesh& mesh, const DropletInput& cfg,
                  Scalar dt, bool advancing )
     {
-        methods = computeCurvature( state, mesh, kappa, patch );
+        methods = computeCurvature( state, mesh, kappa, patch, stencils );
         PhaseProperties properties = cfg.properties;
         if ( !advancing )
             properties.sigma = 0;
@@ -248,8 +253,8 @@ void IncompressibleVof::run()
             cfg.restart, mesh, state, fields->pressure, fields->velocity );
         // Refresh diagnostics only. Another projection would change the
         // saved cell momenta and invalidate the pressure initial guess.
-        fields->methods =
-            vof::computeCurvature( state, mesh, fields->kappa, fields->patch );
+        fields->methods = vof::computeCurvature(
+            state, mesh, fields->kappa, fields->patch, fields->stencils );
         if ( rank == 0 )
             std::cout << "Restarting from " << cfg.restart << " at step "
                       << step << ", skipping initial impulse" << std::endl;
@@ -395,7 +400,8 @@ void IncompressibleVof::run()
         if ( !( time + dt > time ) )
             throw std::runtime_error( "Time step underflow" );
         vof::advect( state, fields->previous, fields->flux, fields->velocity,
-                     mesh, cfg.properties, dt, step, cfg.geometry.enabled );
+                     mesh, cfg.properties, dt, step, cfg.geometry.enabled,
+                     fields->mixed_faces );
         vof::diffuse( state, fields->flux, mesh, cfg.properties, dt );
         instant.iterations = fields->project( state, mesh, cfg, dt, true );
         instant.dt = dt;

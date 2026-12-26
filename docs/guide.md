@@ -349,10 +349,14 @@ OMP_NUM_THREADS=1 mpiexec -np 8 ./build/ins-vof/heliosk examples/tin_static_3d.y
 
 For a single GPU, configure the same model with CUDA-enabled Kokkos and its
 matching compiler. Select one device with `CUDA_VISIBLE_DEVICES` and run
-`heliosk examples/tin_droplet_3d.yaml` directly. The projection uses Jacobi
-preconditioning on CUDA and block symmetric Gauss–Seidel on CPU. Both
-check the maximum absolute time step times projected divergence against
-`projection.tolerance` after recomputing the pressure residual.
+`heliosk examples/tin_droplet_3d.yaml` directly. The pressure projection uses
+additive geometric multigrid on CUDA and block symmetric Gauss–Seidel on CPU.
+With CUDA 12.4 or newer and a driver that supports conditional graph nodes,
+the GPU controls the PCG loop. This works independently of the SSPRK3 option
+`amr.cuda_graph`. Builds with older CUDA toolkits check convergence on the
+host. Both backends recompute the pressure residual and check
+`max |dt div(u)|` against `projection.tolerance` before accepting the step.
+See the [single-GPU filament benchmark](ins_vof/README.md#单卡-v100-实测).
 
 VOF uses `output.directory` and `output.plot_interval` (steps). It accepts
 the same `format`, `merge_blocks` and `asynchronous` options as the

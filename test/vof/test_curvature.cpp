@@ -7,11 +7,13 @@
 #include <array>
 #include <cmath>
 #include <iostream>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include "vof/advection.hpp"
 #include "vof/curvature.hpp"
+#include "vof/initial_condition.hpp"
 #include "vof/pressure_projection.hpp"
 
 namespace heliosk
@@ -224,6 +226,62 @@ TEST_CASE(
     MPI_Allreduce( MPI_IN_PLACE, &peak, 1, MPI_DOUBLE, MPI_MAX,
                    MPI_COMM_WORLD );
     REQUIRE( peak == 0 );
+}
+
+//---------------------------------------------------------------------------//
+TEST_CASE( "Shared PLIC facets follow a moving drop across coarse-fine seams",
+           "[vof][curvature][mpi]" )
+{
+    Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 1, 1, 1 }, { 16, 16, 16 },
+               { false, false, false }, 4, 1, { 8, 8, 8 } );
+    using Flag = Cabana::Grid::RefineFlag;
+    std::vector<Flag> flags( mesh.numLocalBlocks(), Flag::Keep );
+    if ( mesh.globalGrid()->localBeginGid() == 0 && !flags.empty() )
+        flags.front() = Flag::Refine;
+    REQUIRE( mesh.adapt( flags, 0 ) );
+    MixtureState state( "drop", mesh.localGrid() );
+    Cells<1> kappa( "curvature", mesh.localGrid() );
+    Cells<3> patch( "surface", mesh.localGrid() );
+    CurvatureStencils stencils;
+    const auto h = mesh.blockCellSizes<Kokkos::HostSpace>();
+    InitialCondition drop;
+    drop.radius = 0.214;
+    for ( Scalar x : { 0.47, 0.56 } )
+    {
+        drop.center = { x, 0.45, 0.43 };
+        initialize( state, mesh, { 1000, 1, 0, 0, 1 }, drop );
+        computeCurvature( state, mesh, kappa, patch, stencils );
+        const auto q = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                            state.view() );
+        const auto raw = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), patch.view() );
+        Scalar error = 0;
+        int counts[2] = {};
+        for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+            for ( int i = 4; i < 12; ++i )
+                for ( int j = 4; j < 12; ++j )
+                    for ( int k = 4; k < 12; ++k )
+                    {
+                        const Scalar c = q( b, i, j, k, 0 );
+                        if ( c <= 0 || c >= 1 )
+                            continue;
+                        int method;
+                        const Scalar direct =
+                            curvature( q, b, i, j, k, h( b, 0 ), &method );
+                        error = std::max(
+                            error, std::abs( direct - raw( b, i, j, k, 0 ) ) );
+                        counts[0] += method == FacetFit;
+                        counts[1] += method != raw( b, i, j, k, 1 );
+                    }
+        MPI_Allreduce( MPI_IN_PLACE, counts, 2, MPI_INT, MPI_SUM,
+                       MPI_COMM_WORLD );
+        MPI_Allreduce( MPI_IN_PLACE, &error, 1, MPI_DOUBLE, MPI_MAX,
+                       MPI_COMM_WORLD );
+        CAPTURE( x );
+        REQUIRE( counts[0] > 0 );
+        REQUIRE( counts[1] == 0 );
+        REQUIRE( error < 1.e-8 );
+    }
 }
 
 } // namespace vof

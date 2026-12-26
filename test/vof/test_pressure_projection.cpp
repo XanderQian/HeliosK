@@ -69,6 +69,42 @@ Scalar maximum( Scalar value )
 } // namespace projection_test
 
 //---------------------------------------------------------------------------//
+TEST_CASE( "Compact pressure neighbours preserve face order across blocks",
+           "[vof][projection]" )
+{
+    PressureProjection::Stencil stencil;
+    stencil.axis_bits = 3;
+    stencil.neighbor = PressureProjection::Neighbors( "boundary", 3 * 64 );
+    auto boundary = Kokkos::create_mirror_view( stencil.neighbor );
+    for ( int slot = 0; slot < 3 * 64; ++slot )
+        for ( int f = 0; f < 6; ++f )
+            boundary( slot, f ) = -( 6 * slot + f + 1 );
+    Kokkos::deep_copy( stencil.neighbor, boundary );
+
+    int errors = 0;
+    Kokkos::parallel_reduce(
+        "checkPressureNeighbors", 3 * 512,
+        KOKKOS_LAMBDA( const int cell, int& count ) {
+            const int block = cell / 512;
+            const int x = cell / 64 % 8, y = cell / 8 % 8, z = cell % 8;
+            const int coord[] = { x, y, z };
+            const int plane[] = { y * 8 + z, x * 8 + z, x * 8 + y };
+            const int stride[] = { 64, 8, 1 };
+            for ( int face = 0; face < 6; ++face )
+            {
+                const int axis = face / 2, sign = face % 2 ? 1 : -1;
+                const int slot = block * 64 + plane[axis];
+                const int expected = coord[axis] == ( sign > 0 ? 7 : 0 )
+                                         ? -( 6 * slot + face + 1 )
+                                         : cell + 1 + sign * stride[axis];
+                count += stencil.adjacent( cell, face ) != expected;
+            }
+        },
+        errors );
+    REQUIRE( errors == 0 );
+}
+
+//---------------------------------------------------------------------------//
 TEST_CASE( "Composite projection conserves normal flux across periodic, "
            "coarse-fine and MPI boundaries",
            "[vof][projection][mpi]" )
@@ -103,6 +139,10 @@ TEST_CASE( "Composite projection conserves normal flux across periodic, "
     REQUIRE_THROWS_AS(
         solve.project( state, p, curvature, speeds, properties, dt, tol, 0 ),
         std::runtime_error );
+    // Reuse the same projection with a different time step and iteration cap.
+    REQUIRE_THROWS_AS( solve.project( state, p, curvature, speeds, properties,
+                                      2 * dt, 0.1 * tol, 1 ),
+                       std::runtime_error );
     const int it =
         solve.project( state, p, curvature, speeds, properties, dt, tol, 700 );
     REQUIRE( it > 0 );

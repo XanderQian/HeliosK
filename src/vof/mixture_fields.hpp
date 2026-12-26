@@ -67,16 +67,21 @@ inline auto cellRange( const Mesh& mesh, int axis = -1 )
 //---------------------------------------------------------------------------//
 /*!
   \brief Reflect physical ghosts after each halo level, including edges.
+  \tparam Width Stencil radius or -1 for all allocated layers.
+
   Scalar fields and tangential momentum are even, normal momentum is odd.
 */
-template <int N, class Prolongation>
+template <int Width = -1, int N, class Prolongation>
 void fillBoundary( Cells<N>& field, const Mesh& mesh, bool momentum,
                    const Prolongation& prolongation )
 {
+    static_assert( Width == -1 || Width > 0 );
     const auto v = field.view();
     const auto masks = mesh.physicalBoundaryMasks();
     const auto n = mesh.blockCells();
     const int g = mesh.haloWidth();
+    const int width = Width == -1 ? g : Width;
+    const int begin = g - width;
     auto reflect = [&]( int level )
     {
         using WallRange =
@@ -91,8 +96,9 @@ void fillBoundary( Cells<N>& field, const Mesh& mesh, bool momentum,
             const int a = ( d + 1 ) % 3, t = ( d + 2 ) % 3;
             Kokkos::parallel_for(
                 "vof_slip_wall",
-                WallRange( { 0, 0, 0, 0 },
-                           { walls, n[a] + 2 * g, n[t] + 2 * g, g } ),
+                WallRange(
+                    { 0, begin, begin, 0 },
+                    { walls, g + n[a] + width, g + n[t] + width, width } ),
                 KOKKOS_LAMBDA( int face, int x, int y, int h ) {
                     const bool high = face >= lower.extent_int( 0 );
                     const int b = high ? upper( face - lower.extent_int( 0 ) )
@@ -120,14 +126,14 @@ void fillBoundary( Cells<N>& field, const Mesh& mesh, bool momentum,
                 } );
         }
     };
-    field.fillGhosts( prolongation, reflect );
+    field.fillGhosts( width, prolongation, reflect );
 }
 
 //! Admissible linear prolongation for ordinary phase and scalar exchanges.
-template <int N>
+template <int Width = -1, int N>
 void fillBoundary( Cells<N>& field, const Mesh& mesh, bool momentum = false )
 {
-    fillBoundary(
+    fillBoundary<Width>(
         field, mesh, momentum, KOKKOS_LAMBDA( const Scalar* u ) {
             return !momentum || ( u[0] >= 0 && u[0] <= 1 );
         } );

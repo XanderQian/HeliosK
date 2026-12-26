@@ -78,7 +78,7 @@ struct LiquidFacet
 inline std::vector<LiquidFacet> liquidFacets( const vof::Mesh& mesh,
                                               vof::MixtureState& state )
 {
-    vof::fillBoundary( state, mesh, true );
+    vof::fillBoundary<1>( state, mesh, true );
     const auto q = state.view();
     const auto n = mesh.blockCells();
     const auto low = mesh.blockLowCorners();

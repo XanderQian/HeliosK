@@ -292,7 +292,7 @@ interfaceFlags( const Mesh& mesh, MixtureState& state, int padding,
                 const Faces<1>* velocity = nullptr, Scalar horizon = 0,
                 std::vector<SheetSection>* forecasts = nullptr )
 {
-    fillBoundary( state, mesh, true );
+    fillBoundary<1>( state, mesh, true );
     const auto q = state.view();
     const auto n = mesh.blockCells();
     const int g = mesh.haloWidth();

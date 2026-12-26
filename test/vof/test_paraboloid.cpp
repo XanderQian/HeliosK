@@ -129,5 +129,34 @@ TEST_CASE( "Unsupported tangent patches preserve the caller's fallback",
     REQUIRE( kappa == 0.75 );
 }
 
+//---------------------------------------------------------------------------//
+TEST_CASE( "Shared PLIC moments transform into each oblique tangent frame",
+           "[vof][curvature][plic]" )
+{
+    const Vector t = plic::unitNormal( { 1, -2, 3 } );
+    const Vector s = plic::unitNormal( { 2, 1, 0 } );
+    Kokkos::View<Scalar*****, Kokkos::HostSpace> q( "tilted_cut", 1, 3, 3, 3,
+                                                    1 );
+    for ( int d = 0; d < 3; ++d )
+    {
+        Vector n{ 0.25, -0.37, 0.43 };
+        n[d] = -1;
+        for ( int i = -1; i <= 1; ++i )
+            for ( int j = -1; j <= 1; ++j )
+                for ( int k = -1; k <= 1; ++k )
+                    q( 0, 1 + i, 1 + j, 1 + k, 0 ) = plic::cubeFraction(
+                        plic::widths( n ),
+                        0.125 - i * n[0] - j * n[1] - k * n[2] );
+        const auto cut = plic::reconstructFacet( q, 0, 1, 1, 1 );
+        REQUIRE( cut.axis == d );
+        const auto direct = plic::facetMoments( cut.plane, t, s );
+        const auto projected = cut.project( t, s );
+        REQUIRE( projected.area > 0 );
+        REQUIRE( std::abs( projected.xx - direct.xx ) < 1.e-13 );
+        REQUIRE( std::abs( projected.xy - direct.xy ) < 1.e-13 );
+        REQUIRE( std::abs( projected.yy - direct.yy ) < 1.e-13 );
+    }
+}
+
 } // namespace vof
 } // namespace heliosk

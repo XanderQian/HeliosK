@@ -61,6 +61,50 @@ inline void refineRightHalf( Mesh& mesh )
 } // namespace advection_test
 
 //---------------------------------------------------------------------------//
+TEST_CASE( "A fully mixed periodic flow fills every swept face of rectangular "
+           "blocks, then empties the face list at rest",
+           "[vof][advection][mpi]" )
+{
+    Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 1, 1.25, 1.5 }, { 16, 20, 24 },
+               { true, true, true }, 4, 0, { 8, 10, 12 } );
+    const PhaseProperties properties{ 1, 1, 0, 0, 0 };
+    MixtureState state( "uniform", mesh.localGrid() ),
+        previous( "previous", mesh.localGrid() );
+    Faces<4> flux( mesh.localGrid() );
+    Faces<1> velocity( mesh.localGrid() );
+    Kokkos::deep_copy( state.view(), Scalar( 0.5 ) );
+    const int blocks = mesh.numLocalBlocks();
+    REQUIRE( maxSweptFaces( mesh ) == blocks * 9 * 10 * 12 );
+    Kokkos::View<int*> mixed( "mixed_faces", maxSweptFaces( mesh ) + 1 );
+    // The first three permutations finish in z, x and y respectively.
+    const int counts[] = { 8 * 10 * 13, 9 * 10 * 12, 8 * 11 * 12, 0 };
+    for ( int step = 0; step < 4; ++step )
+    {
+        for ( auto& w : faceViews( velocity ) )
+            Kokkos::deep_copy( w, step == 3 ? 0. : 0.5 );
+        for ( auto& f : faceViews( flux ) )
+            Kokkos::deep_copy( f, std::numeric_limits<Scalar>::quiet_NaN() );
+        advect( state, previous, flux, velocity, mesh, properties,
+                0.2 * mesh.cellSize( 0 ), step, false, mixed );
+        const auto faces =
+            Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{}, mixed );
+        CAPTURE( step );
+        REQUIRE( faces( 0 ) == blocks * counts[step] );
+    }
+    const auto q = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{},
+                                                        state.view() );
+    Scalar error = 0;
+    advection_test::cells(
+        mesh,
+        [&]( int b, int i, int j, int k, Vector )
+        {
+            for ( int m = 0; m < 4; ++m )
+                error = std::max( error, std::abs( q( b, i, j, k, m ) - 0.5 ) );
+        } );
+    REQUIRE( error < 1.e-13 );
+}
+
+//---------------------------------------------------------------------------//
 TEST_CASE( "A translating sphere conserves phase volume, momentum and uniform "
            "velocity across MPI blocks and a periodic seam",
            "[vof][advection][mpi]" )
