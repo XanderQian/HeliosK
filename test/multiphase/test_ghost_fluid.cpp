@@ -137,6 +137,157 @@ TEST_CASE( "Two-material sharp Riemann solver preserves Laplace pressure and "
            Catch::Approx( 500.0 ) );
 }
 
+TEST_CASE( "Sharp ghost extension reports a bad inactive phase on every rank",
+           "[sharp_interface][positivity][mpi]" )
+{
+    using C = ModelType::ConservedIndex;
+    solver::CompressibleFlow solver( MPI_COMM_WORLD, test::sharp::input() );
+    const auto& mesh = solver.mesh();
+    if ( mesh.globalGrid()->commRank() == 0 )
+    {
+        const int ng = mesh.haloWidth();
+        const auto u = solver.state().view();
+        auto host =
+            Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{}, u );
+        // Deep in the liquid, the inactive gas is outside the extension band.
+        host( 0, ng + 2, ng + 1, C::phi ) = 1.0;
+        host( 0, ng + 2, ng + 1, C::gas ) = -1.0;
+        Kokkos::deep_copy( u, host );
+    }
+    CHECK_THROWS_WITH(
+        solver.prepareGhosts( solver.state() ),
+        Catch::Matchers::ContainsSubstring( "inadmissible material state" ) &&
+            Catch::Matchers::ContainsSubstring(
+                "rank=0 block=0 cell=(2,1,0)" ) );
+}
+
+TEST_CASE( "Sharp MUSCL and HLLC match separate phase flux and limiter passes",
+           "[sharp_interface][flux][positivity]" )
+{
+    using Phase = model::SharpPhaseModel;
+    using Wave = riemann::RoeAverage<Phase, hydro::Adiabatic<Phase>>;
+    using C = ModelType::ConservedIndex;
+    namespace sharp = multiphase::sharp;
+    constexpr int n = 8, ng = 4;
+    FlowMesh mesh( MPI_COMM_SELF, { 0, 0 }, { 1, 2 }, { n, n },
+                   { false, false }, ng, 0, { n, n } );
+    ConservedField state( "two_material_contact", mesh.localGrid() );
+    solver::CompressibleFlow::FaceFluxes split( mesh.localGrid() ),
+        fused( mesh.localGrid() );
+    ModelType::Params params;
+    params.liquid.gamma = 2.4;
+    params.liquid.pressure_offset = 2.0;
+
+    // The diagonal crosses cell centers and reverses the order of the two
+    // materials between x and y faces. Zero signed distance selects liquid.
+    auto u = Kokkos::create_mirror_view( state.view() );
+    for ( int i = 0; i < n + 2 * ng; ++i )
+        for ( int j = 0; j < n + 2 * ng; ++j )
+        {
+            const int s = i - j;
+            u( 0, i, j, C::phi ) = Scalar( s ) / n;
+            u( 0, i, j, C::alpha ) = s == 0 ? 0.5 : Scalar( s > 0 );
+            for ( int phase : { 0, 1 } )
+            {
+                const Scalar p[4] = { 3.0 - 2 * phase + 0.01 * i,
+                                      0.2 + 0.01 * i, -0.3 + 0.01 * j,
+                                      ( s < 0 ? 1.0 : 8.0 ) + 0.02 * s };
+                Scalar q[4];
+                Phase::primToCons( p, q, phase ? params.gas : params.liquid );
+                for ( int c = 0; c < 4; ++c )
+                    u( 0, i, j, 4 * phase + c ) = q[c];
+            }
+        }
+    Kokkos::deep_copy( state.view(), u );
+
+    // Reference each trace to its own three-point stencil.
+    const auto reference = [&]( int dir, auto flux )
+    {
+        const int di = dir == 0, dj = dir == 1;
+        auto f = Kokkos::create_mirror_view( flux );
+        Kokkos::deep_copy( f, 0.0 );
+        for ( int i = ng; i < ng + n + di; ++i )
+            for ( int j = ng; j < ng + n + dj; ++j )
+                for ( int phase : { 0, 1 } )
+                {
+                    if ( ( u( 0, i - di, j - dj, C::phi ) < 0 ) != phase &&
+                         ( u( 0, i, j, C::phi ) < 0 ) != phase )
+                        continue;
+                    const auto& material = phase ? params.gas : params.liquid;
+                    Scalar trace[2][4], numerical[4];
+                    for ( int side : { 0, 1 } )
+                    {
+                        Scalar p[3][4];
+                        for ( int k = 0; k < 3; ++k )
+                            sharp::phasePrimitive( u, 0,
+                                                   i + ( k + side - 2 ) * di,
+                                                   j + ( k + side - 2 ) * dj,
+                                                   phase, p[k], params );
+                        for ( int c = 0; c < 4; ++c )
+                        {
+                            const Scalar dl = p[1][c] - p[0][c];
+                            const Scalar dr = p[2][c] - p[1][c];
+                            trace[side][c] =
+                                p[1][c] + ( 0.5 - side ) *
+                                              math::minmod( 0.5 * ( dl + dr ),
+                                                            2 * dl, 2 * dr );
+                        }
+                        hydro::limitFaceState<Phase>( p[1], trace[side],
+                                                      material );
+                    }
+                    riemann::HLLC<Phase, Wave>::solve(
+                        material, trace[0], trace[1], dir, numerical );
+                    for ( int c = 0; c < 4; ++c )
+                        f( 0, i, j, phase * 4 + c ) = numerical[c];
+                }
+        Kokkos::deep_copy( flux, f );
+    };
+    reference( 0, split.flux<0>().view() );
+    reference( 1, split.flux<1>().view() );
+
+    // First compare the unmodified HLLC fluxes, then force limiting without
+    // taking a physical step. Poison all components to catch missing zeros.
+    for ( Scalar dt : { 0.0, 0.25 } )
+    {
+        CAPTURE( dt );
+        finite_volume::limitFaceFluxes<ModelType>( state, split, mesh, params,
+                                                   dt );
+        Kokkos::deep_copy( fused.flux<0>().view(), -999.0 );
+        Kokkos::deep_copy( fused.flux<1>().view(), -999.0 );
+        sharp::computeFlux<0>( state, fused, mesh, params, dt );
+        sharp::computeFlux<1>( state, fused, mesh, params, dt );
+        const auto compare = []( const auto& actual, const auto& expected )
+        {
+            const auto a = Kokkos::create_mirror_view_and_copy(
+                Kokkos::HostSpace{}, actual.view() );
+            const auto e = Kokkos::create_mirror_view_and_copy(
+                Kokkos::HostSpace{}, expected.view() );
+            const auto own =
+                actual.indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
+            for ( int i = own.min( 1 ); i < own.max( 1 ); ++i )
+                for ( int j = own.min( 2 ); j < own.max( 2 ); ++j )
+                    for ( int c = 0; c < ModelType::ncons(); ++c )
+                        if ( e( 0, i, j, c ) == 0 )
+                            CHECK( a( 0, i, j, c ) == 0 );
+                        else
+                            CHECK( a( 0, i, j, c ) ==
+                                   Catch::Approx( e( 0, i, j, c ) )
+                                       .epsilon( 1.e-10 )
+                                       .margin( 1.e-12 ) );
+        };
+        compare( fused.flux<0>(), split.flux<0>() );
+        compare( fused.flux<1>(), split.flux<1>() );
+        const auto a = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace{}, fused.limitCounts() );
+        const auto e = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace{}, split.limitCounts() );
+        for ( int c = 0; c < 3; ++c )
+            CHECK( a( c ) == e( c ) );
+        CHECK( ( a( 1 ) > 0 ) == ( dt > 0 ) );
+        CHECK( ( a( 2 ) > 0 ) == ( dt > 0 ) );
+    }
+}
+
 TEST_CASE(
     "Sharp geometric volume fraction is a cut area rather than an EOS mixture",
     "[sharp_interface][geometry]" )
@@ -154,6 +305,15 @@ TEST_CASE(
            Catch::Approx( 0.125 ) );
     CHECK( liquidAreaFraction( 2.0, 1.0, 1.0, 1.0, 1.0 ) == 1.0 );
     CHECK( liquidAreaFraction( -2.0, 1.0, 1.0, 1.0, 1.0 ) == 0.0 );
+    // Across a rectangular cell the cut changes from a trapezoid to a
+    // triangle when the line passes through the first corner.
+    CHECK( liquidAreaFraction( 0.5, -2.0, 1.0, 2.0, 1.0 ) ==
+           Catch::Approx( 0.625 ) );
+    CHECK( liquidAreaFraction( 1.5, -2.0, 1.0, 2.0, 1.0 ) ==
+           Catch::Approx( 0.875 ) );
+    CHECK( liquidAreaFraction( -2.0, 1.0, -2.0, 1.0, 2.0 ) ==
+           Catch::Approx( 0.03125 ) );
+    CHECK( liquidAreaFraction( 0.0, 0.0, 0.0, 2.0, 1.0 ) == 1.0 );
 }
 
 TEST_CASE(
@@ -245,13 +405,22 @@ TEST_CASE( "Sharp distance reinitialization anchors zero crossings",
             u( b, i, j, ModelType::ConservedIndex::phi ) *= 1.7;
         } );
     solver.prepareGhosts( solver.state() );
-    const auto before =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{}, u );
+    const auto before = Kokkos::create_mirror( u );
+    Kokkos::deep_copy( before, u );
     ConservedField stage( "reinitialization_stage", solver.mesh().localGrid() );
-    cfg.eos_params.reinitialization_steps = 10;
-    multiphase::sharp::reinitialize( solver.state(), stage, solver.mesh(),
-                                     cfg.eos_params, [&]( auto& state )
-                                     { solver.prepareGhosts( state ); } );
+    for ( int steps : { 0, 10 } )
+    {
+        int exchanges = 0;
+        cfg.eos_params.reinitialization_steps = steps;
+        multiphase::sharp::reinitialize( solver.state(), stage, solver.mesh(),
+                                         cfg.eos_params,
+                                         [&]( auto& state )
+                                         {
+                                             ++exchanges;
+                                             solver.prepareGhosts( state );
+                                         } );
+        CHECK( exchanges == steps + 1 );
+    }
     const auto after =
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{}, u );
     const int ng = solver.mesh().haloWidth();

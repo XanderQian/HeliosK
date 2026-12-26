@@ -14,8 +14,10 @@ center. They are never interpolated with a smoothed material indicator.
   normal with `p_liquid - p_gas = sigma * curvature` and a common interface
   normal velocity. Shock and rarefaction wave curves use each material's EOS.
 * Riemann ghost states provide the boundary data for each phase. Phase fluxes
-  use HLLC with MC-limited MUSCL reconstruction. Only a phase's physical cells
-  receive its Euler RHS. There is no CSF force or diffuse-mixture pressure law.
+  use HLLC with MC-limited MUSCL reconstruction. Both traces share a four-cell
+  stencil. Each phase present at the face is limited for positivity before
+  coarse/fine flux synchronization. Only a phase's physical cells receive its
+  Euler RHS. There is no CSF force or diffuse-mixture pressure law.
 * The signed-distance field is advected using the interface normal velocity,
   second-order limited upwind derivatives, and the same SSPRK3 time integrator.
 * Narrow-band Godunov reinitialization is performed periodically. Cells adjacent

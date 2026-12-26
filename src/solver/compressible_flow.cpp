@@ -9,6 +9,7 @@
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 #include <Kokkos_Core.hpp>
@@ -259,12 +260,20 @@ void CompressibleFlow::validateState( const ConservedField& state,
     };
     const int none = std::numeric_limits<int>::max();
     int first = none;
-    if ( _mesh.numLocalBlocks() > 0 )
+    const int blocks = _mesh.numLocalBlocks();
+    using Policy = Kokkos::RangePolicy<ConservedField::ExecutionSpace>;
+    constexpr bool blocks_contiguous =
+        std::is_same_v<ConservedField::FieldLayout, Kokkos::LayoutLeft>;
+    if ( blocks > 0 )
         Kokkos::parallel_reduce(
-            "check_compressible_state",
-            Kokkos::RangePolicy<ConservedField::ExecutionSpace>(
-                0, _mesh.numLocalBlocks() * cells ),
-            KOKKOS_LAMBDA( int index, int& bad ) {
+            "check_compressible_state", Policy( 0, blocks * cells ),
+            KOKKOS_LAMBDA( int slot, int& bad ) {
+                // On LayoutLeft consecutive blocks are contiguous. Preserve
+                // the block-major error index used by the diagnostic below.
+                const int index =
+                    blocks_contiguous
+                        ? ( slot % blocks ) * cells + slot / blocks
+                        : slot;
                 Scalar q[n];
                 if ( trial( index, q ) &&
                      !hydro::isAdmissibleState<ModelType>( q, params ) )
@@ -345,16 +354,18 @@ void CompressibleFlow::prepareGhosts(
     { _boundaries.fillPhysicalBoundaries( _mesh, u, _params, level, exec ); };
     u.fillGhosts( is_admissible, fill_level_bc, interior, exec );
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
-    int bad = multiphase::sharp::extendPhaseStates( u, _mesh, _params );
-    int global_bad = 0;
-    MPI_Allreduce( &bad, &global_bad, 1, MPI_INT, MPI_SUM,
-                   _mesh.globalGrid()->comm() );
-    if ( global_bad )
+    const int bad = multiphase::sharp::extendPhaseStates( u, _mesh, _params );
+    int global_bad = bad;
+    if ( _mesh.globalGrid()->commSize() > 1 )
+        MPI_Allreduce( &bad, &global_bad, 1, MPI_INT, MPI_BOR,
+                       _mesh.globalGrid()->comm() );
+    if ( global_bad & multiphase::sharp::invalid_extension )
         throw hydro::InadmissibleStep( "sharp_interface: invalid material "
                                        "extension or vacuum Riemann problem" );
-#endif
-#if defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
-    defined( HELIOSK_MODEL_TWO_PHASE )
+    // Repeat the check only to locate and report the failing rank and cell.
+    if ( global_bad & multiphase::sharp::invalid_material )
+        validateState( u, "material state" );
+#elif defined( HELIOSK_MODEL_TWO_PHASE )
     validateState( u, "material state" );
 #endif
 }
