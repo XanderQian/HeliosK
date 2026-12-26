@@ -18,8 +18,8 @@ namespace refinement_test
 template <class F>
 void cells( const Mesh& mesh, F fn )
 {
-    const auto low = mesh.blockLowCorners();
-    const auto h = mesh.blockCellSizes();
+    const auto low = mesh.blockLowCorners<Kokkos::HostSpace>();
+    const auto h = mesh.blockCellSizes<Kokkos::HostSpace>();
     const auto n = mesh.blockCells();
     const int g = mesh.haloWidth();
     for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
@@ -30,6 +30,74 @@ void cells( const Mesh& mesh, F fn )
                         h( b, 0 ) );
 }
 } // namespace refinement_test
+
+//---------------------------------------------------------------------------//
+TEST_CASE( "Narrow VOF halos match the four-layer stencil at walls, "
+           "periodic corners and coarse-fine interfaces",
+           "[vof][amr][halo][mpi]" )
+{
+    using Flag = Cabana::Grid::RefineFlag;
+    Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 1, 1, 1 }, { 16, 16, 16 },
+               { true, false, false }, 4, 1, { 8, 8, 8 } );
+    std::vector<Flag> flags( mesh.numLocalBlocks(), Flag::Keep );
+    if ( !flags.empty() && mesh.globalGrid()->localBeginGid() == 0 )
+        flags.front() = Flag::Refine;
+    REQUIRE( mesh.adapt( flags, 0 ) );
+
+    MixtureState full( "full", mesh.localGrid() );
+    MixtureState narrow( "narrow", mesh.localGrid() );
+    const auto initial = Kokkos::create_mirror( full.view() );
+    constexpr Scalar untouched = -1.e10;
+    Kokkos::deep_copy( initial, untouched );
+    refinement_test::cells(
+        mesh,
+        [&]( int b, int i, int j, int k, Scalar x, Scalar dx )
+        {
+            initial( b, i, j, k, 0 ) = 0.2 + 0.4 * x + ( j + k ) * dx / 10;
+            for ( int m = 1; m < 4; ++m )
+                initial( b, i, j, k, m ) = m * ( i + 2 * j - 3 * k + x );
+        } );
+    const int g = mesh.haloWidth();
+    for ( int width : { 1, 2 } )
+    {
+        Kokkos::deep_copy( full.view(), initial );
+        Kokkos::deep_copy( narrow.view(), initial );
+        if ( width == 1 )
+        {
+            fillBoundary( full, mesh, true );
+            fillBoundary<1>( narrow, mesh, true );
+        }
+        else
+        {
+            const PhaseTransfer plic{ { 7000, 0.7, 0, 0, 0 } };
+            fillBoundary( full, mesh, true, plic );
+            fillBoundary<2>( narrow, mesh, true, plic );
+        }
+        const auto wide = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), full.view() );
+        const auto thin = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), narrow.view() );
+        const int size = mesh.blockCells()[0] + 2 * g;
+        const int lo = g - width, hi = size - lo;
+        int errors = 0;
+        for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+            for ( int i = 0; i < size; ++i )
+                for ( int j = 0; j < size; ++j )
+                    for ( int k = 0; k < size; ++k )
+                    {
+                        const bool active = i >= lo && i < hi && j >= lo &&
+                                            j < hi && k >= lo && k < hi;
+                        for ( int m = 0; m < 4; ++m )
+                            errors +=
+                                thin( b, i, j, k, m ) !=
+                                ( active ? wide( b, i, j, k, m ) : untouched );
+                    }
+        MPI_Allreduce( MPI_IN_PLACE, &errors, 1, MPI_INT, MPI_SUM,
+                       MPI_COMM_WORLD );
+        CAPTURE( width );
+        REQUIRE( errors == 0 );
+    }
+}
 
 //---------------------------------------------------------------------------//
 TEST_CASE( "Distributed target levels match direct closed-box tests on a "
@@ -133,7 +201,7 @@ TEST_CASE(
                { false, false, false }, 4, 1, { 8, 8, 8 } );
     const PhaseProperties properties{ 7000, 0.7, 0, 0, 0 };
     MixtureState state( "planar", mesh.localGrid() );
-    auto q = state.view();
+    auto q = Kokkos::create_mirror_view( state.view() );
     auto exact = []( Scalar x, Scalar dx )
     { return std::clamp( ( 3.25 / 16 - x ) / dx, 0., 1. ); };
     refinement_test::cells(
@@ -145,6 +213,7 @@ TEST_CASE(
             for ( int m = 1; m < 4; ++m )
                 q( b, i, j, k, m ) = properties.density( c ) * m;
         } );
+    Kokkos::deep_copy( state.view(), q );
     using Flag = Cabana::Grid::RefineFlag;
     for ( int pass = 0; pass < 2; ++pass )
     {
@@ -162,7 +231,8 @@ TEST_CASE(
             *grid, state.array(), *mesh.localGrid(), next.array(),
             PhaseTransfer{ properties } );
         state = std::move( next );
-        q = state.view();
+        q = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                 state.view() );
         Scalar error = 0;
         refinement_test::cells(
             mesh,
@@ -198,8 +268,9 @@ TEST_CASE( "Dynamic AMR protects the interface across a periodic seam",
     REQUIRE( regrid( mesh, state, properties, 6 ) );
     REQUIRE( mesh.numGlobalBlocks() > 64 );
     REQUIRE( mesh.numGlobalBlocks() < 512 );
-    const auto q = state.view();
-    const auto level = mesh.blockLevels();
+    const auto q = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                        state.view() );
+    const auto level = mesh.blockLevels<Kokkos::HostSpace>();
     Scalar check[4] = {};
     refinement_test::cells(
         mesh,

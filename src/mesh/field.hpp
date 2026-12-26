@@ -138,10 +138,23 @@ class Field
                      const std::function<void()>& interior = {},
                      const ExecutionSpace& exec = ExecutionSpace{} )
     {
-        halo( haloWidth() )
-            .exchangeWithBoundaries(
-                *_array, std::forward<AdmissiblePred>( is_admissible ),
-                std::forward<LevelBcFn>( fill_level_bc ), interior, exec );
+        fillGhosts( haloWidth(), std::forward<AdmissiblePred>( is_admissible ),
+                    std::forward<LevelBcFn>( fill_level_bc ), interior, exec );
+    }
+
+    //! Exchange a stencil of the specified radius. Physical boundaries
+    //! must cover the same layers before the next level is prolonged.
+    template <class AdmissiblePred, class LevelBcFn>
+    void fillGhosts( int width, AdmissiblePred&& is_admissible,
+                     LevelBcFn&& fill_level_bc,
+                     const std::function<void()>& interior = {},
+                     const ExecutionSpace& exec = ExecutionSpace{} )
+    {
+        if ( width == 0 )
+            return;
+        halo( width ).exchangeWithBoundaries(
+            *_array, std::forward<AdmissiblePred>( is_admissible ),
+            std::forward<LevelBcFn>( fill_level_bc ), interior, exec );
     }
 
   private:

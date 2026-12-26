@@ -67,64 +67,73 @@ inline auto cellRange( const Mesh& mesh, int axis = -1 )
 //---------------------------------------------------------------------------//
 /*!
   \brief Reflect physical ghosts after each halo level, including edges.
+  \tparam Width Stencil radius or -1 for all allocated layers.
+
   Scalar fields and tangential momentum are even, normal momentum is odd.
 */
-template <int N, class Prolongation>
+template <int Width = -1, int N, class Prolongation>
 void fillBoundary( Cells<N>& field, const Mesh& mesh, bool momentum,
                    const Prolongation& prolongation )
 {
+    static_assert( Width == -1 || Width > 0 );
     const auto v = field.view();
     const auto masks = mesh.physicalBoundaryMasks();
-    const auto levels = mesh.blockLevels();
     const auto n = mesh.blockCells();
     const int g = mesh.haloWidth();
+    const int width = Width == -1 ? g : Width;
+    const int begin = g - width;
     auto reflect = [&]( int level )
     {
-        for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+        using WallRange =
+            Kokkos::MDRangePolicy<Kokkos::Rank<4>, Kokkos::IndexType<int>>;
+        for ( int d = 0; d < 3; ++d )
         {
-            if ( levels( b ) != level )
+            const auto lower = mesh.physicalBoundaryBlocks( 2 * d, level );
+            const auto upper = mesh.physicalBoundaryBlocks( 2 * d + 1, level );
+            const int walls = lower.extent_int( 0 ) + upper.extent_int( 0 );
+            if ( !walls )
                 continue;
-            for ( int d = 0; d < 3; ++d )
-                for ( int side = 0; side < 2; ++side )
-                {
-                    if ( !masks( b, 2 * d + side ) )
-                        continue;
-                    const int wall = g + side * n[d];
-                    int a = ( d + 1 ) % 3, t = ( d + 2 ) % 3;
-                    // Defer edges adjoining a later physical direction
-                    // until that direction has a valid reflected donor.
-                    const int x0 = a > d && masks( b, 2 * a ) ? g : 0;
-                    const int x1 =
-                        n[a] + g + ( a > d && masks( b, 2 * a + 1 ) ? 0 : g );
-                    const int y0 = t > d && masks( b, 2 * t ) ? g : 0;
-                    const int y1 =
-                        n[t] + g + ( t > d && masks( b, 2 * t + 1 ) ? 0 : g );
-                    for ( int x = x0; x < x1; ++x )
-                        for ( int y = y0; y < y1; ++y )
-                            for ( int h = 0; h < g; ++h )
-                            {
-                                int p[3];
-                                p[d] = side ? wall + h : wall - 1 - h;
-                                p[a] = x;
-                                p[t] = y;
-                                int q[3] = { p[0], p[1], p[2] };
-                                q[d] = 2 * wall - 1 - p[d];
-                                for ( int m = 0; m < N; ++m )
-                                    v( b, p[0], p[1], p[2], m ) =
-                                        ( momentum && m == d + 1 ? -1 : 1 ) *
-                                        v( b, q[0], q[1], q[2], m );
-                            }
-                }
+            const int a = ( d + 1 ) % 3, t = ( d + 2 ) % 3;
+            Kokkos::parallel_for(
+                "vof_slip_wall",
+                WallRange(
+                    { 0, begin, begin, 0 },
+                    { walls, g + n[a] + width, g + n[t] + width, width } ),
+                KOKKOS_LAMBDA( int face, int x, int y, int h ) {
+                    const bool high = face >= lower.extent_int( 0 );
+                    const int b = high ? upper( face - lower.extent_int( 0 ) )
+                                       : lower( face );
+                    // Reflect edges in the last adjoining direction so its
+                    // donor has already been filled on the same stream.
+                    if ( ( a > d &&
+                           ( ( x < g && masks( b, 2 * a ) ) ||
+                             ( x >= g + n[a] && masks( b, 2 * a + 1 ) ) ) ) ||
+                         ( t > d &&
+                           ( ( y < g && masks( b, 2 * t ) ) ||
+                             ( y >= g + n[t] && masks( b, 2 * t + 1 ) ) ) ) )
+                        return;
+                    const int wall = high ? g + n[d] : g;
+                    int p[3];
+                    p[d] = high ? wall + h : wall - 1 - h;
+                    p[a] = x;
+                    p[t] = y;
+                    int q[3] = { p[0], p[1], p[2] };
+                    q[d] = 2 * wall - 1 - p[d];
+                    for ( int m = 0; m < N; ++m )
+                        v( b, p[0], p[1], p[2], m ) =
+                            ( momentum && m == d + 1 ? -1 : 1 ) *
+                            v( b, q[0], q[1], q[2], m );
+                } );
         }
     };
-    field.fillGhosts( prolongation, reflect );
+    field.fillGhosts( width, prolongation, reflect );
 }
 
 //! Admissible linear prolongation for ordinary phase and scalar exchanges.
-template <int N>
+template <int Width = -1, int N>
 void fillBoundary( Cells<N>& field, const Mesh& mesh, bool momentum = false )
 {
-    fillBoundary(
+    fillBoundary<Width>(
         field, mesh, momentum, KOKKOS_LAMBDA( const Scalar* u ) {
             return !momentum || ( u[0] >= 0 && u[0] <= 1 );
         } );

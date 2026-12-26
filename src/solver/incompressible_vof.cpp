@@ -40,6 +40,9 @@ struct ProjectionFields
         , velocity( mesh.localGrid() )
         , flux( mesh.localGrid() )
         , projection( mesh )
+        , mixed_faces(
+              Kokkos::ViewAllocateWithoutInitializing( "vof_mixed_faces" ),
+              maxSweptFaces( mesh ) + 1 )
     {
         Kokkos::deep_copy( pressure.view(), Scalar( 0 ) );
         Kokkos::deep_copy( kappa.view(), Scalar( 0 ) );
@@ -51,13 +54,15 @@ struct ProjectionFields
     Faces<1> velocity;
     Faces<4> flux;
     PressureProjection projection;
+    Kokkos::View<int*> mixed_faces;
+    CurvatureStencils stencils;
     CurvatureCounts methods{};
 
     //! The initial impulse is already in q. A remap also contributes no time.
     int project( MixtureState& state, const Mesh& mesh, const DropletInput& cfg,
                  Scalar dt, bool advancing )
     {
-        methods = computeCurvature( state, mesh, kappa, patch );
+        methods = computeCurvature( state, mesh, kappa, patch, stencils );
         PhaseProperties properties = cfg.properties;
         if ( !advancing )
             properties.sigma = 0;
@@ -67,6 +72,22 @@ struct ProjectionFields
         if ( !advancing )
             Kokkos::deep_copy( pressure.view(), Scalar( 0 ) );
         return iterations;
+    }
+};
+
+//---------------------------------------------------------------------------//
+//! Local integrals and extrema over owned cells in a single reduction.
+struct FlowMoments
+{
+    Scalar sums[10] = {};
+    Scalar maxima[4] = { 0, 0, 0, -1 };
+
+    KOKKOS_INLINE_FUNCTION void operator+=( const FlowMoments& rhs )
+    {
+        for ( int m = 0; m < 10; ++m )
+            sums[m] += rhs.sums[m];
+        for ( int m = 0; m < 4; ++m )
+            maxima[m] = Kokkos::max( maxima[m], rhs.maxima[m] );
     }
 };
 
@@ -86,46 +107,52 @@ inline Scalar writeFlowDiagnostics( std::ostream& out, const Mesh& mesh,
     const auto w = faceViews( fields.velocity );
     const auto h = mesh.blockCellSizes();
     const auto low = mesh.blockLowCorners();
-    const auto n = mesh.blockCells();
     const auto comm = mesh.globalGrid()->comm();
     const int g = mesh.haloWidth();
-    Scalar sums[10] = {}, maxima[4] = { 0, 0, 0, -1 };
-    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
-        for ( int i = g; i < g + n[0]; ++i )
-            for ( int j = g; j < g + n[1]; ++j )
-                for ( int k = g; k < g + n[2]; ++k )
-                {
-                    const Scalar c = q( b, i, j, k, 0 );
-                    const Scalar dx = h( b, 0 ), dv = dx * dx * dx;
-                    const Scalar rho = cfg.properties.density( c );
-                    Scalar div = 0, u2 = 0;
-                    sums[0] += dv * c;
-                    maxima[2] = std::max( maxima[2], c );
-                    maxima[3] = std::max( maxima[3], -c );
-                    for ( int d = 0; d < 3; ++d )
-                    {
-                        int p[3] = { i, j, k };
-                        const Scalar x = low( b, d ) + dx * ( p[d] - g + 0.5 );
-                        const Scalar u = q( b, i, j, k, d + 1 ) / rho;
-                        sums[1 + d] += dv * q( b, i, j, k, d + 1 );
-                        sums[5 + d] += dv * c * x;
-                        sums[d == 2 ? 9 : 8] += dv * c * x * x;
-                        u2 += u * u;
-                        ++p[d];
-                        div += ( w[d]( b, p[0], p[1], p[2], 0 ) -
-                                 w[d]( b, i, j, k, 0 ) ) /
-                               dx;
-                    }
-                    sums[4] += 0.5 * dv * rho * u2;
-                    maxima[0] = std::max( maxima[0], std::abs( div ) );
-                    maxima[1] = std::max( maxima[1], std::sqrt( u2 ) );
-                }
-    MPI_Allreduce( MPI_IN_PLACE, sums, 10, MPI_DOUBLE, MPI_SUM, comm );
-    MPI_Allreduce( MPI_IN_PLACE, maxima, 4, MPI_DOUBLE, MPI_MAX, comm );
+    const auto properties = cfg.properties;
+    FlowMoments moments;
+    Kokkos::parallel_reduce(
+        "vof_flow_moments", cellRange( mesh ),
+        KOKKOS_LAMBDA( int b, int i, int j, int k, FlowMoments& local ) {
+            auto& sums = local.sums;
+            auto& maxima = local.maxima;
+            const Scalar c = q( b, i, j, k, 0 );
+            const Scalar dx = h( b, 0 ), dv = dx * dx * dx;
+            const Scalar rho = properties.density( c );
+            Scalar div = 0, u2 = 0;
+            sums[0] += dv * c;
+            maxima[2] = Kokkos::max( maxima[2], c );
+            maxima[3] = Kokkos::max( maxima[3], -c );
+            for ( int d = 0; d < 3; ++d )
+            {
+                int p[3] = { i, j, k };
+                const Scalar x = low( b, d ) + dx * ( p[d] - g + 0.5 );
+                const Scalar u = q( b, i, j, k, d + 1 ) / rho;
+                sums[1 + d] += dv * q( b, i, j, k, d + 1 );
+                sums[5 + d] += dv * c * x;
+                sums[d == 2 ? 9 : 8] += dv * c * x * x;
+                u2 += u * u;
+                ++p[d];
+                div +=
+                    ( w[d]( b, p[0], p[1], p[2], 0 ) - w[d]( b, i, j, k, 0 ) ) /
+                    dx;
+            }
+            sums[4] += 0.5 * dv * rho * u2;
+            maxima[0] = Kokkos::max( maxima[0], Kokkos::abs( div ) );
+            maxima[1] = Kokkos::max( maxima[1], Kokkos::sqrt( u2 ) );
+        },
+        moments );
+    auto& sums = moments.sums;
+    auto& maxima = moments.maxima;
     auto counts = fields.methods;
-    MPI_Allreduce( MPI_IN_PLACE, counts.data(),
-                   static_cast<int>( counts.size() ), MPI_LONG_LONG_INT,
-                   MPI_SUM, comm );
+    if ( mesh.globalGrid()->commSize() > 1 )
+    {
+        MPI_Allreduce( MPI_IN_PLACE, sums, 10, MPI_DOUBLE, MPI_SUM, comm );
+        MPI_Allreduce( MPI_IN_PLACE, maxima, 4, MPI_DOUBLE, MPI_MAX, comm );
+        MPI_Allreduce( MPI_IN_PLACE, counts.data(),
+                       static_cast<int>( counts.size() ), MPI_LONG_LONG_INT,
+                       MPI_SUM, comm );
+    }
     if ( !( sums[0] > 0 ) || !std::isfinite( sums[0] + sums[4] ) )
         throw std::runtime_error( "Invalid liquid volume or kinetic energy" );
     if ( step == 0 )
@@ -173,10 +200,20 @@ IncompressibleVof::IncompressibleVof( MPI_Comm comm,
 //---------------------------------------------------------------------------//
 void IncompressibleVof::run()
 {
+    const double start = MPI_Wtime();
     const auto& cfg = _input;
     const auto comm = _comm;
     int rank;
     MPI_Comm_rank( comm, &rank );
+#ifdef KOKKOS_ENABLE_CUDA
+    int ranks;
+    MPI_Comm_size( comm, &ranks );
+    if ( ranks != 1 )
+        throw std::invalid_argument(
+            "CUDA ins_vof requires a single MPI rank" );
+#endif
+    io::PlotSeries plots( cfg.output, comm );
+    const auto& directory = cfg.output.output_dir;
     vof::Mesh mesh( comm, cfg.low, cfg.high, cfg.cells, cfg.periodic, 4,
                     cfg.level, cfg.blocks, vof::Mesh::defaultRefineDim(),
                     cfg.order );
@@ -216,8 +253,8 @@ void IncompressibleVof::run()
             cfg.restart, mesh, state, fields->pressure, fields->velocity );
         // Refresh diagnostics only. Another projection would change the
         // saved cell momenta and invalidate the pressure initial guess.
-        fields->methods =
-            vof::computeCurvature( state, mesh, fields->kappa, fields->patch );
+        fields->methods = vof::computeCurvature(
+            state, mesh, fields->kappa, fields->patch, fields->stencils );
         if ( rank == 0 )
             std::cout << "Restarting from " << cfg.restart << " at step "
                       << step << ", skipping initial impulse" << std::endl;
@@ -233,20 +270,19 @@ void IncompressibleVof::run()
     bool load_written = true;
     if ( rank == 0 )
     {
-        std::filesystem::create_directories( cfg.directory, ec );
-        if ( !ec && restarting &&
-             !std::filesystem::is_empty( cfg.directory, ec ) )
+        std::filesystem::create_directories( directory, ec );
+        if ( !ec && restarting && !std::filesystem::is_empty( directory, ec ) )
             ec = std::make_error_code( std::errc::directory_not_empty );
     }
     vof::checkpoint::requireAll( comm, !ec,
                                  "Cannot create VOF output directory " +
-                                     cfg.directory +
+                                     directory +
                                      " (restart requires an empty directory)" );
     if ( rank == 0 )
     {
         if ( !restarting && cfg.illumination.enabled )
-            load_written = load.write( cfg.directory, cfg.optical_surface );
-        history.open( cfg.directory + "/history.csv" );
+            load_written = load.write( directory, cfg.optical_surface );
+        history.open( directory + "/history.csv" );
         history << std::setprecision( 17 )
                 << "step,time,dt,blocks,iterations,liquid_volume,relative_"
                    "volume_error,"
@@ -255,12 +291,12 @@ void IncompressibleVof::run()
                    "extended,aligned\n";
         if ( cfg.fragments )
         {
-            fragments.open( cfg.directory + "/fragments.csv" );
+            fragments.open( directory + "/fragments.csv" );
             fragments << std::setprecision( 17 );
         }
         if ( cfg.geometry.enabled )
         {
-            geometry.open( cfg.directory + "/geometry.csv" );
+            geometry.open( directory + "/geometry.csv" );
             geometry << std::setprecision( 17 )
                      << "step,time,x,y,z,dx,thickness,kind,level,target";
             if ( cfg.geometry.predictive )
@@ -276,7 +312,7 @@ void IncompressibleVof::run()
         MPI_Bcast( &ok, 1, MPI_INT, 0, comm );
         if ( !ok )
             throw std::runtime_error( "Cannot write VOF diagnostics in " +
-                                      cfg.directory );
+                                      directory );
     };
     check_output();
     auto finished = [&]()
@@ -312,7 +348,8 @@ void IncompressibleVof::run()
             ( endpoint ||
               ( cfg.fragment_interval && step % cfg.fragment_interval == 0 ) );
         const bool plot_due =
-            cfg.plot_interval && ( endpoint || step % cfg.plot_interval == 0 );
+            cfg.output.plot_interval &&
+            ( endpoint || step % cfg.output.plot_interval == 0 );
         const bool geometry_due =
             cfg.geometry.enabled &&
             ( endpoint || plot_due ||
@@ -337,7 +374,7 @@ void IncompressibleVof::run()
         if ( plot_due )
             vof::writePlot( mesh, state, fields->pressure, fields->kappa,
                             fields->patch, fields->velocity, cfg.properties,
-                            cfg.directory, step, time );
+                            plots, step, time );
     };
     instant.initial_volume = vof::writeFlowDiagnostics(
         history, mesh, state, *fields, cfg, step, time, instant.dt,
@@ -363,7 +400,8 @@ void IncompressibleVof::run()
         if ( !( time + dt > time ) )
             throw std::runtime_error( "Time step underflow" );
         vof::advect( state, fields->previous, fields->flux, fields->velocity,
-                     mesh, cfg.properties, dt, step, cfg.geometry.enabled );
+                     mesh, cfg.properties, dt, step, cfg.geometry.enabled,
+                     fields->mixed_faces );
         vof::diffuse( state, fields->flux, mesh, cfg.properties, dt );
         instant.iterations = fields->project( state, mesh, cfg, dt, true );
         instant.dt = dt;
@@ -381,6 +419,10 @@ void IncompressibleVof::run()
                                    instant.initial_volume );
         output();
     }
+    plots.finish();
+    if ( rank == 0 )
+        std::cout << "VOF elapsed time including output: "
+                  << MPI_Wtime() - start << " s\n";
 }
 
 } // namespace solver

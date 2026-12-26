@@ -53,9 +53,10 @@ inline Scalar slab( Scalar x, Scalar h, Scalar center, Scalar thickness )
 template <class F>
 void cells( const Mesh& mesh, MixtureState& state, F&& visit )
 {
-    const auto q = state.view();
-    const auto low = mesh.blockLowCorners();
-    const auto h = mesh.blockCellSizes();
+    const auto q = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                        state.view() );
+    const auto low = mesh.blockLowCorners<Kokkos::HostSpace>();
+    const auto h = mesh.blockCellSizes<Kokkos::HostSpace>();
     const auto n = mesh.blockCells();
     const int g = mesh.haloWidth();
     for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
@@ -71,6 +72,7 @@ void cells( const Mesh& mesh, MixtureState& state, F&& visit )
                     visit( x, dx, q( b, i, j, k, 0 ) );
                 }
     }
+    Kokkos::deep_copy( state.view(), q );
 }
 
 //---------------------------------------------------------------------------//
@@ -78,9 +80,9 @@ void cells( const Mesh& mesh, MixtureState& state, F&& visit )
 template <class F>
 void normalSpeed( const Mesh& mesh, Faces<1>& velocity, int axis, F&& speed )
 {
-    const auto w = faceViews( velocity )[axis];
-    const auto low = mesh.blockLowCorners();
-    const auto h = mesh.blockCellSizes();
+    const auto w = Kokkos::create_mirror_view( faceViews( velocity )[axis] );
+    const auto low = mesh.blockLowCorners<Kokkos::HostSpace>();
+    const auto h = mesh.blockCellSizes<Kokkos::HostSpace>();
     const auto n = mesh.blockCells();
     const int g = mesh.haloWidth();
     for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
@@ -93,6 +95,7 @@ void normalSpeed( const Mesh& mesh, Faces<1>& velocity, int axis, F&& speed )
                         low( b, axis ) + ( p[axis] - g ) * h( b, axis );
                     w( b, i, j, k, 0 ) = speed( x );
                 }
+    Kokkos::deep_copy( faceViews( velocity )[axis], w );
 }
 
 //---------------------------------------------------------------------------//

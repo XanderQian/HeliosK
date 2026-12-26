@@ -60,7 +60,7 @@ TEST_CASE( "Liquid fragments join fine subfaces without diagonal connections",
         flags[0] = Flag::Refine;
     REQUIRE( mesh.adapt( flags, 0 ) );
     MixtureState state( "fragment state", mesh.localGrid() );
-    const auto v = state.view();
+    const auto v = Kokkos::create_mirror_view( state.view() );
     Kokkos::deep_copy( v, 0. );
     const int g = mesh.haloWidth();
     for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
@@ -86,6 +86,7 @@ TEST_CASE( "Liquid fragments join fine subfaces without diagonal connections",
             v( b, g + 1, g + 7, g + 6, 0 ) = 0.75;
         }
     }
+    Kokkos::deep_copy( state.view(), v );
     std::ostringstream output;
     writeFragments( output, state, mesh, properties, 0., 0 );
     if ( mesh.globalGrid()->commRank() != 0 )
@@ -121,7 +122,7 @@ TEST_CASE( "Liquid fragments cross periodic seams and stop at slip walls",
         Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 16, 16, 16 }, { 16, 16, 16 },
                    { periodic, false, false }, 4, 0, { 8, 8, 8 } );
         MixtureState state( "periodic fragment", mesh.localGrid() );
-        const auto v = state.view();
+        const auto v = Kokkos::create_mirror_view( state.view() );
         Kokkos::deep_copy( v, 0. );
         const int g = mesh.haloWidth();
         for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
@@ -132,6 +133,7 @@ TEST_CASE( "Liquid fragments cross periodic seams and stop at slip walls",
             const int x = block.coord[0] ? 7 : 0;
             v( b, g + x, g + 1, g + 1, 0 ) = x == 0 ? 0.5 : 1;
         }
+        Kokkos::deep_copy( state.view(), v );
         writeFragments( outputs[periodic], state, mesh, properties, 1.25, 5 );
     }
     int rank;
@@ -149,4 +151,24 @@ TEST_CASE( "Liquid fragments cross periodic seams and stop at slip walls",
             REQUIRE( fragments[0][6] ==
                      Catch::Approx( periodic ? 16 - 1. / 6 : 15.5 ) );
         }
+}
+
+//---------------------------------------------------------------------------//
+TEST_CASE( "Liquid halos do not seed fragments on dry blocks",
+           "[vof][fragments][mpi]" )
+{
+    using namespace fragment_test;
+    Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 16, 16, 16 }, { 16, 16, 16 },
+               { false, false, false }, 4, 0, { 8, 8, 8 } );
+    MixtureState state( "liquid halos", mesh.localGrid() );
+    Kokkos::deep_copy( state.view(), 1. );
+    const auto v = state.view();
+    Kokkos::parallel_for(
+        "dry_vof_blocks", heliosk::vof::cellRange( mesh ),
+        KOKKOS_LAMBDA( int b, int i, int j, int k ) {
+            v( b, i, j, k, 0 ) = 0;
+        } );
+    std::ostringstream output;
+    writeFragments( output, state, mesh, properties, 1., 1 );
+    REQUIRE( output.str().empty() );
 }

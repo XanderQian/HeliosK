@@ -24,8 +24,15 @@ template <bool Initialize>
 bool matches( const Mesh& mesh, const MixtureState& state,
               const Cells<1>& pressure, const Faces<1>& velocity )
 {
-    const auto q = state.view(), p = pressure.view();
-    const auto w = faceViews( velocity );
+    const auto q = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                        state.view() );
+    const auto p = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                        pressure.view() );
+    const auto faces = faceViews( velocity );
+    const std::array w{
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), faces[0] ),
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), faces[1] ),
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), faces[2] ) };
     const auto n = mesh.blockCells();
     const int g = mesh.haloWidth();
     bool same = true;
@@ -61,6 +68,13 @@ bool matches( const Mesh& mesh, const MixtureState& state,
                         visit( w[2]( b, i, j, k, 0 ), -id - 0.75 );
                 }
     }
+    if constexpr ( Initialize )
+    {
+        Kokkos::deep_copy( state.view(), q );
+        Kokkos::deep_copy( pressure.view(), p );
+        for ( int d = 0; d < 3; ++d )
+            Kokkos::deep_copy( faces[d], w[d] );
+    }
     return same;
 }
 
@@ -76,7 +90,7 @@ TEST_CASE( "VOF restart preserves projected fields across MPI decompositions",
         std::chrono::steady_clock::now().time_since_epoch().count();
     MPI_Bcast( &stamp, 1, MPI_LONG_LONG_INT, 0, MPI_COMM_WORLD );
     DropletInput cfg{};
-    cfg.directory = "vof_checkpoint_" + std::to_string( stamp );
+    cfg.output.output_dir = "vof_checkpoint_" + std::to_string( stamp );
     cfg.high = { 2, 2, 3 };
     cfg.cells = { 16, 16, 24 };
     cfg.blocks = { 8, 8, 12 };
@@ -96,7 +110,7 @@ TEST_CASE( "VOF restart preserves projected fields across MPI decompositions",
     Faces<1> velocity( mesh.localGrid() );
     checkpoint_test::matches<true>( mesh, state, pressure, velocity );
     if ( rank == 0 )
-        std::filesystem::create_directory( cfg.directory );
+        std::filesystem::create_directory( cfg.output.output_dir );
     cfg.restart = checkpoint::write( mesh, state, pressure, velocity, cfg,
                                      { 13, 7, 0.25, 0.012, 0.375 } );
     Mesh single( MPI_COMM_SELF, cfg.low, cfg.high, cfg.cells, cfg.periodic, 4,
@@ -151,7 +165,7 @@ TEST_CASE( "VOF restart preserves projected fields across MPI decompositions",
     if ( rank == 0 )
     {
         std::filesystem::remove( cfg.restart );
-        std::filesystem::remove( cfg.directory );
+        std::filesystem::remove( cfg.output.output_dir );
     }
 }
 

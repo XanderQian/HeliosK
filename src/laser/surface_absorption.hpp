@@ -78,28 +78,54 @@ struct LiquidFacet
 inline std::vector<LiquidFacet> liquidFacets( const vof::Mesh& mesh,
                                               vof::MixtureState& state )
 {
-    vof::fillBoundary( state, mesh, true );
+    vof::fillBoundary<1>( state, mesh, true );
     const auto q = state.view();
     const auto n = mesh.blockCells();
     const auto low = mesh.blockLowCorners();
     const auto h = mesh.blockCellSizes();
     const int g = mesh.haloWidth();
-    std::vector<LiquidFacet> cuts;
-    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
-        for ( int i = g; i < n[0] + g; ++i )
-            for ( int j = g; j < n[1] + g; ++j )
-                for ( int k = g; k < n[2] + g; ++k )
-                {
-                    if ( !vof::resolvedCut( q( b, i, j, k, 0 ) ) )
-                        continue;
-                    const Scalar dx = h( b, 0 );
-                    const vof::Vector center{
-                        low( b, 0 ) + ( i - g + 0.5 ) * dx,
-                        low( b, 1 ) + ( j - g + 0.5 ) * dx,
-                        low( b, 2 ) + ( k - g + 0.5 ) * dx };
-                    cuts.push_back(
-                        { vof::reconstruct( q, b, i, j, k ), center, dx } );
-                }
+    int count = 0;
+    Kokkos::parallel_reduce(
+        "laser_count_liquid_facets", vof::cellRange( mesh ),
+        KOKKOS_LAMBDA( int b, int i, int j, int k, int& sum ) {
+            sum += vof::resolvedCut( q( b, i, j, k, 0 ) );
+        },
+        count );
+    if ( count == 0 )
+        return {};
+
+    // Transfer only the resolved interface to the host ray tracer. The
+    // scan preserves the original block and cell order across backends.
+    Kokkos::View<LiquidFacet*> facets(
+        Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                            "laser_liquid_facets" ),
+        count );
+    const int cells = n[0] * n[1] * n[2];
+    Kokkos::parallel_scan(
+        "laser_liquid_facets", mesh.numLocalBlocks() * cells,
+        KOKKOS_LAMBDA( int index, int& offset, bool final_pass ) {
+            const int b = index / cells;
+            const int i = g + index % cells / ( n[1] * n[2] );
+            const int j = g + index / n[2] % n[1];
+            const int k = g + index % n[2];
+            if ( !vof::resolvedCut( q( b, i, j, k, 0 ) ) )
+                return;
+            if ( final_pass )
+            {
+                const Scalar dx = h( b, 0 );
+                const vof::Vector center{ low( b, 0 ) + ( i - g + 0.5 ) * dx,
+                                          low( b, 1 ) + ( j - g + 0.5 ) * dx,
+                                          low( b, 2 ) + ( k - g + 0.5 ) * dx };
+                facets( offset ) = { vof::reconstruct( q, b, i, j, k ), center,
+                                     dx };
+            }
+            ++offset;
+        } );
+    std::vector<LiquidFacet> cuts( count );
+    Kokkos::deep_copy(
+        Kokkos::View<LiquidFacet*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
+            cuts.data(), cuts.size() ),
+        facets );
     return cuts;
 }
 

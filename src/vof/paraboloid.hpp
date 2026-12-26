@@ -110,6 +110,55 @@ KOKKOS_INLINE_FUNCTION Facet facetMoments( const Plane& plane, const Vector& t,
 
 //---------------------------------------------------------------------------//
 /*!
+  \brief One reconstructed facet shared by overlapping paraboloid stencils.
+
+  Store its central moments in the two coordinates transverse to the
+  largest normal component. The plane equation fixes the third coordinate.
+  Transform the moments into each fit's own tangent frame on demand.
+*/
+struct CellFacet
+{
+    Vector gradient;
+    Plane plane;
+    Facet moments;
+    int axis;
+
+    KOKKOS_INLINE_FUNCTION Facet project( const Vector& t,
+                                          const Vector& s ) const
+    {
+        if ( moments.area == 0 )
+            return {};
+        const int u = ( axis + 1 ) % 3, v = ( axis + 2 ) % 3;
+        const auto& n = plane.normal;
+        const Scalar a = n[u] / n[axis], b = n[v] / n[axis];
+        const Scalar x = t[u] - t[axis] * a, y = t[v] - t[axis] * b;
+        const Scalar r = s[u] - s[axis] * a, w = s[v] - s[axis] * b;
+        const Scalar xx = moments.xx, xy = moments.xy, yy = moments.yy;
+        return { moments.area, moments.centroid,
+                 x * x * xx + 2 * x * y * xy + y * y * yy,
+                 x * r * xx + ( x * w + y * r ) * xy + y * w * yy,
+                 r * r * xx + 2 * r * w * xy + w * w * yy };
+    }
+};
+
+template <class View>
+KOKKOS_INLINE_FUNCTION CellFacet reconstructFacet( const View& q, int b, int i,
+                                                   int j, int k )
+{
+    const Plane plane = reconstruct( q, b, i, j, k );
+    int axis = 0;
+    for ( int d = 1; d < 3; ++d )
+        if ( Kokkos::fabs( plane.normal[d] ) >
+             Kokkos::fabs( plane.normal[axis] ) )
+            axis = d;
+    Vector u{}, v{};
+    u[( axis + 1 ) % 3] = v[( axis + 2 ) % 3] = 1;
+    return { youngs( q, b, i, j, k ), plane, facetMoments( plane, u, v ),
+             axis };
+}
+
+//---------------------------------------------------------------------------//
+/*!
   \brief Fit z = a + b x + c y + d x^2 + e xy + f y^2 in cell units.
 
   Each row constrains the mean height over a projected facet. Its second
@@ -213,10 +262,10 @@ class Paraboloid
   The two-cell patch plus one reconstruction layer uses three halo layers.
   Orientation and chord tests keep opposite and offset sheets out of the fit.
 */
-template <class View>
+template <class View, class Facets>
 KOKKOS_INLINE_FUNCTION bool fitParaboloid( const View& v, int b, int i, int j,
                                            int k, const Vector& normal,
-                                           Scalar& kappa )
+                                           Scalar& kappa, const Facets& facet )
 {
     const Vector n = unitNormal( normal );
     const Scalar fraction = v( b, i, j, k, 0 );
@@ -233,9 +282,9 @@ KOKKOS_INLINE_FUNCTION bool fitParaboloid( const View& v, int b, int i, int j,
     t = unitNormal( t );
     const Vector s = math::cross( n, t );
 
-    const Plane parent = reconstruct( v, b, i, j, k );
-    const Facet center = facetMoments( parent, t, s );
-    const Scalar cosine = math::dot( parent.normal, n );
+    const auto& parent = facet( b, i, j, k );
+    const Facet center = parent.project( t, s );
+    const Scalar cosine = math::dot( parent.plane.normal, n );
     if ( center.area == 0 || cosine < 0.5 )
         return false;
     Paraboloid fit;
@@ -247,14 +296,13 @@ KOKKOS_INLINE_FUNCTION bool fitParaboloid( const View& v, int b, int i, int j,
                 const Scalar c = v( b, i + x, j + y, k + z, 0 );
                 if ( ( x == 0 && y == 0 && z == 0 ) || c <= 0 || c >= 1 )
                     continue;
-                if ( math::dot( youngs( v, b, i + x, j + y, k + z ), n ) <=
-                     1.e-12 )
+                const auto& neighbour = facet( b, i + x, j + y, k + z );
+                if ( math::dot( neighbour.gradient, n ) <= 1.e-12 )
                     continue;
-                const auto plane = reconstruct( v, b, i + x, j + y, k + z );
-                const Scalar alignment = math::dot( plane.normal, n );
+                const Scalar alignment = math::dot( neighbour.plane.normal, n );
                 if ( alignment < 0.5 )
                     continue;
-                const Facet cut = facetMoments( plane, t, s );
+                const Facet cut = neighbour.project( t, s );
                 if ( cut.area == 0 )
                     continue;
                 const Vector delta{ x + cut.centroid[0] - center.centroid[0],
@@ -265,7 +313,8 @@ KOKKOS_INLINE_FUNCTION bool fitParaboloid( const View& v, int b, int i, int j,
                 // A chord on a smooth surface is nearly orthogonal to
                 // the average of the normals at its two ends.
                 if ( radius2 >= 6.25 ||
-                     Kokkos::fabs( height + math::dot( delta, plane.normal ) ) >
+                     Kokkos::fabs(
+                         height + math::dot( delta, neighbour.plane.normal ) ) >
                          0.8 )
                     continue;
                 const Scalar taper = 1 - radius2 / 6.25;
@@ -273,6 +322,17 @@ KOKKOS_INLINE_FUNCTION bool fitParaboloid( const View& v, int b, int i, int j,
                               height, cut.area * alignment * taper * taper );
             }
     return fit.curvature( kappa );
+}
+
+//! Pointwise evaluation for a single query without shared facets.
+template <class View>
+KOKKOS_INLINE_FUNCTION bool fitParaboloid( const View& v, int b, int i, int j,
+                                           int k, const Vector& normal,
+                                           Scalar& kappa )
+{
+    return fitParaboloid( v, b, i, j, k, normal, kappa,
+                          [&]( int block, int x, int y, int z )
+                          { return reconstructFacet( v, block, x, y, z ); } );
 }
 
 } // namespace plic

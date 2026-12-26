@@ -30,6 +30,14 @@ namespace vof
 {
 
 //---------------------------------------------------------------------------//
+//! Owned liquid cell contributing to a connected fragment.
+struct FragmentCell
+{
+    int block, cell;
+    Scalar fraction, momentum[3];
+};
+
+//---------------------------------------------------------------------------//
 /*!
   \brief Write volume-ordered connected liquid fragments at one output time.
 
@@ -64,38 +72,79 @@ inline void writeFragments( std::ostream& output, const MixtureState& state,
     const Index stride{ n[1] * n[2], n[2], 1 };
     const auto coordinates = [&]( int cell )
     { return Index{ cell / stride[0], cell / n[2] % n[1], cell % n[2] }; };
-    const auto v = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
-                                                        state.view() );
+    // Compact occupied cells in block and lexicographic cell order. This
+    // preserves flood-fill order without copying dry cells or any halos.
+    const auto q = state.view();
+    std::size_t occupied = 0;
+    Kokkos::parallel_reduce(
+        "vof_count_fragment_cells", cellRange( mesh ),
+        KOKKOS_LAMBDA( int b, int i, int j, int k, std::size_t& total ) {
+            total += q( b, i, j, k, 0 ) >= 0.5;
+        },
+        occupied );
+    Kokkos::View<FragmentCell*> liquid(
+        Kokkos::view_alloc( Kokkos::WithoutInitializing, "vof_fragment_cells" ),
+        occupied );
+    if ( occupied )
+    {
+        const std::size_t cells =
+            static_cast<std::size_t>( mesh.numLocalBlocks() ) * count;
+        Kokkos::parallel_scan(
+            "vof_fragment_cells", cells,
+            KOKKOS_LAMBDA( std::size_t index, std::size_t& offset,
+                           bool final_pass ) {
+                const int b = index / count, cell = index % count;
+                const int i = g + cell / stride[0], j = g + cell / n[2] % n[1],
+                          k = g + cell % n[2];
+                const Scalar c = q( b, i, j, k, 0 );
+                if ( !( c >= 0.5 ) )
+                    return;
+                if ( final_pass )
+                {
+                    auto& entry = liquid( offset );
+                    entry.block = b;
+                    entry.cell = cell;
+                    entry.fraction = c;
+                    for ( int d = 0; d < 3; ++d )
+                        entry.momentum[d] = q( b, i, j, k, d + 1 );
+                }
+                ++offset;
+            } );
+    }
+    const auto wet =
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), liquid );
     std::vector<Portion> portions;
     std::vector<BoundaryCell> faces;
-    std::vector<unsigned char> unvisited( count );
-    std::vector<int> connected;
-    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+    std::vector<const FragmentCell*> unvisited( count );
+    std::vector<const FragmentCell*> connected;
+    for ( std::size_t begin = 0, end = 0; begin < occupied; begin = end )
     {
+        const int b = wet( begin ).block;
+        while ( end < occupied && wet( end ).block == b )
+        {
+            const auto& entry = wet( end++ );
+            unvisited[entry.cell] = &entry;
+        }
         const auto& block = grid->localLeaf( b );
         const auto low = grid->blockLowCorner( block );
         std::array<Scalar, 3> dx;
         for ( int d = 0; d < 3; ++d )
             dx[d] = grid->cellSize( block.level, d );
-        for ( int cell = 0; cell < count; ++cell )
+        for ( auto s = begin; s < end; ++s )
         {
-            const auto p = coordinates( cell );
-            unvisited[cell] = v( b, g + p[0], g + p[1], g + p[2], 0 ) >= 0.5;
-        }
-        for ( int seed = 0; seed < count; ++seed )
-        {
+            const int seed = wet( s ).cell;
             if ( !unvisited[seed] )
                 continue;
             const int label = static_cast<int>( portions.size() );
             Portion part;
             connected.clear();
-            connected.push_back( seed );
-            unvisited[seed] = 0;
+            connected.push_back( std::exchange( unvisited[seed], nullptr ) );
             for ( std::size_t i = 0; i < connected.size(); ++i )
             {
-                const int cell = connected[i];
+                const auto& entry = *connected[i];
+                const int cell = entry.cell;
                 const auto p = coordinates( cell );
-                const Scalar c = v( b, g + p[0], g + p[1], g + p[2], 0 );
+                const Scalar c = entry.fraction;
                 const Scalar volume = c * dx[0] * dx[1] * dx[2];
                 const Scalar rho = properties.density( c );
                 ++part.cells;
@@ -105,9 +154,7 @@ inline void writeFragments( std::ostream& output, const MixtureState& state,
                 {
                     part.position[d] +=
                         volume * ( low[d] + ( p[d] + 0.5 ) * dx[d] );
-                    part.velocity[d] +=
-                        volume * v( b, g + p[0], g + p[1], g + p[2], d + 1 ) /
-                        rho;
+                    part.velocity[d] += volume * entry.momentum[d] / rho;
                     for ( int side : { -1, 1 } )
                     {
                         if ( p[d] + side < 0 || p[d] + side >= n[d] )
@@ -117,10 +164,8 @@ inline void writeFragments( std::ostream& output, const MixtureState& state,
                         }
                         const int other = cell + side * stride[d];
                         if ( unvisited[other] )
-                        {
-                            unvisited[other] = 0;
-                            connected.push_back( other );
-                        }
+                            connected.push_back(
+                                std::exchange( unvisited[other], nullptr ) );
                     }
                 }
                 if ( boundary )
@@ -131,12 +176,14 @@ inline void writeFragments( std::ostream& output, const MixtureState& state,
         }
     }
 
-    // Offsets follow rank and Morton order, independent of rank partitions.
+    // Offsets follow rank and block order, independent of rank partitions.
     const int rank = grid->commRank();
     const int size = grid->commSize();
     auto collect = [&]<class Record>( std::vector<Record>& records )
     {
         static_assert( std::is_trivially_copyable_v<Record> );
+        if ( size == 1 )
+            return 0;
         const auto local = static_cast<unsigned long long>( records.size() );
         std::vector<unsigned long long> sizes( size );
         MPI_Allgather( &local, 1, MPI_UNSIGNED_LONG_LONG, sizes.data(), 1,

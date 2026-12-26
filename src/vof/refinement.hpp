@@ -73,22 +73,23 @@ inline void refineInitial( Mesh& mesh, const InitialCondition& initial,
     const Scalar band = padding * mesh.cellSize( level, 0 );
     for ( int pass = 0; pass < level; ++pass )
     {
-        const auto low = mesh.blockLowCorners();
-        const auto h = mesh.blockCellSizes();
+        const auto& grid = *mesh.globalGrid();
         std::vector<Flag> flags( mesh.numLocalBlocks(), Flag::Keep );
         for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
         {
+            const auto& block = grid.localLeaf( b );
+            const auto low = grid.blockLowCorner( block );
             Scalar distance2 = 0;
             for ( int d = 0; d < 3; ++d )
             {
                 if ( d == 0 && initial.waves > 0 )
                     continue;
-                const Scalar half = 0.5 * n[d] * h( b, d );
-                Scalar delta =
-                    std::abs( low( b, d ) + half - initial.center[d] );
-                if ( mesh.globalGrid()->periodic()[d] )
+                const Scalar half =
+                    0.5 * n[d] * grid.cellSize( block.level, d );
+                Scalar delta = std::abs( low[d] + half - initial.center[d] );
+                if ( grid.isPeriodic( d ) )
                     delta = std::min( delta,
-                                      mesh.globalMesh()->extent( d ) - delta );
+                                      grid.globalMesh().extent( d ) - delta );
                 const Scalar distance =
                     std::max( 0., delta - half - band -
                                       ( d == 0 ? 0.5 * initial.length : 0 ) );
@@ -251,14 +252,19 @@ class RefinementTargets
     std::vector<Cabana::Grid::RefineFlag> flags() const
     {
         using Flag = Cabana::Grid::RefineFlag;
-        const auto& offsets = _grid->rankOffsets();
-        std::vector<int> counts( _grid->commSize() );
-        for ( int r = 0; r < _grid->commSize(); ++r )
-            counts[r] = offsets[r + 1] - offsets[r];
         const int n = _grid->numLocalLeaves();
-        std::vector<signed char> target( n );
-        MPI_Reduce_scatter( _target.data(), target.data(), counts.data(),
-                            MPI_SIGNED_CHAR, MPI_MAX, _grid->comm() );
+        std::vector<signed char> local;
+        if ( _grid->commSize() > 1 )
+        {
+            const auto& offsets = _grid->rankOffsets();
+            std::vector<int> counts( _grid->commSize() );
+            for ( int r = 0; r < _grid->commSize(); ++r )
+                counts[r] = offsets[r + 1] - offsets[r];
+            local.resize( n );
+            MPI_Reduce_scatter( _target.data(), local.data(), counts.data(),
+                                MPI_SIGNED_CHAR, MPI_MAX, _grid->comm() );
+        }
+        const auto& target = _grid->commSize() == 1 ? _target : local;
         std::vector<Flag> result( n, Flag::Derefine );
         for ( int b = 0; b < n; ++b )
         {
@@ -286,45 +292,49 @@ interfaceFlags( const Mesh& mesh, MixtureState& state, int padding,
                 const Faces<1>* velocity = nullptr, Scalar horizon = 0,
                 std::vector<SheetSection>* forecasts = nullptr )
 {
-    fillBoundary( state, mesh, true );
+    fillBoundary<1>( state, mesh, true );
     const auto q = state.view();
-    const auto low = mesh.blockLowCorners();
-    const auto h = mesh.blockCellSizes();
     const auto n = mesh.blockCells();
     const int g = mesh.haloWidth();
     const int base =
         geometry.enabled ? geometry.interface_level : mesh.maxLevel();
     const Scalar band = padding * mesh.cellSize( base, 0 );
+    // Distances from opposite block faces give a zero identity for both
+    // maxima. Only interface cells contribute, including face-aligned jumps.
+    Kokkos::View<int* [6]> bounds( "vof_interface_bounds",
+                                   mesh.numLocalBlocks() );
+    Kokkos::parallel_for(
+        "vof_interface_bounds", cellRange( mesh ),
+        KOKKOS_LAMBDA( int b, int i, int j, int k ) {
+            const Scalar c = q( b, i, j, k, 0 );
+            if ( ( c == 0 || c == 1 ) && q( b, i + 1, j, k, 0 ) == c &&
+                 q( b, i, j + 1, k, 0 ) == c && q( b, i, j, k + 1, 0 ) == c )
+                return;
+            const int p[3] = { i - g, j - g, k - g };
+            for ( int d = 0; d < 3; ++d )
+            {
+                Kokkos::atomic_max( &bounds( b, 2 * d ), n[d] - p[d] );
+                Kokkos::atomic_max( &bounds( b, 2 * d + 1 ), p[d] + 1 );
+            }
+        } );
+    const auto boxes =
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), bounds );
+    const auto& grid = *mesh.globalGrid();
     RefinementTargets targets( mesh );
     for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
     {
-        int lo[3] = { n[0], n[1], n[2] }, hi[3] = { 0, 0, 0 };
-        for ( int i = g; i < g + n[0]; ++i )
-            for ( int j = g; j < g + n[1]; ++j )
-                for ( int k = g; k < g + n[2]; ++k )
-                {
-                    const Scalar c = q( b, i, j, k, 0 );
-                    if ( ( c == 0 || c == 1 ) && q( b, i + 1, j, k, 0 ) == c &&
-                         q( b, i, j + 1, k, 0 ) == c &&
-                         q( b, i, j, k + 1, 0 ) == c )
-                        continue;
-                    const int p[3] = { i - g, j - g, k - g };
-                    for ( int d = 0; d < 3; ++d )
-                    {
-                        lo[d] = std::min( lo[d], p[d] );
-                        hi[d] = std::max( hi[d], p[d] + 1 );
-                    }
-                }
-        if ( lo[0] < hi[0] )
+        if ( !boxes( b, 0 ) )
+            continue;
+        const auto& block = grid.localLeaf( b );
+        const auto low = grid.blockLowCorner( block );
+        std::array<Scalar, 3> lower, upper;
+        for ( int d = 0; d < 3; ++d )
         {
-            std::array<Scalar, 3> lower, upper;
-            for ( int d = 0; d < 3; ++d )
-            {
-                lower[d] = low( b, d ) + h( b, d ) * lo[d] - band;
-                upper[d] = low( b, d ) + h( b, d ) * hi[d] + band;
-            }
-            targets.mark( lower, upper, base );
+            const Scalar h = grid.cellSize( block.level, d );
+            lower[d] = low[d] + h * ( n[d] - boxes( b, 2 * d ) ) - band;
+            upper[d] = low[d] + h * boxes( b, 2 * d + 1 ) + band;
         }
+        targets.mark( lower, upper, base );
     }
     // Keep the interface floor even for weak or ambiguous signatures.
     // Extra levels follow the local thickness, including the layer interior.

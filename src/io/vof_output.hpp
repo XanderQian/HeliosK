@@ -103,7 +103,6 @@ struct TwoPhaseOutput
                 out( i - g, j - g, k - g, 7, b ) = div;
                 out( i - g, j - g, k - g, 8, b ) = patch( b, i, j, k, 2 );
             } );
-        Kokkos::fence();
         return out;
     }
 };
@@ -112,14 +111,14 @@ struct TwoPhaseOutput
 inline void writePlot( const Mesh& mesh, const MixtureState& state,
                        const Cells<1>& pressure, const Cells<1>& curvature,
                        const Cells<3>& patch, const Faces<1>& velocity,
-                       const PhaseProperties& properties,
-                       const std::string& directory, int step, Scalar time )
+                       const PhaseProperties& properties, io::PlotSeries& plots,
+                       int step, Scalar time )
 {
-    io::SiloConfig config;
-    config.output_dir = directory;
-    io::writeSiloPlotfile<TwoPhaseOutput>(
-        mesh, state, { mesh, pressure, curvature, patch, velocity, properties },
-        step, time, config );
+    io::samplePlotFrame<TwoPhaseOutput>(
+        plots.nextFrame(), mesh, state,
+        { mesh, pressure, curvature, patch, velocity, properties }, step,
+        time );
+    plots.publish();
 }
 
 } // namespace vof
