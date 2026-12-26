@@ -144,11 +144,11 @@ struct StabilityLimit
                                       typename Field::FieldMemory>;
 
     template <class Field, class Mesh, class Maximum>
-    static void maxRate( const Field& state, const Mesh& mesh,
-                         const Params& params, Scalar cfl,
-                         const CutCells<Field>* cut_mesh, Scalar mix_threshold,
-                         const typename Field::ExecutionSpace& exec,
-                         const Maximum& maximum )
+    static void
+    maxRate( const Field& state, const Mesh& mesh, const Params& params,
+             Scalar cfl, const CutCells<Field>* cut_mesh, Scalar mix_threshold,
+             const typename Field::ExecutionSpace& exec, const Maximum& maximum,
+             const Scalar* device_cfl = nullptr )
     {
         constexpr std::size_t NSD = Field::num_space_dim;
         using Space = typename Field::FieldMemory;
@@ -185,7 +185,7 @@ struct StabilityLimit
             for ( std::size_t d = 0; d < NSD; ++d )
                 metric[d] = inv_dx( b, d );
             const Scalar wave = HyperbolicCFL<M, SoundSpeed>::inverseDt(
-                p, metric, params, cfl );
+                p, metric, params, device_cfl ? *device_cfl : cfl );
             peak = Kokkos::isfinite( wave ) ? Kokkos::max( peak, wave )
                                             : Kokkos::infinity_v<Scalar>;
             const Scalar area =

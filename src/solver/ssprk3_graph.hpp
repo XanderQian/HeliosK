@@ -16,6 +16,9 @@
 #include <cuda_runtime.h>
 
 #include "hydro/positivity.hpp"
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+#include "multiphase/ghost_fluid.hpp"
+#endif
 #include "solver/compressible_flow.hpp"
 #include "time_integrator/cfl.hpp"
 #include "time_integrator/time_step.hpp"
@@ -30,12 +33,18 @@ struct SSPRK3Step
 {
     Scalar time, stop, cfl, dt;
     int rejected;
-    static constexpr int accepted = 5;
+    static constexpr int material = 5;
+    static constexpr int accepted = 6;
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+    int phase_error = 0;
+    int phase_stage = 0;
+    bool reinitialize = false;
+#endif
 };
 
 //! Decide in the parent graph after all blocks finish the previous stage.
 static __global__ void admitStage( SSPRK3Step* step, const Scalar* peak,
-                                   cudaGraphConditionalHandle admit )
+                                   int stage, cudaGraphConditionalHandle admit )
 {
     if ( peak )
     {
@@ -48,8 +57,15 @@ static __global__ void admitStage( SSPRK3Step* step, const Scalar* peak,
             return;
         step->dt = dt;
     }
-    cudaGraphSetConditional( admit, step->dt > 0 && step->rejected ==
-                                                        SSPRK3Step::accepted );
+    bool allowed = step->dt > 0 && step->rejected == SSPRK3Step::accepted;
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+    // Stage 4 is the optional signed-distance sweep after SSPRK3.
+    allowed =
+        allowed && !step->phase_error && ( stage != 4 || step->reinitialize );
+    if ( allowed )
+        step->phase_stage = stage;
+#endif
+    cudaGraphSetConditional( admit, allowed );
 }
 
 //! Each stage is conditional on acceptance of the preceding trial. Only
@@ -95,6 +111,11 @@ class SSPRK3Graph
                     Scalar stop )
     {
         _host() = { flow.time(), stop, cfl, 0, Step::accepted };
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+        const int interval = flow.params().reinitialization_interval;
+        _host().reinitialize =
+            interval > 0 && ( flow.stepCount() + 1 ) % interval == 0;
+#endif
         if ( !_graph )
             capture( flow, stage, rhs, rate, cfl );
 
@@ -105,6 +126,25 @@ class SSPRK3Graph
         if ( step.dt <= 0 )
             throw std::runtime_error(
                 "invalid or unresolvable hydrodynamic time step" );
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+        if ( step.phase_error & multiphase::sharp::invalid_extension )
+            throw hydro::InadmissibleStep(
+                "sharp_interface: invalid material extension or vacuum Riemann "
+                "problem" );
+        if ( step.phase_error & multiphase::sharp::invalid_material )
+        {
+            const bool intermediate =
+                step.phase_stage == 2 || step.phase_stage == 3;
+            flow.validateState( intermediate ? stage : flow.state(),
+                                "material state", step.phase_stage );
+            throw hydro::InadmissibleStep( "inadmissible ghost-fluid state" );
+        }
+#endif
+        if ( step.rejected == Step::material )
+        {
+            flow.validateState( stage, "material state", 2 );
+            throw hydro::InadmissibleStep( "inadmissible second SSPRK3 state" );
+        }
         if ( step.rejected != Step::accepted )
         {
             // The failed trial remains in the destination field. Use the
@@ -127,12 +167,13 @@ class SSPRK3Graph
     }
 
     //! The capture stream is dedicated to this mesh's CFL scratch storage.
-    void maxRate( const CompressibleFlow& flow, Scalar cfl )
+    void maxRate( const CompressibleFlow& flow, Scalar cfl,
+                  const Scalar* device_cfl = nullptr )
     {
         time_integrator::StabilityLimit<ModelType, SoundSpeedType>::maxRate(
             flow.state(), flow.mesh(), flow.params(), cfl, flow.cutCellMesh(),
             flow.ibmConfig().mix_threshold, _capture,
-            Kokkos::Max<Scalar, MemorySpace>( _peak ) );
+            Kokkos::Max<Scalar, MemorySpace>( _peak ), device_cfl );
     }
 
   public:
@@ -190,6 +231,13 @@ class SSPRK3Graph
                     for ( int m = 0; m < ModelType::ncons(); ++m )
                         q[m] = Combination::combine(
                             mesh::component( initial, b, i, j, k, m ), q[m] );
+                    // Allaire uses the combined state directly at the next
+                    // stage. GFM checks both phases after ghost extension.
+                    if constexpr ( Stage == 2 &&
+                                   model::ConservativeLevelSet<ModelType> )
+                        if ( !hydro::isAdmissibleState<ModelType>( q, params ) )
+                            Kokkos::atomic_min( &step().rejected,
+                                                Step::material );
                     if constexpr ( Stage == 3 )
                         if ( fluid &&
                              !hydro::isAdmissibleState<ModelType>( q, params ) )
@@ -231,11 +279,46 @@ class SSPRK3Graph
         return last;
     }
 
+    //! The previous node must finish on every block before testing the
+    //! stage status. A rejected step cannot launch later stencil kernels.
+    cudaGraph_t admitStageBody( cudaGraph_t graph, cudaGraphNode_t& last,
+                                int stage, Scalar* peak = nullptr )
+    {
+        cudaGraphConditionalHandle admit;
+        check( cudaGraphConditionalHandleCreate( &admit, graph, 0,
+                                                 cudaGraphCondAssignDefault ) );
+        auto* step = _device.data();
+
+        void* args[] = { &step, &peak, &stage, &admit };
+        cudaKernelNodeParams test{};
+        test.func = reinterpret_cast<void*>( admitStage );
+        test.gridDim = test.blockDim = dim3( 1 );
+        test.kernelParams = args;
+        cudaGraphNode_t decision;
+        check( cudaGraphAddKernelNode( &decision, graph, &last, 1, &test ) );
+        cudaGraphNodeParams gate{};
+        gate.type = cudaGraphNodeTypeConditional;
+        gate.conditional.type = cudaGraphCondTypeIf;
+        gate.conditional.handle = admit;
+        gate.conditional.size = 1;
+        check( cudaGraphAddNode( &last, graph, &decision, 1, &gate ) );
+        return gate.conditional.phGraph_out[0];
+    }
+
     void capture( CompressibleFlow& flow, ConservedField& stage,
                   ConservedField& rhs, const SpatialRate& rate, Scalar cfl )
     {
         // Reserve reduction storage outside capture, on this same stream.
         maxRate( flow, cfl );
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+        // A normal step need not run the distance kernels. Their first
+        // launch may initialize Kokkos device symbols, which CUDA forbids
+        // during capture. Warm them on the two disposable stage fields.
+        if ( flow.params().reinitialization_interval > 0 &&
+             flow.params().reinitialization_steps > 0 )
+            multiphase::sharp::advanceDistance( stage, rhs, flow.mesh(),
+                                                flow.params(), 0, _capture );
+#endif
         _capture.fence();
         cudaGraph_t graph = nullptr;
         check( cudaGraphCreate( &graph, 0 ) );
@@ -248,45 +331,65 @@ class SSPRK3Graph
                                         _device.data(), _host.data(),
                                         sizeof( Step ), cudaMemcpyHostToDevice,
                                         _capture.cuda_stream() ) );
-                                    maxRate( flow, cfl );
+                                    maxRate( flow, cfl, &_device.data()->cfl );
                                 } );
             const auto dt = TimeStep::fromDevice( &_device.data()->dt );
-            for ( int s = 0; s < 3; ++s )
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+            const auto extend = [&]( ConservedField& field )
             {
-                cudaGraphConditionalHandle admit;
-                check( cudaGraphConditionalHandleCreate(
-                    &admit, graph, 0, cudaGraphCondAssignDefault ) );
-                auto* step = _device.data();
-                auto* peak = s == 0 ? _peak.data() : nullptr;
-                void* args[] = { &step, &peak, &admit };
-                cudaKernelNodeParams test{};
-                test.func = reinterpret_cast<void*>( admitStage );
-                test.gridDim = test.blockDim = dim3( 1 );
-                test.kernelParams = args;
-                cudaGraphNode_t decision;
-                check( cudaGraphAddKernelNode( &decision, graph, &last, 1,
-                                               &test ) );
-                cudaGraphNodeParams gate{};
-                gate.type = cudaGraphNodeTypeConditional;
-                gate.conditional.type = cudaGraphCondTypeIf;
-                gate.conditional.handle = admit;
-                gate.conditional.size = 1;
-                cudaGraphNode_t node;
-                check( cudaGraphAddNode( &node, graph, &decision, 1, &gate ) );
-                last = node;
-                record( gate.conditional.phGraph_out[0],
+                flow.exchangeGhosts( field, {}, _capture );
+                multiphase::sharp::extendPhaseStates(
+                    field, flow.mesh(), flow.params(), _capture,
+                    &_device.data()->phase_error );
+            };
+#endif
+            for ( int s = 1; s <= 3; ++s )
+            {
+                auto& current = s == 1 ? flow.state() : stage;
+                auto* peak = s == 1 ? _peak.data() : nullptr;
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+                // Extension changes the ghost phase and geometric fraction.
+                // Reject it before either can reach the Riemann stencils.
+                record( admitStageBody( graph, last, s, peak ),
+                        [&] { extend( current ); } );
+                peak = nullptr;
+#endif
+                record( admitStageBody( graph, last, s, peak ),
                         [&]
                         {
-                            rate( s == 0 ? flow.state() : stage, rhs, dt,
-                                  _capture );
-                            if ( s == 0 )
+#ifdef HELIOSK_MODEL_TWO_PHASE
+                            // The initial state and every preceding update have
+                            // already passed the owned-cell admissibility test.
+                            flow.exchangeGhosts( current, {}, _capture );
+#endif
+                            rate( current, rhs, dt, _capture );
+                            if ( s == 1 )
                                 update<1>( flow, stage, rhs );
-                            else if ( s == 1 )
+                            else if ( s == 2 )
                                 update<2>( flow, stage, rhs );
                             else
                                 update<3>( flow, stage, rhs );
                         } );
             }
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+            if ( flow.params().reinitialization_interval > 0 )
+            {
+                // Only visit the iteration gates on reinitialization steps.
+                const auto distance = admitStageBody( graph, last, 4 );
+                auto sweep =
+                    record( distance, [&] { extend( flow.state() ); } );
+                for ( int it = 0; it < flow.params().reinitialization_steps;
+                      ++it )
+                    record( admitStageBody( distance, sweep, 4 ),
+                            [&]
+                            {
+                                multiphase::sharp::advanceDistance(
+                                    flow.state(), stage, flow.mesh(),
+                                    flow.params(), it, _capture );
+                                extend( flow.state() );
+                            } );
+            }
+#endif
             cudaGraphNode_t result;
             check( cudaGraphAddMemcpyNode1D(
                 &result, graph, &last, 1, _host.data(), _device.data(),

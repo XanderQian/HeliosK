@@ -19,6 +19,7 @@
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
 #include "multiphase/ghost_fluid.hpp"
 #endif
+#include "time_integrator/time_step.hpp"
 
 namespace heliosk
 {
@@ -88,8 +89,8 @@ void computeFluxBalance(
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
     if constexpr ( model::SharpInterface<ModelType> )
     {
-        multiphase::sharp::computeRhs( rhs, state, face_flux, mesh, params,
-                                       dt );
+        multiphase::sharp::computeRhs( rhs, state, face_flux, mesh, params, dt,
+                                       exec );
     }
     else
     {
@@ -99,14 +100,14 @@ void computeFluxBalance(
             static_assert( NumExtra == 3 );
             multiphase::computeLevelSetFlux<0, ReconstructorType>(
                 state, face_flux.template flux<0>(), mesh, params,
-                face_flux.limitCounts() );
+                face_flux.limitCounts(), exec );
             multiphase::computeLevelSetFlux<1, ReconstructorType>(
                 state, face_flux.template flux<1>(), mesh, params,
-                face_flux.limitCounts() );
+                face_flux.limitCounts(), exec );
             if constexpr ( NSD == 3 )
                 multiphase::computeLevelSetFlux<2, ReconstructorType>(
                     state, face_flux.template flux<2>(), mesh, params,
-                    face_flux.limitCounts() );
+                    face_flux.limitCounts(), exec );
         }
         else if ( remaining == FaceRegion::All )
             computeFaceFluxes<ModelType, ReconstructorType, RiemannType>(
@@ -115,8 +116,9 @@ void computeFluxBalance(
             computeEulerFlux<ModelType, ReconstructorType, RiemannType>(
                 face_flux, state, params, remaining, exec );
 
-        // Overlapped interior faces were computed before transverse velocity
-        // gradients were available. Finish them together with boundary faces.
+        // The mixture limiter uses the stage dt to limit the contact velocity
+        // and regularized flux together, before coarse-fine restriction.
+        // Overlapped Euler faces also need a separate pass after halo exchange.
         if ( model::ConservativeLevelSet<ModelType> ||
              remaining != FaceRegion::All )
         {
@@ -155,7 +157,7 @@ void computeFluxBalance(
                               divergence );
         if constexpr ( model::ConservativeLevelSet<ModelType> )
             multiphase::addSurfaceTensionRhs( state, rhs, face_flux, mesh,
-                                              params );
+                                              params, exec );
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
     }
 #endif

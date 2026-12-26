@@ -9,6 +9,7 @@
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 #include <Kokkos_Core.hpp>
@@ -25,9 +26,7 @@
 #include "solver/time_step_progress.hpp"
 #include "time_integrator/cfl.hpp"
 #include "time_integrator/time_step.hpp"
-#if defined( KOKKOS_ENABLE_CUDA ) && CUDART_VERSION >= 12040 &&                \
-    !defined( HELIOSK_MODEL_TWO_PHASE ) &&                                     \
-    !defined( HELIOSK_MODEL_SHARP_INTERFACE )
+#if defined( KOKKOS_ENABLE_CUDA ) && CUDART_VERSION >= 12040
 #define HELIOSK_SSPRK3_GRAPH
 #include "solver/ssprk3_graph.hpp"
 #endif
@@ -259,12 +258,20 @@ void CompressibleFlow::validateState( const ConservedField& state,
     };
     const int none = std::numeric_limits<int>::max();
     int first = none;
-    if ( _mesh.numLocalBlocks() > 0 )
+    const int blocks = _mesh.numLocalBlocks();
+    using Policy = Kokkos::RangePolicy<ConservedField::ExecutionSpace>;
+    constexpr bool blocks_contiguous =
+        std::is_same_v<ConservedField::FieldLayout, Kokkos::LayoutLeft>;
+    if ( blocks > 0 )
         Kokkos::parallel_reduce(
-            "check_compressible_state",
-            Kokkos::RangePolicy<ConservedField::ExecutionSpace>(
-                0, _mesh.numLocalBlocks() * cells ),
-            KOKKOS_LAMBDA( int index, int& bad ) {
+            "check_compressible_state", Policy( 0, blocks * cells ),
+            KOKKOS_LAMBDA( int slot, int& bad ) {
+                // On LayoutLeft consecutive blocks are contiguous. Preserve
+                // the block-major error index used by the diagnostic below.
+                const int index =
+                    blocks_contiguous
+                        ? ( slot % blocks ) * cells + slot / blocks
+                        : slot;
                 Scalar q[n];
                 if ( trial( index, q ) &&
                      !hydro::isAdmissibleState<ModelType>( q, params ) )
@@ -334,7 +341,7 @@ void CompressibleFlow::validateState( const ConservedField& state,
     throw hydro::InadmissibleStep( message );
 }
 
-void CompressibleFlow::prepareGhosts(
+void CompressibleFlow::exchangeGhosts(
     ConservedField& u, const std::function<void()>& interior,
     const ConservedField::ExecutionSpace& exec ) const
 {
@@ -344,17 +351,27 @@ void CompressibleFlow::prepareGhosts(
     auto fill_level_bc = [this, &u, &exec]( const int level )
     { _boundaries.fillPhysicalBoundaries( _mesh, u, _params, level, exec ); };
     u.fillGhosts( is_admissible, fill_level_bc, interior, exec );
+}
+
+void CompressibleFlow::prepareGhosts(
+    ConservedField& u, const std::function<void()>& interior,
+    const ConservedField::ExecutionSpace& exec ) const
+{
+    exchangeGhosts( u, interior, exec );
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
-    int bad = multiphase::sharp::extendPhaseStates( u, _mesh, _params );
-    int global_bad = 0;
-    MPI_Allreduce( &bad, &global_bad, 1, MPI_INT, MPI_SUM,
-                   _mesh.globalGrid()->comm() );
-    if ( global_bad )
+    const int bad =
+        multiphase::sharp::extendPhaseStates( u, _mesh, _params, exec );
+    int global_bad = bad;
+    if ( _mesh.globalGrid()->commSize() > 1 )
+        MPI_Allreduce( &bad, &global_bad, 1, MPI_INT, MPI_BOR,
+                       _mesh.globalGrid()->comm() );
+    if ( global_bad & multiphase::sharp::invalid_extension )
         throw hydro::InadmissibleStep( "sharp_interface: invalid material "
                                        "extension or vacuum Riemann problem" );
-#endif
-#if defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
-    defined( HELIOSK_MODEL_TWO_PHASE )
+    // Repeat the check only to locate and report the failing rank and cell.
+    if ( global_bad & multiphase::sharp::invalid_material )
+        validateState( u, "material state" );
+#elif defined( HELIOSK_MODEL_TWO_PHASE )
     validateState( u, "material state" );
 #endif
 }
@@ -572,8 +589,8 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
                         },
                         exec );
                 else
-#endif
                     prepareStateForRhs( stage_state, exec );
+#endif
                 finite_volume::computeFluxBalance<ModelType, ReconstructorType,
                                                   RiemannType>(
                     rhs_out, stage_state, _face_flux, _mesh, _params, dt,
@@ -587,6 +604,10 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
     auto rhs_fn = [&]( ConservedField& stage_state, ConservedField& rhs_out,
                        Scalar /*stage_time*/ )
     {
+        // Graphs schedule material preparation before admitting the fluxes.
+        if constexpr ( model::SharpInterface<ModelType> ||
+                       model::ConservativeLevelSet<ModelType> )
+            prepareStateForRhs( stage_state );
         spatial_rate( stage_state, rhs_out, step_dt, {} );
         validateState( stage_state, "forward Euler", ++stage_number, &rhs_out,
                        step_dt );
