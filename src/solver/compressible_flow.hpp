@@ -130,6 +130,10 @@ class CompressibleFlow
                         Scalar dt = 0 ) const;
 
   private:
+    friend class SSPRK3Graph;
+    void exchangeGhosts( ConservedField& u,
+                         const std::function<void()>& interior,
+                         const ConservedField::ExecutionSpace& exec ) const;
     void samplePlot( io::PlotFrame& frame ) const;
     bool useIbm() const noexcept
     {

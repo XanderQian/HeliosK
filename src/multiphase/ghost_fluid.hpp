@@ -18,8 +18,6 @@
 #include "math/slope_limiter.hpp"
 #include "model/sharp_interface_model.hpp"
 #include <Cabana_Grid.hpp>
-#include <functional>
-#include <type_traits>
 
 namespace heliosk
 {
@@ -280,51 +278,83 @@ enum PhaseError : int
     invalid_material = 2
 };
 
-/*! \brief Extend each material into the other side using Riemann ghost states.
-    Sources are read only from their own physical phase; inactive components
-    are the only components overwritten, so the kernel is race-free.
-*/
+//! Reconstruct the local interface and test both material states. Only
+//! physical donors are read in adjacent cells, so extensions are independent.
+template <class Field>
+struct PhaseExtension
+{
+    typename Field::FieldValues u;
+    Kokkos::View<Scalar**, Kokkos::LayoutRight, typename Field::FieldMemory>
+        spacing;
+    M::Params params;
+    int ng;
+    int* phase_error;
+
+    KOKKOS_INLINE_FUNCTION void operator()( int b, int i, int j,
+                                            int& bad ) const
+    {
+        const Scalar dx = spacing( b, 0 ), dy = spacing( b, 1 );
+        const Scalar phi = u( b, i, j, M::ConservedIndex::phi );
+        const Scalar gx = ( u( b, i + 1, j, M::ConservedIndex::phi ) -
+                            u( b, i - 1, j, M::ConservedIndex::phi ) ) /
+                          ( 2.0 * dx );
+        const Scalar gy = ( u( b, i, j + 1, M::ConservedIndex::phi ) -
+                            u( b, i, j - 1, M::ConservedIndex::phi ) ) /
+                          ( 2.0 * dy );
+        u( b, i, j, M::ConservedIndex::alpha ) =
+            liquidAreaFraction( phi, gx, gy, dx, dy );
+        if ( Kokkos::abs( phi ) <= 4.0 * Kokkos::fmax( dx, dy ) &&
+             !extendGhostPhase( u, b, i, j, phi, dx, dy, params ) )
+            bad |= invalid_extension;
+
+        // Check both material states after the local extension. Neighbours
+        // only read physical donors, so this needs no second mesh pass.
+        if ( i >= ng && j >= ng && i < u.extent_int( 1 ) - ng &&
+             j < u.extent_int( 2 ) - ng )
+        {
+            Scalar q[M::ncons()];
+            for ( int c = 0; c < M::ncons(); ++c )
+                q[c] = u( b, i, j, c );
+            if ( !hydro::isAdmissibleState<M>( q, params ) )
+                bad |= invalid_material;
+        }
+    }
+
+    //! During replay only failing cells publish error bits on the device.
+    KOKKOS_INLINE_FUNCTION void operator()( int b, int i, int j ) const
+    {
+        int bad = 0;
+        ( *this )( b, i, j, bad );
+        if ( bad )
+            Kokkos::atomic_fetch_or( phase_error, bad );
+    }
+};
+
+//! Ordinary execution reduces the same bits for the MPI exchange.
 template <class Field, class Mesh>
-int extendPhaseStates( Field& state, const Mesh& mesh, const M::Params& params )
+int extendPhaseStates( Field& state, const Mesh& mesh, const M::Params& params,
+                       const typename Field::ExecutionSpace& exec = {},
+                       int* phase_error = nullptr )
 {
     const auto u = state.view();
     const auto spacing =
         mesh.template blockCellSizes<typename Field::FieldMemory>();
     const int ni = u.extent_int( 1 ), nj = u.extent_int( 2 );
     const int ng = mesh.haloWidth();
+    using Policy = Kokkos::MDRangePolicy<
+        typename Field::ExecutionSpace, Kokkos::Rank<3>, Kokkos::IndexType<int>,
+        Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
+    const Policy cells( exec, { 0, 1, 1 },
+                        { mesh.numLocalBlocks(), ni - 1, nj - 1 } );
+    const PhaseExtension<Field> extend{ u, spacing, params, ng, phase_error };
+    if ( phase_error )
+    {
+        Kokkos::parallel_for( "sharp_ghost_states", cells, extend );
+        return 0;
+    }
     int invalid = 0;
-    using Policy =
-        Kokkos::MDRangePolicy<typename Field::ExecutionSpace, Kokkos::Rank<3>>;
-    Kokkos::parallel_reduce(
-        "sharp_ghost_states",
-        Policy( { 0, 1, 1 }, { mesh.numLocalBlocks(), ni - 1, nj - 1 } ),
-        KOKKOS_LAMBDA( int b, int i, int j, int& bad ) {
-            const Scalar dx = spacing( b, 0 ), dy = spacing( b, 1 );
-            const Scalar phi = u( b, i, j, M::ConservedIndex::phi );
-            const Scalar gx = ( u( b, i + 1, j, M::ConservedIndex::phi ) -
-                                u( b, i - 1, j, M::ConservedIndex::phi ) ) /
-                              ( 2.0 * dx );
-            const Scalar gy = ( u( b, i, j + 1, M::ConservedIndex::phi ) -
-                                u( b, i, j - 1, M::ConservedIndex::phi ) ) /
-                              ( 2.0 * dy );
-            u( b, i, j, M::ConservedIndex::alpha ) =
-                liquidAreaFraction( phi, gx, gy, dx, dy );
-            if ( Kokkos::abs( phi ) <= 4.0 * Kokkos::fmax( dx, dy ) &&
-                 !extendGhostPhase( u, b, i, j, phi, dx, dy, params ) )
-                bad |= invalid_extension;
-
-            // Check both material states after the local extension. Neighbours
-            // only read physical donors, so this needs no second mesh pass.
-            if ( i >= ng && j >= ng && i < ni - ng && j < nj - ng )
-            {
-                Scalar q[M::ncons()];
-                for ( int c = 0; c < M::ncons(); ++c )
-                    q[c] = u( b, i, j, c );
-                if ( !hydro::isAdmissibleState<M>( q, params ) )
-                    bad |= invalid_material;
-            }
-        },
-        Kokkos::BOr<int>( invalid ) );
+    Kokkos::parallel_reduce( "sharp_ghost_states", cells, extend,
+                             Kokkos::BOr<int>( invalid ) );
     return invalid;
 }
 
@@ -332,7 +362,8 @@ int extendPhaseStates( Field& state, const Mesh& mesh, const M::Params& params )
 //! conserved values for the positivity test on the same face.
 template <int Dir, class Field, class Faces, class Mesh>
 void computeFlux( const Field& state, Faces& faces, const Mesh& mesh,
-                  const M::Params& params, Scalar dt )
+                  const M::Params& params, TimeStep dt,
+                  const typename Field::ExecutionSpace& exec = {} )
 {
     const auto owned = mesh.localGrid()->indexSpace(
         Cabana::Grid::Own(), Cabana::Grid::Face<Dir>(), Cabana::Grid::Local() );
@@ -340,10 +371,11 @@ void computeFlux( const Field& state, Faces& faces, const Mesh& mesh,
     const auto counts = faces.limitCounts();
     const auto inv_dx =
         mesh.template blockInvCellSizes<typename Field::FieldMemory>();
+    using FacesPolicy = Kokkos::MDRangePolicy<
+        typename Field::ExecutionSpace, Kokkos::Rank<3>,
+        Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
     Kokkos::parallel_for(
-        "sharp_phase_flux",
-        Cabana::Grid::createExecutionPolicy( owned,
-                                             typename Field::ExecutionSpace() ),
+        "sharp_phase_flux", FacesPolicy( exec, owned.min(), owned.max() ),
         KOKKOS_LAMBDA( int b, int i, int j ) {
             constexpr int di = Dir == 0, dj = Dir == 1;
             constexpr int n = M::phase_components;
@@ -351,8 +383,9 @@ void computeFlux( const Field& state, Faces& faces, const Mesh& mesh,
             const int il = i - di, jl = j - dj;
             const int left_phase = u( b, il, jl, phi ) >= 0.0 ? 0 : 1;
             const int right_phase = u( b, i, j, phi ) >= 0.0 ? 0 : 1;
+            const Scalar step = dt;
             const Scalar beta =
-                2 * dt * inv_dx( b, 0 ) + 2 * dt * inv_dx( b, 1 );
+                2 * step * inv_dx( b, 0 ) + 2 * step * inv_dx( b, 1 );
             Scalar theta = 1;
             f( b, i, j, phi ) = 0;
             f( b, i, j, M::ConservedIndex::alpha ) = 0;
@@ -395,7 +428,7 @@ void computeFlux( const Field& state, Faces& faces, const Mesh& mesh,
                     riemann::RoeAverage<Phase, hydro::Adiabatic<Phase>>;
                 riemann::HLLC<Phase, Wave>::solve( material, left, right, Dir,
                                                    flux );
-                if ( dt > 0 )
+                if ( step > 0 )
                 {
                     Scalar velocity = 0;
                     const Scalar limited = hydro::limitFlux<Phase>(
@@ -437,12 +470,13 @@ KOKKOS_INLINE_FUNCTION Scalar upwindDerivative( const View& u, int b, int i,
 
 template <class Field, class FaceFlux, class Mesh>
 void computeRhs( Field& rhs, const Field& state, FaceFlux& faces,
-                 const Mesh& mesh, const M::Params& params, Scalar dt = 0 )
+                 const Mesh& mesh, const M::Params& params, TimeStep dt = 0,
+                 const typename Field::ExecutionSpace& exec = {} )
 {
     // Both phases are limited before restricting fine fluxes to coarse faces.
-    computeFlux<0>( state, faces, mesh, params, dt );
-    computeFlux<1>( state, faces, mesh, params, dt );
-    faces.synchronize();
+    computeFlux<0>( state, faces, mesh, params, dt, exec );
+    computeFlux<1>( state, faces, mesh, params, dt, exec );
+    faces.synchronize( exec );
     const auto u = state.view(), r = rhs.view();
     const auto fx = faces.template flux<0>().view(),
                fy = faces.template flux<1>().view();
@@ -450,10 +484,11 @@ void computeRhs( Field& rhs, const Field& state, FaceFlux& faces,
         mesh.template blockCellSizes<typename Field::FieldMemory>();
     const auto owned = mesh.localGrid()->indexSpace(
         Cabana::Grid::Own(), Cabana::Grid::Cell(), Cabana::Grid::Local() );
+    using Cells = Kokkos::MDRangePolicy<
+        typename Field::ExecutionSpace, Kokkos::Rank<3>,
+        Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
     Kokkos::parallel_for(
-        "sharp_phase_rhs",
-        Cabana::Grid::createExecutionPolicy( owned,
-                                             typename Field::ExecutionSpace() ),
+        "sharp_phase_rhs", Cells( exec, owned.min(), owned.max() ),
         KOKKOS_LAMBDA( int b, int i, int j ) {
             const Scalar dx = spacing( b, 0 ), dy = spacing( b, 1 );
             const Scalar phi = u( b, i, j, M::ConservedIndex::phi );
@@ -502,87 +537,87 @@ void computeRhs( Field& rhs, const Field& state, FaceFlux& faces,
     zero crossings. Reinitialization does not alter either material state.
 */
 template <class Field, class Mesh>
-void reinitialize(
-    Field& state, Field& stage, const Mesh& mesh, const M::Params& params,
-    const std::function<void( std::type_identity_t<Field>& )>& sync )
+void advanceDistance( Field& state, Field& stage, const Mesh& mesh,
+                      const M::Params& params, int iteration,
+                      const typename Field::ExecutionSpace& exec = {} )
 {
-    sync( state );
-    if ( params.reinitialization_steps == 0 )
-        return;
     const auto u = state.view(), next = stage.view();
     // Only stage.phi is advanced here. Use the otherwise idle stage area
     // fraction to retain the original signs, including those in the halo.
     const auto original =
         Kokkos::subview( next, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL,
                          static_cast<int>( M::ConservedIndex::alpha ) );
-    using Policy =
-        Kokkos::MDRangePolicy<typename Field::ExecutionSpace, Kokkos::Rank<3>>;
-    Kokkos::parallel_for(
-        "sharp_distance_reference",
-        Policy( { 0, 0, 0 },
+    using Policy = Kokkos::MDRangePolicy<
+        typename Field::ExecutionSpace, Kokkos::Rank<3>,
+        Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
+    if ( iteration == 0 )
+        Kokkos::parallel_for(
+            "sharp_distance_reference",
+            Policy(
+                exec, { 0, 0, 0 },
                 { u.extent_int( 0 ), u.extent_int( 1 ), u.extent_int( 2 ) } ),
-        KOKKOS_LAMBDA( int b, int i, int j ) {
-            original( b, i, j ) = u( b, i, j, M::ConservedIndex::phi );
-        } );
+            KOKKOS_LAMBDA( int b, int i, int j ) {
+                original( b, i, j ) = u( b, i, j, M::ConservedIndex::phi );
+            } );
     const auto spacing =
         mesh.template blockCellSizes<typename Field::FieldMemory>();
     const auto owned = mesh.localGrid()->indexSpace(
         Cabana::Grid::Own(), Cabana::Grid::Cell(), Cabana::Grid::Local() );
+    Kokkos::parallel_for(
+        "sharp_distance_reinitialize", Policy( exec, owned.min(), owned.max() ),
+        KOKKOS_LAMBDA( int b, int i, int j ) {
+            constexpr int c = M::ConservedIndex::phi;
+            const Scalar phi = u( b, i, j, c ), reference = original( b, i, j );
+            const Scalar h = Kokkos::fmin( spacing( b, 0 ), spacing( b, 1 ) );
+            next( b, i, j, c ) = phi;
+            if ( Kokkos::abs( reference ) > 6.0 * h )
+                return;
+            Scalar norm2 = 0.0;
+            for ( int d = 0; d < 2; ++d )
+            {
+                const int di = d == 0, dj = d == 1;
+                const Scalar minus = u( b, i - di, j - dj, c ),
+                             plus = u( b, i + di, j + dj, c );
+                if ( ( reference >= 0.0 ) !=
+                         ( original( b, i - di, j - dj ) >= 0.0 ) ||
+                     ( reference >= 0.0 ) !=
+                         ( original( b, i + di, j + dj ) >= 0.0 ) )
+                    return;
+                const Scalar back = ( phi - minus ) / spacing( b, d ),
+                             forward = ( plus - phi ) / spacing( b, d );
+                const Scalar a = reference >= 0.0 ? Kokkos::fmax( back, 0.0 )
+                                                  : Kokkos::fmin( back, 0.0 );
+                const Scalar z = reference >= 0.0
+                                     ? Kokkos::fmin( forward, 0.0 )
+                                     : Kokkos::fmax( forward, 0.0 );
+                norm2 += Kokkos::fmax( a * a, z * z );
+            }
+            const Scalar sign =
+                reference / Kokkos::sqrt( reference * reference + h * h );
+            next( b, i, j, c ) = phi - params.reinitialization_cfl * h * sign *
+                                           ( Kokkos::sqrt( norm2 ) - 1.0 );
+        } );
+    Kokkos::parallel_for(
+        "sharp_distance_commit", Policy( exec, owned.min(), owned.max() ),
+        KOKKOS_LAMBDA( int b, int i, int j ) {
+            u( b, i, j, M::ConservedIndex::phi ) =
+                next( b, i, j, M::ConservedIndex::phi );
+        } );
+}
+
+//! Each distance update needs the newly exchanged signs, including the
+//! final exchange that restores the geometric fraction and phase extensions.
+template <class Field, class Mesh, class Sync>
+void reinitialize( Field& state, Field& stage, const Mesh& mesh,
+                   const M::Params& params, Sync sync )
+{
+    sync( state );
     for ( int iteration = 0; iteration < params.reinitialization_steps;
           ++iteration )
     {
-        if ( iteration > 0 )
-            sync( state );
-        Kokkos::parallel_for(
-            "sharp_distance_reinitialize",
-            Cabana::Grid::createExecutionPolicy(
-                owned, typename Field::ExecutionSpace() ),
-            KOKKOS_LAMBDA( int b, int i, int j ) {
-                constexpr int c = M::ConservedIndex::phi;
-                const Scalar phi = u( b, i, j, c ),
-                             reference = original( b, i, j );
-                const Scalar h =
-                    Kokkos::fmin( spacing( b, 0 ), spacing( b, 1 ) );
-                next( b, i, j, c ) = phi;
-                if ( Kokkos::abs( reference ) > 6.0 * h )
-                    return;
-                Scalar norm2 = 0.0;
-                for ( int d = 0; d < 2; ++d )
-                {
-                    const int di = d == 0, dj = d == 1;
-                    const Scalar minus = u( b, i - di, j - dj, c ),
-                                 plus = u( b, i + di, j + dj, c );
-                    if ( ( reference >= 0.0 ) !=
-                             ( original( b, i - di, j - dj ) >= 0.0 ) ||
-                         ( reference >= 0.0 ) !=
-                             ( original( b, i + di, j + dj ) >= 0.0 ) )
-                        return;
-                    const Scalar back = ( phi - minus ) / spacing( b, d ),
-                                 forward = ( plus - phi ) / spacing( b, d );
-                    const Scalar a = reference >= 0.0
-                                         ? Kokkos::fmax( back, 0.0 )
-                                         : Kokkos::fmin( back, 0.0 );
-                    const Scalar z = reference >= 0.0
-                                         ? Kokkos::fmin( forward, 0.0 )
-                                         : Kokkos::fmax( forward, 0.0 );
-                    norm2 += Kokkos::fmax( a * a, z * z );
-                }
-                const Scalar sign =
-                    reference / Kokkos::sqrt( reference * reference + h * h );
-                next( b, i, j, c ) = phi - params.reinitialization_cfl * h *
-                                               sign *
-                                               ( Kokkos::sqrt( norm2 ) - 1.0 );
-            } );
-        Kokkos::parallel_for(
-            "sharp_distance_commit",
-            Cabana::Grid::createExecutionPolicy(
-                owned, typename Field::ExecutionSpace() ),
-            KOKKOS_LAMBDA( int b, int i, int j ) {
-                u( b, i, j, M::ConservedIndex::phi ) =
-                    next( b, i, j, M::ConservedIndex::phi );
-            } );
+        advanceDistance( state, stage, mesh, params, iteration );
+        sync( state );
     }
-    sync( state );
 }
 
 } // namespace sharp

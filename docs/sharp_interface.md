@@ -63,6 +63,12 @@ There is no `interface_width`, `compression_speed` or
 The numerical controls are `reinitialization_interval`, `reinitialization_steps`
 and `reinitialization_cfl`. An interval of zero disables reinitialization.
 
+For single-rank runs on CUDA 12.4 or newer, set `amr.cuda_graph: true`
+to [replay the full SSPRK3 step](guide.md#cuda-graph-replay). Each replay
+includes ghost-fluid extension and checks both phase states before the
+MUSCL–HLLC fluxes. The distance sweeps run only on scheduled steps.
+After a mesh change, one ordinary step prepares the new halo maps.
+
 The example defaults to a uniform 128 by 128 grid with `amr.enable: false`.
 Set `amr.enable: true` to use the retained `max_level: 1` configuration (finest
 spacing 1/256), with 16 by 16 cells per block and regridding every 20 steps.

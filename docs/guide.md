@@ -59,8 +59,10 @@ transfers conserved states when the mesh changes. The
 ### CUDA Graph replay
 
 Set `amr.cuda_graph: true` to replay a complete SSPRK3 step on a single CUDA
-rank with CUDA 12.4 or newer. This opt-in path supports Euler and Navier–Stokes
-on uniform or adaptive meshes, including static immersed walls.
+rank with CUDA 12.4 or newer. Replay supports Euler and Navier–Stokes with
+optional static immersed walls, the two-phase Allaire model (`two_phase`),
+and the 2D Ghost Fluid model (`sharp_interface`). All four support uniform
+and adaptive meshes.
 
 ```yaml
 amr:
@@ -75,17 +77,24 @@ The first step on each mesh runs normally to initialize the halo maps and
 cut-cell neighborhoods. The next step records and runs the graph. Subsequent
 steps reuse it until the layout changes or the current `evolve` call ends.
 
-Each replay reduces the acoustic and viscous stability limits together, clips
-the step to the next scheduled output or final time, and uses that same
-device time step throughout all three stages. Each stage fills ghosts,
-evaluates and synchronizes limited fluxes, redistributes small-cell updates
+Each replay computes the stability limits for the active model on the GPU,
+including capillary waves and interface compression when enabled. It clips
+the time step to the next scheduled output or final time. All three stages
+use that device value for flux limiting and time integration. Each stage
+fills ghosts, synchronizes limited fluxes, applies any small-cell mixing
 and checks the Euler trial before combining it with the initial state.
 CUDA [conditional nodes](https://docs.nvidia.com/cuda/archive/12.4.0/cuda-c-programming-guide/index.html#conditional-graph-nodes)
 prevent later stages from running after a failed trial. The solver reports
-the offending cell and stops without retrying the step.
+the failure and stops without retrying the step.
+
+The Ghost Fluid model checks both extended phase states before evaluating
+fluxes and reinitializes signed distance at the configured step interval.
+The Allaire model includes conservative level-set transport and the 2D
+surface tension source. It also checks the second-stage combination before
+using it in the third stage.
 
 Regridding, output and progress reporting stay on the host. CPU, multi-rank,
-older CUDA, laser-coupled and multiphase runs use ordinary time integration.
+older CUDA and laser-coupled compressible runs use ordinary time integration.
 Measure total elapsed time with replay on and off for the same mesh and output
 schedule. Frequent changes to the block layout increase the cost of recording.
 

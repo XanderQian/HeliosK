@@ -173,7 +173,8 @@ endif()
 list(APPEND heliosk_test_sources test/math/test_vector.cpp test/math/test_slope_limiter.cpp
   test/io/test_plot_frame.cpp test/io/test_plot_series.cpp test/io/test_hdf5_writer.cpp)
 if(NOT HELIOSK_MODEL STREQUAL "ins_vof")
-  list(APPEND heliosk_test_sources test/model/eos/test_stiffened_gas.cpp)
+  list(APPEND heliosk_test_sources test/model/eos/test_stiffened_gas.cpp
+    test/solver/test_ssprk3_graph.cpp)
 endif()
 list(REMOVE_DUPLICATES heliosk_test_sources)
 add_executable(heliosk_tests test/solver/test_parallel_execution.cpp ${heliosk_test_sources})

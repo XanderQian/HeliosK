@@ -391,7 +391,8 @@ template <int Dir, class Reconstruction = hydro::Weno1, class Field, class Face,
 void computeLevelSetFlux(
     const Field& state, Face& face, const Mesh& mesh,
     const model::TwoPhaseModel::Params& params,
-    Kokkos::View<unsigned long long*, typename Field::FieldMemory> counts = {} )
+    Kokkos::View<unsigned long long*, typename Field::FieldMemory> counts = {},
+    const typename Field::ExecutionSpace& exec = {} )
 {
     if ( mesh.haloWidth() < Reconstruction::requiredNumGhost() ||
          ( params.surface_tension > 0 && mesh.haloWidth() < 2 ) )
@@ -399,18 +400,15 @@ void computeLevelSetFlux(
             "Insufficient halo for two-phase face reconstruction" );
     const auto owned = mesh.localGrid()->indexSpace(
         Cabana::Grid::Own(), Cabana::Grid::Face<Dir>(), Cabana::Grid::Local() );
+    if ( owned.size() == 0 )
+        return;
     const auto dx = mesh.template blockCellSizes<typename Field::FieldMemory>();
-    Kokkos::Array<long, Dim + 1> lo, hi;
-    for ( std::size_t d = 0; d < Dim + 1; ++d )
-    {
-        lo[d] = owned.min( d );
-        hi[d] = owned.max( d );
-    }
-    using Policy =
-        Kokkos::MDRangePolicy<typename Field::ExecutionSpace,
-                              Kokkos::Rank<Dim + 1>, Kokkos::IndexType<long>>;
+    using Policy = Kokkos::MDRangePolicy<
+        typename Field::ExecutionSpace, Kokkos::Rank<Dim + 1>,
+        Kokkos::IndexType<long>,
+        Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
     Kokkos::parallel_for(
-        "level_set_face", Policy( lo, hi ),
+        "level_set_face", Policy( exec, owned.min(), owned.max() ),
         LevelSetFace<Dir, Reconstruction, typename Field::FieldValues,
                      typename Face::FieldValues, decltype( dx ),
                      decltype( counts )>{ state.view(), face.view(), dx, params,
@@ -469,7 +467,8 @@ struct CapillaryForce
 template <class Field, class FaceFlux, class Mesh>
 void addSurfaceTensionRhs( const Field& state, Field& rhs,
                            const FaceFlux& face_flux, const Mesh& mesh,
-                           const model::TwoPhaseModel::Params& params )
+                           const model::TwoPhaseModel::Params& params,
+                           const typename Field::ExecutionSpace& exec = {} )
 {
     if constexpr ( Field::num_space_dim == 2 )
     {
@@ -477,16 +476,20 @@ void addSurfaceTensionRhs( const Field& state, Field& rhs,
             return;
         const auto owned = mesh.localGrid()->indexSpace(
             Cabana::Grid::Own(), Cabana::Grid::Cell(), Cabana::Grid::Local() );
+        if ( owned.size() == 0 )
+            return;
         const auto inv_dx =
             mesh.template blockInvCellSizes<typename Field::FieldMemory>();
         const auto u = state.view();
         const auto r = rhs.view();
         const auto fx = face_flux.template flux<0>().view();
         const auto fy = face_flux.template flux<1>().view();
+        using Cells = Kokkos::MDRangePolicy<
+            typename Field::ExecutionSpace, Kokkos::Rank<3>,
+            Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
         Kokkos::parallel_for(
             "level_set_surface_tension",
-            Cabana::Grid::createExecutionPolicy(
-                owned, typename Field::ExecutionSpace() ),
+            Cells( exec, owned.min(), owned.max() ),
             CapillaryForce<decltype( u ), decltype( fx ), decltype( inv_dx )>{
                 u, r, fx, fy, inv_dx } );
     }

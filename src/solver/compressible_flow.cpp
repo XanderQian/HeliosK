@@ -26,9 +26,7 @@
 #include "solver/time_step_progress.hpp"
 #include "time_integrator/cfl.hpp"
 #include "time_integrator/time_step.hpp"
-#if defined( KOKKOS_ENABLE_CUDA ) && CUDART_VERSION >= 12040 &&                \
-    !defined( HELIOSK_MODEL_TWO_PHASE ) &&                                     \
-    !defined( HELIOSK_MODEL_SHARP_INTERFACE )
+#if defined( KOKKOS_ENABLE_CUDA ) && CUDART_VERSION >= 12040
 #define HELIOSK_SSPRK3_GRAPH
 #include "solver/ssprk3_graph.hpp"
 #endif
@@ -343,7 +341,7 @@ void CompressibleFlow::validateState( const ConservedField& state,
     throw hydro::InadmissibleStep( message );
 }
 
-void CompressibleFlow::prepareGhosts(
+void CompressibleFlow::exchangeGhosts(
     ConservedField& u, const std::function<void()>& interior,
     const ConservedField::ExecutionSpace& exec ) const
 {
@@ -353,8 +351,16 @@ void CompressibleFlow::prepareGhosts(
     auto fill_level_bc = [this, &u, &exec]( const int level )
     { _boundaries.fillPhysicalBoundaries( _mesh, u, _params, level, exec ); };
     u.fillGhosts( is_admissible, fill_level_bc, interior, exec );
+}
+
+void CompressibleFlow::prepareGhosts(
+    ConservedField& u, const std::function<void()>& interior,
+    const ConservedField::ExecutionSpace& exec ) const
+{
+    exchangeGhosts( u, interior, exec );
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
-    const int bad = multiphase::sharp::extendPhaseStates( u, _mesh, _params );
+    const int bad =
+        multiphase::sharp::extendPhaseStates( u, _mesh, _params, exec );
     int global_bad = bad;
     if ( _mesh.globalGrid()->commSize() > 1 )
         MPI_Allreduce( &bad, &global_bad, 1, MPI_INT, MPI_BOR,
@@ -583,8 +589,8 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
                         },
                         exec );
                 else
-#endif
                     prepareStateForRhs( stage_state, exec );
+#endif
                 finite_volume::computeFluxBalance<ModelType, ReconstructorType,
                                                   RiemannType>(
                     rhs_out, stage_state, _face_flux, _mesh, _params, dt,
@@ -598,6 +604,10 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
     auto rhs_fn = [&]( ConservedField& stage_state, ConservedField& rhs_out,
                        Scalar /*stage_time*/ )
     {
+        // Graphs schedule material preparation before admitting the fluxes.
+        if constexpr ( model::SharpInterface<ModelType> ||
+                       model::ConservativeLevelSet<ModelType> )
+            prepareStateForRhs( stage_state );
         spatial_rate( stage_state, rhs_out, step_dt, {} );
         validateState( stage_state, "forward Euler", ++stage_number, &rhs_out,
                        step_dt );
