@@ -374,7 +374,7 @@ OMP_NUM_THREADS=1 mpiexec -np 8 ./build/ins-vof/heliosk examples/tin_static_3d.y
 
 For a single GPU, configure the same model with CUDA-enabled Kokkos and its
 matching compiler. Select one device with `CUDA_VISIBLE_DEVICES` and run
-`heliosk examples/tin_droplet_3d.yaml` directly. The pressure projection uses
+`heliosk examples/tin_droplet_3d.yaml` directly. By default, the pressure projection uses
 additive geometric multigrid on CUDA and block symmetric Gauss–Seidel on CPU.
 With CUDA 12.4 or newer and a driver that supports conditional graph nodes,
 the GPU controls the PCG loop. This works independently of the SSPRK3 option
@@ -393,6 +393,63 @@ The [refinement example](../examples/tin_predictive_3d.yaml) tracks sheets,
 rims, ligaments and necks between regrids. See the
 [restart comparison](ins_vof/predictive.md) and [grid study](ins_vof/pbs_results.md)
 for the checkpoint format and resolution checks.
+
+### Multilevel pressure projection
+
+Set `projection.preconditioner: mlmg` to use a symmetric multigrid V-cycle
+inside PCG. The same option works on CPU, on CPU with MPI, and on one CUDA
+GPU. For the [periodic filament](../examples/tin_filament_amr_3d.yaml), keep
+the existing tolerance and iteration limit. The settings under `mlmg` below
+are optional and show the defaults.
+
+```yaml
+projection:
+  tolerance: 1.e-11
+  max_iterations: 1000
+  solver: pcg
+  preconditioner: mlmg
+  mlmg:
+    cycle: V
+    pre_smooth: 1
+    post_smooth: 1
+    smoother: weighted_jacobi
+    prolongation: smoothed
+    bottom_solver: direct
+    cuda_graph: true
+```
+
+Use even block dimensions. Choose equal positive smoothing counts so that
+the post-sweeps reverse the pre-sweeps. With `smoother: chebyshev`, use at
+least two sweeps on each pass to vary the damping. Choose
+`prolongation: constant` to reduce coarse matrix storage. For CUDA debugging,
+`cuda_graph: false` runs the same V-cycle with host convergence checks.
+Omit `preconditioner` or use `default` to select the original CPU or GPU
+preconditioner.
+
+The [cell operator](../src/linear_solver/elliptic_operator.hpp) acts on the
+pressure impulse `dt p`. At a 2:1 interface the pressure difference uses
+the mean of four fine neighbours. The transpose splits the integrated flux
+equally among them. The projection removes the volume-weighted pressure
+mean and checks the true residual before correcting face velocities.
+
+The [first restriction](../src/linear_solver/octree_multigrid.cpp) sums the
+integrated residual over each group of eight siblings. The
+[remaining levels](../src/linear_solver/multigrid.cpp) combine cells within
+each block, merge sibling leaves, then coarsen the base grid. Interpolation
+uses coefficient-dependent smoothing on coarse levels with at most 32
+stored entries per row on average. Wider stencils use constant interpolation
+to control fill. Restriction is the transpose of interpolation and the
+coarse equation uses `Pᵀ A P`. The direct solve has at most 16 unknowns and
+projects out the constant mode for periodic or pure Neumann diffusion.
+Regridding rebuilds the hierarchy. Changes in density update numerical
+coefficients in place.
+
+The [MPI implementation](../src/linear_solver/distributed_multigrid.cpp)
+overlaps fine-grid interior rows with neighbour exchange. After the first
+restriction, rank 0 solves the coarse problem and scatters corrections.
+Allow enough memory on rank 0 for the coarse operators and their sparse
+products. CUDA uses one MPI rank and captures the entire V-cycle within the
+conditional PCG graph.
 
 ## Laser coupling
 

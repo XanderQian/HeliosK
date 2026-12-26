@@ -22,6 +22,7 @@
 #include "laser/ablation_pressure.hpp"
 #include "laser/laser_source.hpp"
 #include "laser/surface_absorption.hpp"
+#include "linear_solver/elliptic_operator.hpp"
 #include "vof/initial_condition.hpp"
 #include "vof/sheet_geometry.hpp"
 
@@ -43,6 +44,7 @@ struct DropletInput : io::CheckpointSchedule
     laser::LaserSource illumination;
     laser::SurfaceAbsorption optical_surface;
     laser::AblationPressure ablation;
+    linear::MultigridOptions multigrid;
     Scalar end, max_dt, cfl, tolerance;
     int max_steps, iterations, level, interval, fragment_interval,
         geometry_interval;
@@ -95,7 +97,9 @@ inline DropletInput readDropletInput( const YAML::Node& root )
     checkKeys( time, "time",
                { "end", "max_dt", "max_steps", "cfl", "segment_steps",
                  "segment_time", "segment_wall_time" } );
-    checkKeys( projection, "projection", { "tolerance", "max_iterations" } );
+    checkKeys(
+        projection, "projection",
+        { "tolerance", "max_iterations", "solver", "preconditioner", "mlmg" } );
     checkKeys( output, "output",
                { "directory", "plot_interval", "format", "merge_blocks",
                  "asynchronous", "fragments", "fragment_interval",
@@ -200,6 +204,56 @@ inline DropletInput readDropletInput( const YAML::Node& root )
     cfg.cfl = time["cfl"].as<Scalar>( 0.4 );
     cfg.tolerance = projection["tolerance"].as<Scalar>( 1.e-11 );
     cfg.iterations = projection["max_iterations"].as<int>( 1000 );
+    if ( projection["solver"] &&
+         projection["solver"].as<std::string>() != "pcg" )
+        throw std::invalid_argument( "projection.solver must be pcg" );
+    auto& mg = cfg.multigrid;
+    if ( const auto method = projection["preconditioner"] )
+    {
+        const auto preconditioner = method.as<std::string>();
+        mg.enabled = preconditioner == "mlmg";
+        if ( !mg.enabled && preconditioner != "default" )
+            throw std::invalid_argument(
+                "projection.preconditioner must be default or mlmg" );
+    }
+    if ( const auto cycle = projection["mlmg"] )
+    {
+        if ( !mg.enabled )
+            throw std::invalid_argument(
+                "projection.mlmg requires projection.preconditioner = mlmg" );
+        checkKeys( cycle, "projection.mlmg",
+                   { "cycle", "pre_smooth", "post_smooth", "smoother",
+                     "prolongation", "bottom_solver", "cuda_graph" } );
+        if ( ( cycle["cycle"] && cycle["cycle"].as<std::string>() != "V" ) ||
+             ( cycle["bottom_solver"] &&
+               cycle["bottom_solver"].as<std::string>() != "direct" ) )
+            throw std::invalid_argument(
+                "projection.mlmg requires a V cycle with direct bottom solve" );
+        if ( cycle["pre_smooth"] )
+            mg.sweeps = cycle["pre_smooth"].as<int>();
+        if ( mg.sweeps < 1 || ( cycle["post_smooth"] &&
+                                cycle["post_smooth"].as<int>() != mg.sweeps ) )
+            throw std::invalid_argument(
+                "PCG requires equal positive pre_smooth and post_smooth" );
+        const auto smoother = cycle["smoother"]
+                                  ? cycle["smoother"].as<std::string>()
+                                  : "weighted_jacobi";
+        if ( smoother == "chebyshev" )
+            mg.smoother = linear::Relaxation::Chebyshev;
+        else if ( smoother != "weighted_jacobi" )
+            throw std::invalid_argument( "projection.mlmg.smoother must be "
+                                         "weighted_jacobi or chebyshev" );
+        const auto transfer = cycle["prolongation"]
+                                  ? cycle["prolongation"].as<std::string>()
+                                  : "smoothed";
+        if ( transfer == "constant" )
+            mg.prolongation = linear::Prolongation::Constant;
+        else if ( transfer != "smoothed" )
+            throw std::invalid_argument(
+                "projection.mlmg.prolongation must be constant or smoothed" );
+        if ( cycle["cuda_graph"] )
+            mg.cuda_graph = cycle["cuda_graph"].as<bool>();
+    }
     cfg.output.output_dir = output["directory"].as<std::string>();
     cfg.output.plot_interval = output["plot_interval"].as<int>( 0 );
     const auto format = output["format"].as<std::string>( "silo" );
@@ -351,6 +405,9 @@ inline DropletInput readDropletInput( const YAML::Node& root )
     for ( int d = 0; d < 3; ++d )
     {
         const Scalar extent = cfg.high[d] - cfg.low[d];
+        if ( mg.enabled && cfg.blocks[d] % 2 )
+            throw std::invalid_argument(
+                "MLMG requires even amr.block_cells in every dimension" );
         if ( !positive( extent ) || cfg.blocks[d] < 8 ||
              cfg.cells[d] < cfg.blocks[d] || cfg.cells[d] % cfg.blocks[d] ||
              ( cfg.level && cfg.blocks[d] % 2 ) ||

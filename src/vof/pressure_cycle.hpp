@@ -12,6 +12,7 @@
 
 #include <cuda_runtime.h>
 
+#include "linear_solver/octree_multigrid.hpp"
 #include "vof/pressure_multigrid.hpp"
 
 namespace heliosk
@@ -52,7 +53,10 @@ class PressureCycle
   public:
     PressureMultigrid hierarchy;
 
-    PressureCycle() = default;
+    explicit PressureCycle( bool cuda_graph )
+        : _cuda_graph( cuda_graph )
+    {
+    }
     PressureCycle( const PressureCycle& ) = delete;
     PressureCycle& operator=( const PressureCycle& ) = delete;
 
@@ -68,13 +72,17 @@ class PressureCycle
         _host() = { dt, tolerance, 0, limit, 0 };
         const Kokkos::Cuda exec;
 #if CUDART_VERSION >= 12040
-        if ( !_graph )
-            capture( projection );
-        Kokkos::deep_copy( exec, _step, _host );
-        check( cudaGraphLaunch( _graph, exec.cuda_stream() ) );
-        Kokkos::deep_copy( exec, _host, _step );
-        exec.fence( "VOF pressure convergence" );
-#else
+        if ( _cuda_graph )
+        {
+            if ( !_graph )
+                capture( projection );
+            Kokkos::deep_copy( exec, _step, _host );
+            check( cudaGraphLaunch( _graph, exec.cuda_stream() ) );
+            Kokkos::deep_copy( exec, _host, _step );
+            exec.fence( "VOF pressure convergence" );
+            return _host().iterations;
+        }
+#endif
         // Older CUDA runtimes have no conditional graph nodes.
         while ( _host().iterations < limit )
         {
@@ -87,7 +95,6 @@ class PressureCycle
                 break;
             Kokkos::deep_copy( _host().previous, _norm );
         }
-#endif
         return _host().iterations;
     }
 
@@ -106,7 +113,10 @@ class PressureCycle
         const auto step = _step;
         const Kokkos::RangePolicy<Kokkos::Cuda, Kokkos::IndexType<int>> rows(
             exec, 0, projection._owned );
-        hierarchy.apply( exec, r, z, norm );
+        if ( projection._multigrid )
+            projection._multigrid->apply( exec, r, z, norm );
+        else
+            hierarchy.apply( exec, r, z, norm );
         Kokkos::parallel_for(
             "vof_pressure_direction", rows, KOKKOS_LAMBDA( int i ) {
                 const Scalar previous = step().previous;
@@ -126,7 +136,8 @@ class PressureCycle
             KOKKOS_LAMBDA( int i, Scalar& maximum ) {
                 const Scalar denom = energy();
                 const Scalar alpha =
-                    denom > 0 && Kokkos::isfinite( denom )
+                    denom > 0 && Kokkos::isfinite( denom ) && norm() > 0 &&
+                            Kokkos::isfinite( norm() )
                         ? norm() / denom
                         : std::numeric_limits<Scalar>::infinity();
                 x( i ) += alpha * direction( i );
@@ -154,7 +165,12 @@ class PressureCycle
         // Reserve reduction storage on a private stream. Only the initial
         // capture uses this stream, subsequent launches use the solver stream.
         Kokkos::Cuda().fence( "VOF pressure coefficients" );
-        hierarchy.apply( _capture, projection._residual, projection._z, _norm );
+        if ( projection._multigrid )
+            projection._multigrid->apply( _capture, projection._residual,
+                                          projection._z, _norm );
+        else
+            hierarchy.apply( _capture, projection._residual, projection._z,
+                             _norm );
         _capture.fence();
         cudaGraph_t graph = nullptr;
         check( cudaGraphCreate( &graph, 0 ) );
@@ -198,6 +214,7 @@ class PressureCycle
     Kokkos::Cuda _capture =
         Kokkos::Experimental::partition_space( Kokkos::Cuda(), 1 ).front();
 #endif
+    bool _cuda_graph;
     cudaGraphExec_t _graph = nullptr;
     Kokkos::View<PressureIteration> _step{ "pressure_iteration" };
     Kokkos::View<PressureIteration, Kokkos::CudaHostPinnedSpace> _host{

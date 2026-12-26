@@ -5,8 +5,12 @@
 */
 #include "vof/pressure_projection.hpp"
 
+#include "linear_solver/conjugate_gradient.hpp"
+#include "linear_solver/octree_multigrid.hpp"
 #ifdef KOKKOS_ENABLE_CUDA
 #include "vof/pressure_cycle.hpp"
+#else
+#include "linear_solver/distributed_multigrid.hpp"
 #endif
 
 #include <bit>
@@ -22,7 +26,8 @@ namespace vof
 {
 
 //---------------------------------------------------------------------------//
-PressureProjection::PressureProjection( const Mesh& mesh )
+PressureProjection::PressureProjection( const Mesh& mesh,
+                                        linear::MultigridOptions options )
     : _grid( mesh.globalGrid() )
     , _comm( _grid->comm() )
     , _n( mesh.blockCells() )
@@ -69,9 +74,23 @@ PressureProjection::PressureProjection( const Mesh& mesh )
     _volume = sum( _volume );
     connectBlocks( neighbor, widths, transitions );
 #ifdef KOKKOS_ENABLE_CUDA
-    _cycle = std::make_unique<PressureCycle>();
-    _cycle->hierarchy.build( mesh, neighbor, transitions );
+    _cycle = std::make_unique<PressureCycle>( options.cuda_graph );
+    if ( !options.enabled )
+        _cycle->hierarchy.build( mesh, neighbor, transitions );
 #endif
+    if ( options.enabled && _grid->commSize() == 1 )
+    {
+        std::vector<linear::Multigrid::Leaf> leaves;
+        for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+        {
+            const auto& leaf = _grid->localLeaf( b );
+            leaves.push_back( { leaf.level, static_cast<int>( leaf.coord[0] ),
+                                static_cast<int>( leaf.coord[1] ),
+                                static_cast<int>( leaf.coord[2] ) } );
+        }
+        _multigrid = std::make_unique<linear::OctreeMultigrid>();
+        _multigrid->build( _n, leaves, neighbor, transitions, options );
+    }
     if ( bits )
     {
         auto planes = Kokkos::create_mirror_view( _stencil.neighbor );
@@ -119,6 +138,12 @@ PressureProjection::PressureProjection( const Mesh& mesh )
     _residual = Values( "pressure_residual", _owned );
     _ap = Values( "pressure_action", _owned );
     _z = Values( "preconditioned_residual", _owned );
+#ifndef KOKKOS_ENABLE_CUDA
+    if ( options.enabled && _grid->commSize() > 1 )
+        _distributed = std::make_unique<linear::DistributedMultigrid>(
+            mesh, _stencil, options, _imports, _exports, _begin_import,
+            _begin_export, _ghost, _source );
+#endif
 }
 
 //---------------------------------------------------------------------------//
@@ -490,8 +515,11 @@ int PressureProjection::solve( Scalar dt, Scalar tolerance, int max_iterations )
     auto error = residual( dt );
     if ( error.maximum <= tolerance )
         return 0;
+    if ( _multigrid )
+        _multigrid->update( _stencil );
 #ifdef KOKKOS_ENABLE_CUDA
-    _cycle->hierarchy.update( Kokkos::Cuda(), _diagonal, _stencil.weight );
+    if ( !_multigrid )
+        _cycle->hierarchy.update( Kokkos::Cuda(), _diagonal, _stencil.weight );
     int it = 0;
     while ( it < max_iterations && std::isfinite( error.maximum ) )
     {
@@ -503,61 +531,53 @@ int PressureProjection::solve( Scalar dt, Scalar tolerance, int max_iterations )
             return it;
     }
 #else
-    const auto x = _impulse;
-    const auto r = _residual;
-    const auto z = _z;
+    if ( _distributed )
+        _distributed->update();
     const auto h = _h;
     const auto stencil = _stencil;
     const auto direction = _direction;
     const auto ap = _ap;
-    const auto energy = _energy;
-    Scalar prev = 0;
-    for ( int it = 1; it <= max_iterations; ++it )
+    const auto precondition = [&]()
     {
-        const Scalar rz = gaussSeidel();
-        const Scalar beta = prev > 0 ? rz / prev : 0;
-        Kokkos::parallel_for(
-            "vof_pressure_direction", _owned, KOKKOS_LAMBDA( int i ) {
-                const Scalar preconditioned = z( i );
-                direction( i ) = beta == 0
-                                     ? preconditioned
-                                     : preconditioned + beta * direction( i );
-            } );
+        if ( _distributed )
+            return _distributed->apply( _residual, _z );
+        if ( !_multigrid )
+            return gaussSeidel();
+        _multigrid->apply( Kokkos::DefaultExecutionSpace{}, _residual, _z,
+                           _energy );
+        return _energy();
+    };
+    const auto energy = [&]()
+    {
+        if ( _distributed )
+            return _distributed->energy( direction, ap );
         exchange( direction );
+        Scalar local;
         Kokkos::parallel_reduce(
             "vof_pressure_energy", _owned,
             KOKKOS_LAMBDA( int i, Scalar& dot ) {
                 ap( i ) = stencil.apply( i, direction );
                 dot += direction( i ) * ap( i );
             },
-            energy );
-        energy() = sum( energy() );
-        Kokkos::parallel_reduce(
-            "vof_pressure_update", _owned,
-            KOKKOS_LAMBDA( int i, Defect& defect ) {
-                const Scalar denom = energy();
-                const Scalar alpha =
-                    denom > 0 && Kokkos::isfinite( denom )
-                        ? rz / denom
-                        : std::numeric_limits<Scalar>::infinity();
-                x( i ) += alpha * direction( i );
-                r( i ) -= alpha * ap( i );
-                defect.add( r( i ), h( i ), dt );
-            },
-            error );
-        globalMaximum( error );
-        if ( !std::isfinite( error.maximum ) )
-            break;
-        prev = rz;
-        if ( error.maximum <= tolerance )
+            local );
+        return sum( local );
+    };
+    const auto measure = KOKKOS_LAMBDA( int i, Scalar r )
+    {
+        return dt * Kokkos::abs( r ) / ( h( i ) * h( i ) * h( i ) );
+    };
+    const int it = linear::conjugateGradient(
+        _owned, _impulse, _residual, _z, direction, ap, tolerance,
+        max_iterations, error.maximum, precondition, energy, measure,
+        [&]( Scalar local )
         {
-            // Recurrence residuals can drift at a large density ratio.
-            error = residual( dt );
-            if ( error.maximum <= tolerance )
-                return it;
-            prev = 0;
-        }
-    }
+            Defect defect{ local };
+            globalMaximum( defect );
+            return defect.maximum;
+        },
+        [&]() { return residual( dt ).maximum; } );
+    if ( it >= 0 )
+        return it;
 #endif
     throw std::runtime_error(
         "VOF projection failed to converge, max |dt div u| / tolerance = " +

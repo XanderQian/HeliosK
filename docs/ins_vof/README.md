@@ -22,7 +22,9 @@
 
 三维 `ins_vof` 支持 CPU 多进程和单进程单 GPU。使用已启用 CUDA 的 Kokkos 和配套的编译器，按[构建指南](../guide.md)配置 `HELIOSK_DIM=3`、`HELIOSK_MODEL=ins_vof`。设置 `CUDA_VISIBLE_DEVICES` 选择一张卡后，直接运行 `heliosk examples/tin_droplet_3d.yaml`。
 
-[压力投影](../../src/vof/pressure_projection.cpp)在重网格后重建邻接。对于边长为 2 的幂的立方块，GPU 只存储六个边界面的邻居索引。CPU 使用块内对称 Gauss–Seidel 预条件，GPU 使用[加性几何多重网格](../../src/vof/pressure_multigrid.cpp)。每次投影都按当前密度更新粗网格系数，保留粗面与四个细面之间的耦合。
+[压力投影](../../src/vof/pressure_projection.cpp)在重网格后重建邻接。对于边长为 2 的幂的立方块，GPU 只存储六个边界面的邻居索引。默认情况下，CPU 使用块内对称 Gauss–Seidel 预条件，GPU 使用[加性几何多重网格](../../src/vof/pressure_multigrid.cpp)。每次投影都按当前密度更新粗网格系数，保留粗面与四个细面之间的耦合。
+
+将 `projection.preconditioner` 设为 `mlmg` 可在 CPU、CPU 多进程和单卡 CUDA 上使用[多层几何多重网格](../guide.md#multilevel-pressure-projection)。该选项保持原有压力方程和真实散度判据。V 循环跨越叶块和基础网格，支持加权 Jacobi 和 Chebyshev 平滑。多进程版本在首次限制后将粗网格集中到 rank 0，使用较大网格时应为该进程预留粗算子内存。
 
 用 CUDA 12.4 及以上版本编译时，[PCG 迭代](../../src/vof/pressure_cycle.hpp)由 GPU 上的条件图节点控制，要求驱动支持该功能。旧版工具链编译的程序由主机判断收敛。两种路径都重新计算真实残差，检验 `max |dt div(u)|`。VOF 压力求解独立于 SSPRK3 的 `amr.cuda_graph` 设置。
 

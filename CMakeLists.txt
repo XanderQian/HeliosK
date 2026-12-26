@@ -104,7 +104,11 @@ if(HELIOSK_MODEL STREQUAL "ins_vof")
     message(FATAL_ERROR "ins_vof supports host and CUDA Kokkos builds")
   endif()
   target_sources(heliosk_core PRIVATE src/solver/incompressible_vof.cpp
-    src/vof/pressure_projection.cpp src/vof/pressure_multigrid.cpp)
+    src/vof/pressure_projection.cpp src/vof/pressure_multigrid.cpp
+    src/linear_solver/multigrid.cpp src/linear_solver/octree_multigrid.cpp)
+  if(NOT Kokkos_ENABLE_CUDA)
+    target_sources(heliosk_core PRIVATE src/linear_solver/distributed_multigrid.cpp)
+  endif()
   add_executable(extract_vof_slice tools/extract_vof_slice.cpp)
   target_include_directories(extract_vof_slice SYSTEM PRIVATE "${SILO_INCLUDE_DIR}")
   target_link_libraries(extract_vof_slice PRIVATE silo)
@@ -176,7 +180,7 @@ set(heliosk_multiphase_sources
   test/physics/test_ionization.cpp test/laser/test_metal_optics.cpp
   test/laser/test_laser_source.cpp)
 file(GLOB heliosk_vof_sources RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
-  CONFIGURE_DEPENDS "test/vof/*.cpp")
+  CONFIGURE_DEPENDS "test/vof/*.cpp" "test/linear_solver/*.cpp")
 list(APPEND heliosk_vof_sources test/io/test_vof_checkpoint.cpp
   test/solver/test_incompressible_vof.cpp)
 
