@@ -26,8 +26,10 @@ namespace advection_test
 template <class F>
 void cells( const Mesh& mesh, F&& f )
 {
-    const auto low = mesh.blockLowCorners();
-    const auto h = mesh.blockCellSizes();
+    const auto low = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace{}, mesh.blockLowCorners() );
+    const auto h = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{},
+                                                        mesh.blockCellSizes() );
     const int g = mesh.haloWidth();
     const auto n = mesh.blockCells();
     for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
@@ -48,7 +50,8 @@ inline void refineRightHalf( Mesh& mesh )
 {
     using Flag = Cabana::Grid::RefineFlag;
     std::vector<Flag> flags( mesh.numLocalBlocks(), Flag::Keep );
-    const auto low = mesh.blockLowCorners();
+    const auto low = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace{}, mesh.blockLowCorners() );
     for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
         if ( low( b, 0 ) >= 0.5 )
             flags[b] = Flag::Refine;
@@ -84,7 +87,8 @@ TEST_CASE( "A translating sphere conserves phase volume, momentum and uniform "
     for ( int step = 0; step < steps; ++step )
         advect( state, previous, flux, velocity, mesh, properties, dt, step );
 
-    const auto q = state.view();
+    const auto q = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{},
+                                                        state.view() );
     Scalar integral[6]{}; // volume, three momenta, shape error, wrapped volume
     Scalar error[2]{};
     advection_test::cells(
@@ -140,8 +144,9 @@ TEST_CASE( "A pure phase carries steady shear and damps by the discrete "
         old( "old", mesh.localGrid() );
     Faces<4> flux( mesh.localGrid() );
     Faces<1> velocity( mesh.localGrid() );
-    const auto q = state.view();
+    const auto q = Kokkos::create_mirror_view( state.view() );
     const auto w = faceViews( velocity );
+    const auto shear = Kokkos::create_mirror_view( w[0] );
     Kokkos::deep_copy( w[1], Scalar( 0 ) );
     Kokkos::deep_copy( w[2], Scalar( 0 ) );
     const Scalar h = mesh.cellSize( 0 );
@@ -158,13 +163,16 @@ TEST_CASE( "A pure phase carries steady shear and damps by the discrete "
                                        std::sin( 2 * physics::pi * x[1] );
                                    q( b, i, j, k, 0 ) = c;
                                    q( b, i, j, k, 1 ) = rho * ux;
-                                   w[0]( b, i, j, k, 0 ) = ux;
-                                   w[0]( b, i + 1, j, k, 0 ) = ux;
+                                   shear( b, i, j, k, 0 ) = ux;
+                                   shear( b, i + 1, j, k, 0 ) = ux;
                                } );
+        Kokkos::deep_copy( state.view(), q );
+        Kokkos::deep_copy( w[0], shear );
         REQUIRE( stableStep( mesh, velocity, properties, 0.5, 1 ) ==
                  Catch::Approx( dt ) );
         advect( state, old, flux, velocity, mesh, properties, dt, 0 );
         diffuse( state, flux, mesh, properties, dt );
+        Kokkos::deep_copy( q, state.view() );
         const Scalar factor =
             1 - 4 * nu * dt / ( h * h ) *
                     std::pow( std::sin( physics::pi * h ), 2 );
@@ -241,9 +249,11 @@ TEST_CASE( "Fine ghosts split a mixed parent PLIC up to block and wall corners",
     advection_test::refineRightHalf( mesh );
     const PhaseProperties properties{ 10000, 1, 0, 0, 0 };
     MixtureState state( "plane", mesh.localGrid() );
-    const auto q = state.view();
-    const auto h = mesh.blockCellSizes();
-    const auto low = mesh.blockLowCorners();
+    const auto q = Kokkos::create_mirror_view( state.view() );
+    const auto h = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{},
+                                                        mesh.blockCellSizes() );
+    const auto low = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace{}, mesh.blockLowCorners() );
     const int g = mesh.haloWidth();
     const auto n = mesh.blockCells();
     Kokkos::deep_copy( q, std::numeric_limits<Scalar>::quiet_NaN() );
@@ -259,7 +269,9 @@ TEST_CASE( "Fine ghosts split a mixed parent PLIC up to block and wall corners",
                                q( b, i, j, k, 1 ) = properties.density( c );
                                q( b, i, j, k, 2 ) = q( b, i, j, k, 3 ) = 0;
                            } );
+    Kokkos::deep_copy( state.view(), q );
     fillBoundary( state, mesh, true, PhaseTransfer{ properties } );
+    Kokkos::deep_copy( q, state.view() );
     int count = 0;
     Scalar error = 0;
     for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
@@ -286,6 +298,46 @@ TEST_CASE( "Fine ghosts split a mixed parent PLIC up to block and wall corners",
 }
 
 //---------------------------------------------------------------------------//
+TEST_CASE( "A split VOF sweep refluxes only its own face direction",
+           "[vof][advection][amr][mpi]" )
+{
+    Mesh mesh( MPI_COMM_WORLD, { 0, 0, 0 }, { 1, 1, 1 }, { 16, 16, 16 },
+               { true, true, true }, 4, 1, { 8, 8, 8 } );
+    advection_test::refineRightHalf( mesh );
+    const auto& grid = *mesh.globalGrid();
+    const int g = mesh.haloWidth();
+    const auto n = mesh.blockCells();
+    Faces<4> flux( mesh.localGrid() );
+    const auto x = flux.flux<0>().view();
+    const auto values = Kokkos::create_mirror_view( x );
+    Kokkos::deep_copy( values, Scalar( -1 ) );
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+        if ( grid.localLeaf( b ).level == 1 )
+            for ( int j = g; j < g + n[1]; ++j )
+                for ( int k = g; k < g + n[2]; ++k )
+                    values( b, g, j, k, 0 ) = ( j - g ) % 2 ? 2 : 4;
+    Kokkos::deep_copy( x, values );
+
+    // At x = 1/2 the fine values average to three. A transverse sweep
+    // must leave the old coarse value untouched, including across ranks.
+    for ( int axis : { 1, 0 } )
+    {
+        flux.synchronize( {}, axis );
+        Kokkos::deep_copy( values, x );
+        int matches = 0;
+        for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+            if ( grid.localLeaf( b ).level == 0 )
+                for ( int j = g; j < g + n[1]; ++j )
+                    for ( int k = g; k < g + n[2]; ++k )
+                        matches += values( b, g + n[0], j, k, 0 ) ==
+                                   ( axis == 1 ? -1 : 3 );
+        MPI_Allreduce( MPI_IN_PLACE, &matches, 1, MPI_INT, MPI_SUM,
+                       MPI_COMM_WORLD );
+        REQUIRE( matches == 16 * 16 );
+    }
+}
+
+//---------------------------------------------------------------------------//
 TEST_CASE( "An oblique liquid sheet crosses mixed coarse-fine faces in both "
            "directions",
            "[vof][advection][amr][mpi]" )
@@ -299,8 +351,9 @@ TEST_CASE( "An oblique liquid sheet crosses mixed coarse-fine faces in both "
     Faces<4> flux( mesh.localGrid() );
     Faces<1> velocity( mesh.localGrid() );
     const auto w = faceViews( velocity );
-    const auto q = state.view();
-    const auto h = mesh.blockCellSizes();
+    const auto q = Kokkos::create_mirror_view( state.view() );
+    const auto h = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{},
+                                                        mesh.blockCellSizes() );
     constexpr int steps = 12;
     constexpr Scalar width = 0.36;
     // The two faces of the periodic sheet cannot intersect the same cell.
@@ -326,6 +379,7 @@ TEST_CASE( "An oblique liquid sheet crosses mixed coarse-fine faces in both "
                                        q( b, i, j, k, d + 1 ) =
                                            properties.density( c ) * u[d];
                                } );
+        Kokkos::deep_copy( state.view(), q );
         const Scalar dt =
             stableStep( mesh, velocity, properties, 0.4, 1, &flux );
         REQUIRE( dt == Catch::Approx( 0.4 / ( 32 * 1.75 ) ) );
@@ -333,6 +387,7 @@ TEST_CASE( "An oblique liquid sheet crosses mixed coarse-fine faces in both "
             advect( state, old, flux, velocity, mesh, properties, dt, step,
                     true );
 
+        Kokkos::deep_copy( q, state.view() );
         Scalar integral[5]{}; // Liquid volume, momenta and shape error.
         Scalar error[2]{};    // Bounds and velocity.
         advection_test::cells(
@@ -381,7 +436,10 @@ TEST_CASE( "A zero net coarse face speed still admits subface inflow",
     Faces<4> flux( mesh.localGrid() );
     Faces<1> velocity( mesh.localGrid() );
     const auto w = faceViews( velocity );
-    const auto levels = mesh.blockLevels();
+    const auto levels = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace{}, mesh.blockLevels() );
+    const auto x_speed = Kokkos::create_mirror_view( w[0] );
+    const auto y_speed = Kokkos::create_mirror_view( w[1] );
     const int g = mesh.haloWidth();
     Kokkos::deep_copy( w[2], Scalar( 0 ) );
     advection_test::cells(
@@ -390,9 +448,11 @@ TEST_CASE( "A zero net coarse face speed still admits subface inflow",
         {
             const Scalar ux = levels( b ) ? ( ( j - g ) % 2 ? 0.5 : -0.5 ) : 0;
             const Scalar uy = levels( b ) ? 0 : 1;
-            w[0]( b, i, j, k, 0 ) = w[0]( b, i + 1, j, k, 0 ) = ux;
-            w[1]( b, i, j, k, 0 ) = w[1]( b, i, j + 1, k, 0 ) = uy;
+            x_speed( b, i, j, k, 0 ) = x_speed( b, i + 1, j, k, 0 ) = ux;
+            y_speed( b, i, j, k, 0 ) = y_speed( b, i, j + 1, k, 0 ) = uy;
         } );
+    Kokkos::deep_copy( w[0], x_speed );
+    Kokkos::deep_copy( w[1], y_speed );
     // The coarse cell receives a full y flux plus 1/2 on half its x face.
     const Scalar dt = 0.4 / 16;
     REQUIRE( stableStep( mesh, velocity, properties, 0.4, 1 ) ==

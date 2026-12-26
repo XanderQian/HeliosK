@@ -73,10 +73,6 @@ inline void advect( MixtureState& state, MixtureState& previous, Faces<4>& flux,
     const auto h = mesh.blockCellSizes();
     const auto w = faceViews( velocity );
     const auto f = faceViews( flux );
-    Kokkos::deep_copy( old, q );
-    for ( int d = 0; d < 3; ++d )
-        Kokkos::deep_copy( f[d], Scalar( 0 ) );
-
     const int order[6][3] = { { 0, 1, 2 }, { 1, 2, 0 }, { 2, 0, 1 },
                               { 2, 1, 0 }, { 1, 0, 2 }, { 0, 2, 1 } };
     for ( int sweep = 0; sweep < 3; ++sweep )
@@ -121,7 +117,7 @@ inline void advect( MixtureState& state, MixtureState& previous, Faces<4>& flux,
                     fd( b, i, j, k, a + 1 ) = mass * ( u + distance * slope );
                 }
             } );
-        flux.synchronize();
+        flux.synchronize( {}, d );
 
         int bad = 0;
         Kokkos::parallel_reduce(
@@ -132,6 +128,11 @@ inline void advect( MixtureState& state, MixtureState& previous, Faces<4>& flux,
                 const Scalar r = dt / h( b, d );
                 const Scalar dilatation =
                     wd( b, hi[0], hi[1], hi[2], 0 ) - wd( b, i, j, k, 0 );
+                // Only owned cells contribute the frozen split source.
+                // Save them before the first update, without copying halos.
+                if ( sweep == 0 )
+                    for ( int m = 0; m < 4; ++m )
+                        old( b, i, j, k, m ) = q( b, i, j, k, m );
                 const Scalar c0 = old( b, i, j, k, 0 );
                 const Scalar indicator = c0 >= 0.5 ? 1 : 0;
                 const Scalar multiplier =

@@ -33,8 +33,10 @@ Mesh octree()
 template <class F>
 void cells( const Mesh& mesh, F&& f )
 {
-    const auto dx = mesh.blockCellSizes();
-    const auto low = mesh.blockLowCorners();
+    const auto dx = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace{}, mesh.blockCellSizes() );
+    const auto low = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace{}, mesh.blockLowCorners() );
     const int g = mesh.haloWidth();
     for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
         for ( int i = g; i < g + 8; ++i )
@@ -46,6 +48,15 @@ void cells( const Mesh& mesh, F&& f )
                        low( b, 1 ) + h * ( j - g + 0.5 ),
                        low( b, 2 ) + h * ( k - g + 0.5 ) );
                 }
+}
+
+auto faceSpeeds( const Faces<1>& velocity )
+{
+    const auto v = faceViews( velocity );
+    return std::array{
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{}, v[0] ),
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{}, v[1] ),
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{}, v[2] ) };
 }
 
 Scalar maximum( Scalar value )
@@ -73,7 +84,7 @@ TEST_CASE( "Composite projection conserves normal flux across periodic, "
         curvature( "curvature", mesh.localGrid() );
     Kokkos::deep_copy( p.view(), Scalar( 0 ) );
     Faces<1> speeds( mesh.localGrid() );
-    const auto q = state.view();
+    const auto q = Kokkos::create_mirror_view( state.view() );
     projection_test::cells(
         mesh,
         [&]( int b, int i, int j, int k, Scalar, Scalar x, Scalar y, Scalar z )
@@ -86,6 +97,7 @@ TEST_CASE( "Composite projection conserves normal flux across periodic, "
             q( b, i, j, k, 3 ) = rho * ( x + z );
         } );
 
+    Kokkos::deep_copy( state.view(), q );
     PressureProjection solve( mesh );
     constexpr Scalar dt = 0.005, tol = 1.e-10;
     REQUIRE_THROWS_AS(
@@ -94,7 +106,7 @@ TEST_CASE( "Composite projection conserves normal flux across periodic, "
     const int it =
         solve.project( state, p, curvature, speeds, properties, dt, tol, 700 );
     REQUIRE( it > 0 );
-    const auto u = faceViews( speeds );
+    auto u = projection_test::faceSpeeds( speeds );
     Scalar residual = 0, wall = 0;
     projection_test::cells(
         mesh,
@@ -114,6 +126,7 @@ TEST_CASE( "Composite projection conserves normal flux across periodic, "
     REQUIRE( projection_test::maximum( residual ) <= tol * 1.001 );
     REQUIRE( projection_test::maximum( wall ) == 0 );
     speeds.synchronize();
+    u = projection_test::faceSpeeds( speeds );
     Scalar mismatch = 0;
     projection_test::cells(
         mesh,
@@ -143,7 +156,9 @@ TEST_CASE(
     Cells<1> pressure( "pressure", mesh.localGrid() ),
         curvature( "curvature", mesh.localGrid() );
     Faces<1> speeds( mesh.localGrid() );
-    const auto q = state.view(), p = pressure.view(), kap = curvature.view();
+    const auto q = Kokkos::create_mirror_view( state.view() );
+    const auto p = Kokkos::create_mirror_view( pressure.view() );
+    const auto kap = Kokkos::create_mirror_view( curvature.view() );
     constexpr Scalar dt = 0.01, kappa = 8;
     const Scalar translation[3] = { 0.125, -0.25, 0 };
     Scalar sums[2]{};
@@ -169,11 +184,16 @@ TEST_CASE(
                 q( b, i, j, k, d + 1 ) =
                     properties.density( c ) * translation[d];
         } );
+    Kokkos::deep_copy( state.view(), q );
+    Kokkos::deep_copy( pressure.view(), p );
+    Kokkos::deep_copy( curvature.view(), kap );
     MPI_Allreduce( MPI_IN_PLACE, sums, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );
     PressureProjection solve( mesh );
     solve.project( state, pressure, curvature, speeds, properties, dt, 1.e-13,
                    700 );
-    const auto u = faceViews( speeds );
+    auto u = projection_test::faceSpeeds( speeds );
+    Kokkos::deep_copy( q, state.view() );
+    Kokkos::deep_copy( p, pressure.view() );
     Scalar motion = 0, pressure_error = 0;
     projection_test::cells(
         mesh,
@@ -219,25 +239,27 @@ TEST_CASE( "Constant capillary jump balances across a sharp coarse-fine face",
     Cells<1> pressure( "pressure", mesh.localGrid() ),
         kappa( "curvature", mesh.localGrid() );
     Faces<1> velocity( mesh.localGrid() );
-    const auto q = state.view();
+    const auto q = Kokkos::create_mirror_view( state.view() );
     Kokkos::deep_copy( q, Scalar( 0 ) );
     Kokkos::deep_copy( pressure.view(), Scalar( 0 ) );
     Kokkos::deep_copy( kappa.view(), Scalar( 6 ) );
     projection_test::cells( mesh, [&]( int b, int i, int j, int k, Scalar,
                                        Scalar, Scalar, Scalar z )
                             { q( b, i, j, k, 0 ) = z < 0.5; } );
+    Kokkos::deep_copy( state.view(), q );
     PressureProjection projection( mesh );
     projection.project( state, pressure, kappa, velocity, properties, 0.01,
                         1.e-13, 700 );
     Scalar error = 0, motion = 0;
-    const auto w = faceViews( velocity );
+    const auto w = projection_test::faceSpeeds( velocity );
+    const auto p = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{},
+                                                        pressure.view() );
     projection_test::cells(
         mesh,
         [&]( int b, int i, int j, int k, Scalar, Scalar, Scalar, Scalar z )
         {
             const Scalar exact = ( z < 0.5 ? 3 : -3 ) * properties.sigma;
-            error = std::max(
-                error, std::abs( pressure.view()( b, i, j, k, 0 ) - exact ) );
+            error = std::max( error, std::abs( p( b, i, j, k, 0 ) - exact ) );
             for ( int d = 0; d < 3; ++d )
                 motion = std::max( motion, std::abs( w[d]( b, i, j, k, 0 ) ) );
         } );

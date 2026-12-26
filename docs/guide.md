@@ -153,7 +153,7 @@ If Open MPI buffers the progress display, add `--output :raw` to `mpiexec`.
 
 ### Single-rank and MPI plotfiles
 
-Compressible solvers use synchronous Silo output by default, with one mesh
+Solvers use synchronous Silo output by default, with one mesh
 per leaf. The writer puts the global index in the root file before its last
 close. In MPI runs the last writer of file group zero creates this index.
 
@@ -334,7 +334,7 @@ diffuse-interface setup and the expected periods. The
 [sharp-interface case](../examples/oscillating_drop_sharp_2d.yaml) also
 supports one refinement level on top of its 128 × 128 mesh.
 
-The 3D incompressible model requires MPI and a CPU Kokkos backend. To run the
+The 3D incompressible model supports CPU MPI and single-rank CUDA. To run the
 [static tin droplet](../examples/tin_static_3d.yaml) on eight ranks, use
 
 ```bash
@@ -346,6 +346,19 @@ OMP_NUM_THREADS=1 OMP_PROC_BIND=false mpiexec -np 8 \
   ./build/ins-vof/heliosk_tests --order decl
 OMP_NUM_THREADS=1 mpiexec -np 8 ./build/ins-vof/heliosk examples/tin_static_3d.yaml
 ```
+
+For a single GPU, configure the same model with CUDA-enabled Kokkos and its
+matching compiler. Select one device with `CUDA_VISIBLE_DEVICES` and run
+`heliosk examples/tin_droplet_3d.yaml` directly. The projection uses Jacobi
+preconditioning on CUDA and block symmetric Gauss–Seidel on CPU. Both
+check the maximum absolute time step times projected divergence against
+`projection.tolerance` after recomputing the pressure residual.
+
+VOF uses `output.directory` and `output.plot_interval` (steps). It accepts
+the same `format`, `merge_blocks` and `asynchronous` options as the
+[other solvers](#single-rank-and-mpi-plotfiles). Keep unmerged Silo output
+for fixed-block readers such as `extract_vof_slice --cells`. Checkpoints
+remain independent of the plot format and contain the projected face speeds.
 
 The [refinement example](../examples/tin_predictive_3d.yaml) tracks sheets,
 rims, ligaments and necks between regrids. See the

@@ -127,7 +127,18 @@ output: {directory: static_drop}
     REQUIRE( readDropletInput( node ).fragment_interval == 20 );
     node["output"]["fragment_interval"] = 1;
     REQUIRE( readDropletInput( node ).fragment_interval == 1 );
-    REQUIRE( readDropletInput( node ).plot_interval == 20 );
+    REQUIRE( readDropletInput( node ).output.plot_interval == 20 );
+    auto plot = YAML::Clone( node );
+    plot["output"]["format"] = "hdf5";
+    plot["output"]["merge_blocks"] = true;
+    plot["output"]["asynchronous"] = true;
+    const auto output = readDropletInput( plot ).output;
+    REQUIRE( output.format == io::PlotFormat::Hdf5 );
+    REQUIRE( output.merge_blocks );
+    REQUIRE( output.asynchronous );
+    REQUIRE( output.plot_interval == 20 );
+    plot["output"]["format"] = "invalid";
+    REQUIRE_THROWS_AS( readDropletInput( plot ), std::invalid_argument );
     node["output"]["fragment_interval"] = -1;
     REQUIRE_THROWS_AS( readDropletInput( node ), std::invalid_argument );
     node["output"]["fragment_interval"] = 0;
@@ -159,10 +170,9 @@ TEST_CASE( "Static sphere pressure from the computed height curvature",
     Cells<1> pressure( "pressure", mesh.localGrid() ),
         kappa( "curvature", mesh.localGrid() );
     Faces<1> velocity( mesh.localGrid() );
-    const auto p = pressure.view();
-    const auto h = mesh.blockCellSizes();
-    const auto low = mesh.blockLowCorners();
-    Kokkos::deep_copy( p, Scalar( 0 ) );
+    const auto h = mesh.blockCellSizes<Kokkos::HostSpace>();
+    const auto low = mesh.blockLowCorners<Kokkos::HostSpace>();
+    Kokkos::deep_copy( pressure.view(), Scalar( 0 ) );
     initialize( state, mesh, properties, drop );
     Cells<3> patch( "sphere_geometry", mesh.localGrid() );
     const auto methods = computeCurvature( state, mesh, kappa, patch );
@@ -170,7 +180,13 @@ TEST_CASE( "Static sphere pressure from the computed height curvature",
     constexpr Scalar dt = 0.001;
     projection.project( state, pressure, kappa, velocity, properties, dt,
                         1.e-12, 1000 );
-    const auto w = faceViews( velocity );
+    const auto p = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                        pressure.view() );
+    const auto faces = faceViews( velocity );
+    const std::array w{
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), faces[0] ),
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), faces[1] ),
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), faces[2] ) };
     Scalar result[4] = {}, peak = 0;
     for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
         for ( int i = 4; i < 12; ++i )

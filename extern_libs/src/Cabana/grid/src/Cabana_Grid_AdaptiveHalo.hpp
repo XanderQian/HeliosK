@@ -546,11 +546,22 @@ struct DeviceFluxPackFunctor
     Kokkos::Array<FaceView, NSD> fviews;
     Scalar* send_out = nullptr;
     int num_local = 0;
+    int axis = -1;
 
     KOKKOS_INLINE_FUNCTION void operator()( const long w ) const
     {
         const int ti = face_patches( w );
         const DeviceFacePatchTask& t = tasks( ti );
+        const long base = t.data_offset + ( w - t.cell_offset ) * ncomp;
+        if ( axis >= 0 && t.dir != axis )
+        {
+            // A split sweep only defines one directional flux. Preserve
+            // MPI message offsets without reading any other direction.
+            if ( ti >= num_local )
+                for ( int m = 0; m < ncomp; ++m )
+                    send_out[base + m] = Scalar( 0 );
+            return;
+        }
         int i = 0;
         int j = 0;
         int k = 0;
@@ -576,7 +587,6 @@ struct DeviceFluxPackFunctor
 
         const FaceView& fv = fviews[t.dir];
         const int fb = t.fine_local_id;
-        const long base = t.data_offset + ( w - t.cell_offset ) * ncomp;
         // One scalar accumulation per component avoids the halo state's
         // register-array cap. Face fluxes may include extra capillary fields.
         for ( int m = 0; m < ncomp; ++m )
@@ -617,11 +627,14 @@ struct DeviceFluxUnpackFunctor
     int ncomp = 0;
     Kokkos::Array<FaceView, NSD> fviews;
     const Scalar* in = nullptr;
+    int axis = -1;
 
     KOKKOS_INLINE_FUNCTION void operator()( const long w ) const
     {
         const int ti = face_patches( w );
         const DeviceFacePatchTask& t = tasks( ti );
+        if ( axis >= 0 && t.dir != axis )
+            return;
         int i = 0;
         int j = 0;
         int k = 0;
@@ -1875,7 +1888,7 @@ class AdaptiveFluxSync
 
     template <class FaceView>
     void synchronize( const std::array<FaceView, num_space_dim>& face_views,
-                      const execution_space& exec = {} ) const
+                      const execution_space& exec = {}, int axis = -1 ) const
     {
         if ( _dev_pack_patches.extent( 0 ) == 0 &&
              _dev_recv_patches.extent( 0 ) == 0 )
@@ -1938,6 +1951,7 @@ class AdaptiveFluxSync
             pf.fviews = kfviews;
             pf.send_out = _dev_send_values.data();
             pf.num_local = static_cast<int>( _local_tasks.size() );
+            pf.axis = axis;
             Kokkos::parallel_for(
                 "flux_sync_pack",
                 FaceRange( exec, 0, _dev_pack_patches.extent( 0 ) ), pf );
@@ -1985,8 +1999,9 @@ class AdaptiveFluxSync
             }
             if ( _dev_recv_patches.extent( 0 ) > 0 )
             {
-                unpack_f uf{ _dev_unpack_recv, _dev_recv_patches, _num_comp,
-                             kfviews, _dev_recv_values.data() };
+                unpack_f uf{
+                    _dev_unpack_recv, _dev_recv_patches,       _num_comp,
+                    kfviews,          _dev_recv_values.data(), axis };
                 Kokkos::parallel_for(
                     "flux_sync_unpack_recv",
                     FaceRange( exec, 0, _dev_recv_patches.extent( 0 ) ), uf );

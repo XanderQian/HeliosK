@@ -78,6 +78,13 @@ struct Layer
     Scalar rate; //! Integral of normal strain over the liquid interval.
 };
 
+//! Occupied interval on a single block, before joining AMR neighbours.
+struct BlockLayer
+{
+    int block, i, j, first, last;
+    Scalar thickness, rate;
+};
+
 struct Segment
 {
     Column column;
@@ -102,6 +109,8 @@ std::vector<Record> gather( const Mesh& mesh, const std::vector<Record>& local,
     static_assert( std::is_trivially_copyable_v<Record> );
     const auto grid = mesh.globalGrid();
     const int size = grid->commSize(), rank = grid->commRank();
+    if ( size == 1 )
+        return local;
     const auto n = static_cast<unsigned long long>( local.size() );
     std::vector<unsigned long long> sizes( size );
     MPI_Allgather( &n, 1, MPI_UNSIGNED_LONG_LONG, sizes.data(), 1,
@@ -149,54 +158,97 @@ inline std::vector<Segment> segments( const Mesh& mesh,
     const auto n = mesh.blockCells();
     const int u = ( axis + 1 ) % 3, v = ( axis + 2 ) % 3;
     const int g = mesh.haloWidth();
+    const auto h = mesh.blockCellSizes();
+    const int columns = mesh.numLocalBlocks() * n[u] * n[v];
+    // Count connected intervals along each block column. The prefix sum
+    // preserves column order and avoids transferring dry cells or ghosts.
+    Kokkos::View<Index*> offsets(
+        Kokkos::view_alloc( Kokkos::WithoutInitializing, "vof_layer_offsets" ),
+        columns );
+    Index count = 0;
+    Kokkos::parallel_scan(
+        "vof_count_layers", columns,
+        KOKKOS_LAMBDA( int column, Index& offset, bool final_pass ) {
+            if ( final_pass )
+                offsets( column ) = offset;
+            const int b = column / ( n[u] * n[v] );
+            int p[3];
+            p[u] = g + column / n[v] % n[u];
+            p[v] = g + column % n[v];
+            bool occupied = false;
+            for ( int k = 0; k < n[axis]; ++k )
+            {
+                p[axis] = g + k;
+                const bool wet = q( b, p[0], p[1], p[2], 0 ) > 1.e-12;
+                offset += wet && !occupied;
+                occupied = wet;
+            }
+        },
+        count );
+    Kokkos::View<BlockLayer*> layers(
+        Kokkos::view_alloc( Kokkos::WithoutInitializing, "vof_block_layers" ),
+        count );
+    const bool predict = velocity != nullptr;
+    Kokkos::parallel_for(
+        "vof_integrate_layers", columns, KOKKOS_LAMBDA( int column ) {
+            Index offset = offsets( column );
+            if ( offset ==
+                 ( column + 1 < columns ? offsets( column + 1 ) : count ) )
+                return;
+            const int b = column / ( n[u] * n[v] );
+            const int i = column / n[v] % n[u], j = column % n[v];
+            const Scalar dx = h( b, axis );
+            int p[3];
+            p[u] = g + i;
+            p[v] = g + j;
+            int first = -1;
+            Scalar thickness = 0, rate = 0;
+            for ( int k = 0; k <= n[axis]; ++k )
+            {
+                p[axis] = g + k;
+                const Scalar c = k < n[axis] ? q( b, p[0], p[1], p[2], 0 ) : 0;
+                if ( c > 1.e-12 )
+                {
+                    if ( first < 0 )
+                        first = k;
+                    thickness += c * dx;
+                    if ( predict )
+                    {
+                        const Scalar lower = normal( b, p[0], p[1], p[2], 0 );
+                        ++p[axis];
+                        rate +=
+                            c * ( normal( b, p[0], p[1], p[2], 0 ) - lower );
+                    }
+                }
+                else if ( first >= 0 )
+                {
+                    layers( offset++ ) = { b, i, j, first, k, thickness, rate };
+                    first = -1;
+                    thickness = rate = 0;
+                }
+            }
+        } );
+    const auto intervals =
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), layers );
+    const auto& grid = *mesh.globalGrid();
     std::vector<Segment> local;
-    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+    local.reserve( count );
+    for ( Index l = 0; l < count; ++l )
     {
-        const auto& block = mesh.globalGrid()->localLeaf( b );
+        const auto& layer = intervals( l );
+        const auto& block = grid.localLeaf( layer.block );
         const int level = block.level;
-        const Scalar dx = mesh.cellSize( level, axis );
         const Index stride = Index( 1 ) << ( mesh.maxLevel() - level );
         const auto start = [&]( int d )
         { return Index( block.coord[d] ) * n[d]; };
-        for ( int i = 0; i < n[u]; ++i )
-            for ( int j = 0; j < n[v]; ++j )
-            {
-                int p[3];
-                p[u] = g + i;
-                p[v] = g + j;
-                int first = 0;
-                Scalar h = 0, rate = 0;
-                for ( int k = 0; k <= n[axis]; ++k )
-                {
-                    p[axis] = g + k;
-                    const Scalar c =
-                        k < n[axis] ? q( b, p[0], p[1], p[2], 0 ) : 0;
-                    if ( c > 1.e-12 )
-                    {
-                        if ( h == 0 )
-                            first = k;
-                        h += c * dx;
-                        if ( velocity )
-                        {
-                            const Scalar lower =
-                                normal( b, p[0], p[1], p[2], 0 );
-                            ++p[axis];
-                            rate += c * ( normal( b, p[0], p[1], p[2], 0 ) -
-                                          lower );
-                        }
-                    }
-                    else if ( h > 0 )
-                    {
-                        local.push_back(
-                            { { level, start( u ) + i, start( v ) + j },
-                              { ( start( axis ) + first ) * stride,
-                                ( start( axis ) + k ) * stride, h, level,
-                                rate } } );
-                        h = rate = 0;
-                    }
-                }
-            }
+        local.push_back(
+            { { level, start( u ) + layer.i, start( v ) + layer.j },
+              { ( start( axis ) + layer.first ) * stride,
+                ( start( axis ) + layer.last ) * stride, layer.thickness, level,
+                layer.rate } } );
     }
+    if ( grid.commSize() == 1 )
+        return local;
     return gather( mesh, local, true );
 }
 

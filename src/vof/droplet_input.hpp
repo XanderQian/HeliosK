@@ -17,6 +17,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include "amr/amr_config.hpp"
+#include "io/plot_schedule.hpp"
 #include "laser/ablation_pressure.hpp"
 #include "laser/laser_source.hpp"
 #include "laser/surface_absorption.hpp"
@@ -42,10 +43,10 @@ struct DropletInput
     laser::SurfaceAbsorption optical_surface;
     laser::AblationPressure ablation;
     Scalar end, max_dt, cfl, tolerance;
-    int max_steps, iterations, level, interval, plot_interval,
-        fragment_interval, geometry_interval, checkpoint_interval,
-        checkpoint_keep, segment_steps;
-    std::string directory, restart;
+    int max_steps, iterations, level, interval, fragment_interval,
+        geometry_interval, checkpoint_interval, checkpoint_keep, segment_steps;
+    io::SiloConfig output;
+    std::string restart;
     bool fragments;
 
     //! Four height-function layers, a donor and the maximum front travel.
@@ -64,7 +65,7 @@ inline void checkKeys( const YAML::Node& node, const std::string& section,
     for ( const auto& item : node )
     {
         const auto key = item.first.as<std::string>();
-        if ( !std::ranges::contains( keys, key ) )
+        if ( std::ranges::find( keys, key ) == keys.end() )
             throw std::invalid_argument( "Unknown " + section +
                                          " key: " + key );
     }
@@ -95,7 +96,8 @@ inline DropletInput readDropletInput( const YAML::Node& root )
                { "end", "max_dt", "max_steps", "cfl", "segment_steps" } );
     checkKeys( projection, "projection", { "tolerance", "max_iterations" } );
     checkKeys( output, "output",
-               { "directory", "plot_interval", "fragments", "fragment_interval",
+               { "directory", "plot_interval", "format", "merge_blocks",
+                 "asynchronous", "fragments", "fragment_interval",
                  "geometry_interval", "checkpoint_interval",
                  "checkpoint_keep" } );
     DropletInput cfg{};
@@ -203,8 +205,15 @@ inline DropletInput readDropletInput( const YAML::Node& root )
     cfg.cfl = time["cfl"].as<Scalar>( 0.4 );
     cfg.tolerance = projection["tolerance"].as<Scalar>( 1.e-11 );
     cfg.iterations = projection["max_iterations"].as<int>( 1000 );
-    cfg.directory = output["directory"].as<std::string>();
-    cfg.plot_interval = output["plot_interval"].as<int>( 0 );
+    cfg.output.output_dir = output["directory"].as<std::string>();
+    cfg.output.plot_interval = output["plot_interval"].as<int>( 0 );
+    const auto format = output["format"].as<std::string>( "silo" );
+    if ( format == "hdf5" )
+        cfg.output.format = io::PlotFormat::Hdf5;
+    else if ( format != "silo" )
+        throw std::invalid_argument( "output.format must be silo or hdf5" );
+    cfg.output.merge_blocks = output["merge_blocks"].as<bool>( false );
+    cfg.output.asynchronous = output["asynchronous"].as<bool>( false );
     cfg.checkpoint_interval = output["checkpoint_interval"].as<int>( 0 );
     cfg.checkpoint_keep = output["checkpoint_keep"].as<int>( 2 );
     if ( cfg.checkpoint_interval < 0 || cfg.checkpoint_keep < 1 ||
@@ -214,9 +223,9 @@ inline DropletInput readDropletInput( const YAML::Node& root )
             "Expected nonnegative checkpoint_interval and segment_steps, "
             "positive checkpoint_keep and checkpointing for segmented runs" );
     cfg.fragment_interval =
-        output["fragment_interval"].as<int>( cfg.plot_interval );
+        output["fragment_interval"].as<int>( cfg.output.plot_interval );
     cfg.geometry_interval =
-        output["geometry_interval"].as<int>( cfg.plot_interval );
+        output["geometry_interval"].as<int>( cfg.output.plot_interval );
     if ( cfg.geometry_interval < 0 ||
          ( output["geometry_interval"] && cfg.geometry_interval > 0 &&
            !cfg.geometry.enabled ) )
@@ -348,8 +357,8 @@ inline DropletInput readDropletInput( const YAML::Node& root )
          !positive( cfg.cfl ) || cfg.cfl > 0.5 || cfg.max_steps <= 0 ||
          cfg.iterations <= 0 || !positive( cfg.tolerance ) ||
          cfg.tolerance > 1.e-6 || cfg.interval <= 0 || cfg.level < 0 ||
-         cfg.level > 16 || cfg.plot_interval < 0 || cfg.fragment_interval < 0 ||
-         cfg.directory.empty() )
+         cfg.level > 16 || cfg.output.plot_interval < 0 ||
+         cfg.fragment_interval < 0 || cfg.output.output_dir.empty() )
         throw std::invalid_argument(
             "Invalid time, projection, AMR or output parameters" );
     for ( int d = 0; d < 3; ++d )

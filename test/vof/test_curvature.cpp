@@ -4,6 +4,7 @@
   \brief Restoring force and early evolution of a standing capillary wave.
 */
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iostream>
 
@@ -38,9 +39,13 @@ TEST_CASE( "An inviscid capillary wave accelerates toward equilibrium and "
     Faces<1> velocity( mesh.localGrid() );
     Faces<4> flux( mesh.localGrid() );
     PressureProjection projection( mesh );
-    const auto q = state.view();
-    const auto w = faceViews( velocity );
-    const auto low = mesh.blockLowCorners();
+    const auto q = Kokkos::create_mirror_view( state.view() );
+    const auto faces = faceViews( velocity );
+    const std::array w{ Kokkos::create_mirror_view( faces[0] ),
+                        Kokkos::create_mirror_view( faces[1] ),
+                        Kokkos::create_mirror_view( faces[2] ) };
+    const auto low = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace{}, mesh.blockLowCorners() );
     const auto n = mesh.blockCells();
     const int g = mesh.haloWidth();
 
@@ -72,6 +77,8 @@ TEST_CASE( "An inviscid capillary wave accelerates toward equilibrium and "
             q( b, i, j, k, 0 ) = std::clamp( 0.5 + ( eta - z ) / h, 0., 1. );
         } );
 
+    Kokkos::deep_copy( state.view(), q );
+
     // Zero normal velocity at the two lids gives coth(k H) for the added
     // inertia of each phase. The linear mode satisfies a'' = -omega^2 a.
     const Scalar inertia =
@@ -92,6 +99,9 @@ TEST_CASE( "An inviscid capillary wave accelerates toward equilibrium and "
                             tolerance, 1000 );
         advect( state, old, flux, velocity, mesh, properties, dt, step );
 
+        Kokkos::deep_copy( q, state.view() );
+        for ( int d = 0; d < 3; ++d )
+            Kokkos::deep_copy( w[d], faces[d] );
         Scalar sums[3]{}; // Liquid volume, height and vertical velocity modes.
         Scalar defect = 0;
         int invalid = 0;
@@ -187,25 +197,30 @@ TEST_CASE(
     MixtureState state( "planar_sheet", mesh.localGrid() );
     Cells<1> kappa( "curvature", mesh.localGrid() );
     Cells<3> patch( "patch", mesh.localGrid() );
-    const auto q = state.view();
+    const auto q = Kokkos::create_mirror_view( state.view() );
+    const auto low = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace{}, mesh.blockLowCorners() );
     Kokkos::deep_copy( q, Scalar( 0 ) );
     for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
         for ( int i = 4; i < 12; ++i )
             for ( int j = 4; j < 12; ++j )
                 for ( int k = 4; k < 12; ++k )
-                    q( b, i, j, k, 0 ) = mesh.blockLowCorners()( b, 2 ) < 0.5;
+                    q( b, i, j, k, 0 ) = low( b, 2 ) < 0.5;
+    Kokkos::deep_copy( state.view(), q );
     const auto methods = computeCurvature( state, mesh, kappa, patch );
     long long aligned = methods.back();
     MPI_Allreduce( MPI_IN_PLACE, &aligned, 1, MPI_LONG_LONG_INT, MPI_SUM,
                    MPI_COMM_WORLD );
     REQUIRE( aligned == 2 * 16 * 16 );
+    const auto values = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace{}, kappa.view() );
     Scalar peak = 0;
     for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
         for ( int i = 4; i < 12; ++i )
             for ( int j = 4; j < 12; ++j )
                 for ( int k = 4; k < 12; ++k )
-                    peak = std::max(
-                        peak, std::abs( kappa.view()( b, i, j, k, 0 ) ) );
+                    peak =
+                        std::max( peak, std::abs( values( b, i, j, k, 0 ) ) );
     MPI_Allreduce( MPI_IN_PLACE, &peak, 1, MPI_DOUBLE, MPI_MAX,
                    MPI_COMM_WORLD );
     REQUIRE( peak == 0 );

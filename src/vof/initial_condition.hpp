@@ -87,6 +87,7 @@ KOKKOS_INLINE_FUNCTION
 Portion liquidPortion( const Point& x, const Point& dx, Scalar half_length,
                        Scalar wave_number = 0, Scalar modulation = 0 )
 {
+    constexpr Scalar pi = physics::pi;
     Scalar near2 = 0, far2 = 0;
     const bool filament = wave_number > 0;
     for ( int d = filament ? 1 : 0; d < 3; ++d )
@@ -103,8 +104,7 @@ Portion liquidPortion( const Point& x, const Point& dx, Scalar half_length,
     {
         const Scalar phase = Kokkos::acos( Kokkos::cos( wave_number * x[0] ) );
         const Scalar delta = wave_number * dx[0] / 2;
-        rmin += modulation *
-                Kokkos::cos( Kokkos::min( phase + delta, physics::pi ) );
+        rmin += modulation * Kokkos::cos( Kokkos::min( phase + delta, pi ) );
         rmax += modulation *
                 Kokkos::cos( Kokkos::max( phase - delta, Scalar( 0 ) ) );
     }
@@ -119,8 +119,7 @@ Portion liquidPortion( const Point& x, const Point& dx, Scalar half_length,
     Point moment{};
     // Each interval spans at most half a period. Thus each branch of
     // cos(k x) = (r_contact - 1)/modulation contributes at most one cut.
-    const int panels =
-        1 + static_cast<int>( wave_number * dx[0] / physics::pi );
+    const int panels = 1 + static_cast<int>( wave_number * dx[0] / pi );
     for ( int panel = 0; panel < panels; ++panel )
     {
         const Scalar lo = x[0] + dx[0] * ( Scalar( panel ) / panels - 0.5 );
@@ -142,7 +141,7 @@ Portion liquidPortion( const Point& x, const Point& dx, Scalar half_length,
                     if ( Kokkos::abs( c ) > 1 )
                         continue;
                     const Scalar phase = sign * Kokkos::acos( c );
-                    const Scalar period = 2 * physics::pi;
+                    const Scalar period = 2 * pi;
                     const Scalar index =
                         Kokkos::floor( ( wave_number * lo - phase ) / period ) +
                         1;
@@ -397,6 +396,7 @@ struct Impulse
 */
 class SurfaceImpulse
 {
+  public:
     struct Mode
     {
         Scalar cosine, sine;  //! Surface impulse coefficients in Pa s.
@@ -409,7 +409,6 @@ class SurfaceImpulse
         Point gradient;
     };
 
-  public:
     static constexpr int max_degree = 32;
     SurfaceImpulse() = default;
 
@@ -575,7 +574,9 @@ class SurfaceImpulse
 
     int _degree = -1;
     Scalar _speed = 0;
-    Kokkos::View<Mode*, Kokkos::HostSpace> _modes;
+    // The host integrates the pulse and the initialization kernel reads
+    // these coefficients once per mesh. No time-step data lives here.
+    Kokkos::View<Mode*, Kokkos::SharedSpace> _modes;
 };
 
 } // namespace droplet

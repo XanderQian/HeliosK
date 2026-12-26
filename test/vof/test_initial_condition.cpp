@@ -215,9 +215,12 @@ TEST_CASE( "A supplied impulse replaces the prescribed kick across MPI blocks",
     sampleQuadrupole( impulse,
                       []( droplet::Point p ) { return 3 + 4 * p[0] * p[1]; } );
     initialize( state, mesh, properties, initial, impulse );
-    const auto q = state.view();
-    const auto low = mesh.blockLowCorners();
-    const auto dx = mesh.blockCellSizes();
+    const auto q = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{},
+                                                        state.view() );
+    const auto low = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace{}, mesh.blockLowCorners() );
+    const auto dx = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace{}, mesh.blockCellSizes() );
     const int g = mesh.haloWidth();
     int count = 0;
     Scalar error = 0;

@@ -187,8 +187,54 @@ void transferFields( const std::string& path, const Mesh& mesh,
         throw std::overflow_error( "VOF block exceeds MPI count range" );
     const int batch = std::max<std::size_t>( 1, ( 4u << 20 ) / bytes );
     const auto offset = prefixSize( mesh.numGlobalBlocks() );
-    std::vector<Scalar> records( stride *
-                                 std::min( mesh.numLocalBlocks(), batch ) );
+    Kokkos::View<Scalar*, MixtureState::FieldMemory> leaves(
+        Kokkos::ViewAllocateWithoutInitializing( "vof_checkpoint" ),
+        stride * std::min( mesh.numLocalBlocks(), batch ) );
+    const auto records = Kokkos::create_mirror_view( leaves );
+    // Keep the original i,j,k record order and both copies of shared faces.
+    // Each cell or face owns one disjoint range in the block record.
+    const auto transfer = [&]( int first, int count )
+    {
+        const auto span = std::make_pair( std::size_t( 0 ), count * stride );
+        const auto host = Kokkos::subview( records, span );
+        const auto values = Kokkos::subview( leaves, span );
+        if constexpr ( Reading )
+            Kokkos::deep_copy( values, host );
+        Kokkos::parallel_for(
+            "vof_checkpoint_fields",
+            Kokkos::MDRangePolicy<Kokkos::Rank<4>, Kokkos::IndexType<int>>(
+                { 0, 0, 0, 0 }, { count, n[0] + 1, n[1] + 1, n[2] + 1 } ),
+            KOKKOS_LAMBDA( int l, int i, int j, int k ) {
+                const int b = first + l;
+                Scalar* row = values.data() + l * stride;
+                const auto visit = [&]( int pos, Scalar& value )
+                {
+                    if constexpr ( Reading )
+                        value = row[pos];
+                    else
+                        row[pos] = value;
+                };
+                if ( i < n[0] && j < n[1] && k < n[2] )
+                {
+                    const int index = 5 * ( ( i * n[1] + j ) * n[2] + k );
+                    for ( int m = 0; m < 4; ++m )
+                        visit( index + m, q( b, i + g, j + g, k + g, m ) );
+                    visit( index + 4, p( b, i + g, j + g, k + g, 0 ) );
+                }
+                int start = 5 * n[0] * n[1] * n[2];
+                for ( int d = 0; d < 3; ++d )
+                {
+                    const int nx = n[0] + ( d == 0 ), ny = n[1] + ( d == 1 ),
+                              nz = n[2] + ( d == 2 );
+                    if ( i < nx && j < ny && k < nz )
+                        visit( start + ( i * ny + j ) * nz + k,
+                               w[d]( b, i + g, j + g, k + g, 0 ) );
+                    start += nx * ny * nz;
+                }
+            } );
+        if constexpr ( !Reading )
+            Kokkos::deep_copy( host, values );
+    };
     MPI_File file;
     const int mode = Reading ? MPI_MODE_RDONLY : MPI_MODE_WRONLY;
     int ok = MPI_File_open( comm, path.c_str(), mode, MPI_INFO_NULL, &file ) ==
@@ -205,6 +251,8 @@ void transferFields( const std::string& path, const Mesh& mesh,
         if constexpr ( Reading )
             ok = MPI_File_read_at( file, position, records.data(), size,
                                    MPI_BYTE, &status ) == MPI_SUCCESS;
+        else
+            transfer( first, count );
         for ( int l = 0; l < count && ok; ++l )
         {
             Scalar* row = records.data() + l * stride;
@@ -220,28 +268,6 @@ void transferFields( const std::string& path, const Mesh& mesh,
                     ok = 0;
                     break;
                 }
-            auto* current = row;
-            const auto visit = [&]( Scalar& value )
-            {
-                if constexpr ( Reading )
-                    value = *current++;
-                else
-                    *current++ = value;
-            };
-            const int b = first + l;
-            for ( int i = g; i < g + n[0]; ++i )
-                for ( int j = g; j < g + n[1]; ++j )
-                    for ( int k = g; k < g + n[2]; ++k )
-                    {
-                        for ( int m = 0; m < 4; ++m )
-                            visit( q( b, i, j, k, m ) );
-                        visit( p( b, i, j, k, 0 ) );
-                    }
-            for ( int d = 0; d < 3; ++d )
-                for ( int i = g; i < g + n[0] + ( d == 0 ); ++i )
-                    for ( int j = g; j < g + n[1] + ( d == 1 ); ++j )
-                        for ( int k = g; k < g + n[2] + ( d == 2 ); ++k )
-                            visit( w[d]( b, i, j, k, 0 ) );
             if constexpr ( !Reading )
                 row[stride - 1] = std::bit_cast<Scalar>( digest() );
         }
@@ -252,6 +278,9 @@ void transferFields( const std::string& path, const Mesh& mesh,
         ok = ok &&
              MPI_Get_count( &status, MPI_BYTE, &transferred ) == MPI_SUCCESS &&
              transferred == size;
+        if constexpr ( Reading )
+            if ( ok )
+                transfer( first, count );
     }
     if constexpr ( !Reading )
         ok = MPI_File_sync( file ) == MPI_SUCCESS && ok;
@@ -268,8 +297,8 @@ inline std::string write( const Mesh& mesh, const MixtureState& state,
     const auto grid = mesh.globalGrid();
     const auto comm = grid->comm();
     std::ostringstream name;
-    name << cfg.directory << "/chk" << std::setw( 8 ) << std::setfill( '0' )
-         << instant.step << ".hkv";
+    name << cfg.output.output_dir << "/chk" << std::setw( 8 )
+         << std::setfill( '0' ) << instant.step << ".hkv";
     const auto path = name.str();
     const auto pending = path + ".part";
     const int count = mesh.numGlobalBlocks();

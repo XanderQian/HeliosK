@@ -46,4 +46,4 @@ Set `HELIOSK_MODEL` and `HELIOSK_DIM` at configure time. Use a separate build di
 | `navier_stokes` | [Viscous compressible flow](docs/guide.md#viscous-flow) | 2D, 3D | [Lid-driven cavity](examples/cavity_re1000.yaml) · [Viscous cylinder](examples/cylinder_ns_mach3.yaml) |
 | `two_phase` | [Conservative level set](docs/two_phase.md) | 2D, 3D | [Droplet transport](examples/two_phase_droplet_2d.yaml) |
 | `sharp_interface` | [Ghost fluid method](docs/sharp_interface.md) | 2D | [Oscillating drop](examples/oscillating_drop_sharp_2d.yaml) |
-| `ins_vof` | [Incompressible geometric VOF](docs/ins_vof/README.md) | 3D, CPU | [Tin droplet](examples/tin_static_3d.yaml) |
+| `ins_vof` | [Incompressible geometric VOF](docs/ins_vof/README.md) | 3D, CPU MPI or single GPU | [Tin droplet](examples/tin_static_3d.yaml) |

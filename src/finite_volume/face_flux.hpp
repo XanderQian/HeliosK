@@ -64,13 +64,16 @@ class FaceFlux
     //! and inconclusive LF splits. Includes repeated block faces.
     auto limitCounts() const { return _limit_counts; }
 
-    //! Synchronize fine face fluxes onto coarse-fine interfaces (no-op when
-    //! max_level == 0).
-    void synchronize( const ExecutionSpace& exec = {} ) const
+    //! Synchronize fine fluxes onto coarse faces. A split sweep can
+    //! restrict the exchange to its own axis. Defaults to all axes.
+    void synchronize( const ExecutionSpace& exec = {}, int axis = -1 ) const
     {
         std::apply(
-            [this, &exec]( const auto&... faces )
-            { _flux_sync.synchronize( std::array{ faces.view()... }, exec ); },
+            [this, &exec, axis]( const auto&... faces )
+            {
+                _flux_sync.synchronize( std::array{ faces.view()... }, exec,
+                                        axis );
+            },
             _fluxes );
     }
 

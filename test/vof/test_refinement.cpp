@@ -18,8 +18,8 @@ namespace refinement_test
 template <class F>
 void cells( const Mesh& mesh, F fn )
 {
-    const auto low = mesh.blockLowCorners();
-    const auto h = mesh.blockCellSizes();
+    const auto low = mesh.blockLowCorners<Kokkos::HostSpace>();
+    const auto h = mesh.blockCellSizes<Kokkos::HostSpace>();
     const auto n = mesh.blockCells();
     const int g = mesh.haloWidth();
     for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
@@ -133,7 +133,7 @@ TEST_CASE(
                { false, false, false }, 4, 1, { 8, 8, 8 } );
     const PhaseProperties properties{ 7000, 0.7, 0, 0, 0 };
     MixtureState state( "planar", mesh.localGrid() );
-    auto q = state.view();
+    auto q = Kokkos::create_mirror_view( state.view() );
     auto exact = []( Scalar x, Scalar dx )
     { return std::clamp( ( 3.25 / 16 - x ) / dx, 0., 1. ); };
     refinement_test::cells(
@@ -145,6 +145,7 @@ TEST_CASE(
             for ( int m = 1; m < 4; ++m )
                 q( b, i, j, k, m ) = properties.density( c ) * m;
         } );
+    Kokkos::deep_copy( state.view(), q );
     using Flag = Cabana::Grid::RefineFlag;
     for ( int pass = 0; pass < 2; ++pass )
     {
@@ -162,7 +163,8 @@ TEST_CASE(
             *grid, state.array(), *mesh.localGrid(), next.array(),
             PhaseTransfer{ properties } );
         state = std::move( next );
-        q = state.view();
+        q = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                 state.view() );
         Scalar error = 0;
         refinement_test::cells(
             mesh,
@@ -198,8 +200,9 @@ TEST_CASE( "Dynamic AMR protects the interface across a periodic seam",
     REQUIRE( regrid( mesh, state, properties, 6 ) );
     REQUIRE( mesh.numGlobalBlocks() > 64 );
     REQUIRE( mesh.numGlobalBlocks() < 512 );
-    const auto q = state.view();
-    const auto level = mesh.blockLevels();
+    const auto q = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                        state.view() );
+    const auto level = mesh.blockLevels<Kokkos::HostSpace>();
     Scalar check[4] = {};
     refinement_test::cells(
         mesh,
