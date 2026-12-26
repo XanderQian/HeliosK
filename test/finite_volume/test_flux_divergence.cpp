@@ -1,4 +1,5 @@
 #include <cmath>
+#include <type_traits>
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -16,6 +17,7 @@
 #include "mesh/mesh.hpp"
 #include "model/eos/ideal_gas.hpp"
 #include "model/euler_model.hpp"
+#include "model/navier_stokes_model.hpp"
 
 using heliosk::Dim;
 using heliosk::Scalar;
@@ -255,4 +257,104 @@ TEST_CASE(
             check( a.template flux<2>(), b.template flux<2>() );
     };
     checkZ( split, complete );
+}
+
+TEST_CASE( "Total face flux matches separate WENO, stress and limiter passes",
+           "[equation][viscous][positivity]" )
+{
+    using NS = heliosk::model::NavierStokesModel<IdealGas>;
+    using Solver = HLLC<NS, PVRS<NS, Adiabatic<NS>>>;
+    using FieldT = Field<Scalar, Dim, NS::ncons()>;
+    namespace fv = heliosk::finite_volume;
+
+    std::array<Scalar, Dim> low{}, high{};
+    std::array<int, Dim> cells{}, blocks{};
+    std::array<bool, Dim> periodic{};
+    high.fill( 1 );
+    periodic.fill( true );
+    cells.fill( 16 );
+    blocks.fill( 8 );
+    if constexpr ( Dim == 3 )
+        cells[2] = blocks[2] = 1;
+    Mesh<Scalar, Dim> mesh( MPI_COMM_WORLD, low, high, cells, periodic,
+                            Weno5JS::requiredNumGhost(), 0, blocks );
+    NS::Params params;
+    params.shear_viscosity = 0.01;
+    params.bulk_viscosity = 0.002;
+    FieldT state( "state", mesh.localGrid() );
+    heliosk::initial_conditions::initializeCase(
+        mesh, state, params, heliosk::initial_conditions::Riemann2D<NS>{} );
+    state.fillGhosts();
+
+    const auto compare = []( const auto& actual, const auto& expected )
+    {
+        const auto a = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                            actual.view() );
+        const auto e = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                            expected.view() );
+        const auto own =
+            actual.indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
+        Scalar error = 0;
+        for ( long b = own.min( 0 ); b < own.max( 0 ); ++b )
+            for ( long i = own.min( 1 ); i < own.max( 1 ); ++i )
+                for ( long j = own.min( 2 ); j < own.max( 2 ); ++j )
+                    for ( long k = firstK( own ); k < pastLastK( own ); ++k )
+                        for ( int c = 0; c < NS::ncons(); ++c )
+                            error += std::abs( component( a, b, i, j, k, c ) -
+                                               component( e, b, i, j, k, c ) );
+        CHECK( error < 1e-10 );
+    };
+
+    const FieldT::ExecutionSpace exec;
+#ifdef KOKKOS_ENABLE_CUDA
+    Kokkos::View<Scalar, FieldT::FieldMemory> duration( "duration" );
+#endif
+    for ( bool viscous : { false, true } )
+        for ( Scalar dt : { 0., 0.001, 0.1 } )
+        {
+            CAPTURE( viscous, dt );
+            params.enabled = viscous;
+            FaceFlux<FieldT> split( mesh.localGrid() ),
+                total( mesh.localGrid() );
+            fv::computeEulerFlux<NS, Weno5JS, Solver>( split, state, params );
+            fv::addViscousFlux<NS>( split, state, mesh, params );
+            fv::limitFaceFluxes<NS>( state, split, mesh, params, dt );
+
+            heliosk::TimeStep step = dt;
+#ifdef KOKKOS_ENABLE_CUDA
+            if constexpr ( std::is_same_v<FieldT::ExecutionSpace,
+                                          Kokkos::Cuda> )
+            {
+                Kokkos::deep_copy( exec, duration, dt );
+                step = heliosk::TimeStep::fromDevice( duration.data() );
+            }
+#endif
+            fv::computeFaceFluxes<NS, Weno5JS, Solver>( total, state, mesh,
+                                                        params, step, exec );
+            exec.fence();
+            compare( total.flux<0>(), split.flux<0>() );
+            compare( total.flux<1>(), split.flux<1>() );
+            const auto compare_z = [&]( const auto& a, const auto& b )
+            {
+                if constexpr ( Dim == 3 )
+                    compare( a.template flux<2>(), b.template flux<2>() );
+            };
+            compare_z( total, split );
+
+            const auto a = Kokkos::create_mirror_view_and_copy(
+                Kokkos::HostSpace(), total.limitCounts() );
+            const auto e = Kokkos::create_mirror_view_and_copy(
+                Kokkos::HostSpace(), split.limitCounts() );
+            for ( int c = 0; c < 3; ++c )
+                CHECK( a( c ) == e( c ) );
+            // The long step deliberately triggers the limiter without
+            // attempting to advance the solution.
+            if ( dt > 0.01 )
+            {
+                unsigned long long limited = 0;
+                MPI_Allreduce( &a( 1 ), &limited, 1, MPI_UNSIGNED_LONG_LONG,
+                               MPI_SUM, MPI_COMM_WORLD );
+                CHECK( limited > 0 );
+            }
+        }
 }

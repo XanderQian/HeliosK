@@ -58,9 +58,9 @@ transfers conserved states when the mesh changes. The
 
 ### CUDA Graph replay
 
-Set `cuda_graph: true` inside the `amr` mapping to replay ghost preparation
-on a single CUDA rank. This option defaults to `false`. It works with uniform
-blocks and adaptive meshes in the Euler and Navier–Stokes solvers.
+Set `amr.cuda_graph: true` to replay a complete SSPRK3 step on a single CUDA
+rank with CUDA 12.4 or newer. This opt-in path supports Euler and Navier–Stokes
+on uniform or adaptive meshes, including static immersed walls.
 
 ```yaml
 amr:
@@ -71,16 +71,23 @@ amr:
   cuda_graph: true
 ```
 
-The solver records halo exchange, physical boundaries and immersed-wall
-extrapolation separately for each Runge–Kutta field. A change in mesh layout
-invalidates both recordings. Time-step selection, fluxes, state checks, laser
-deposition and regridding run outside the graph. CPU runs, multi-rank runs and
-other models keep the ordinary exchange path.
+The first step on each mesh runs normally to initialize the halo maps and
+cut-cell neighborhoods. The next step records and runs the graph. Subsequent
+steps reuse it until the layout changes or the current `evolve` call ends.
 
-Graph creation costs time at the start of each `evolve` call and after mesh
-changes. Compare complete time steps with replay on and off for your case.
-The narrower mixing halos, cached wall geometry and boundary block lists
-work independently of this option.
+Each replay reduces the acoustic and viscous stability limits together, clips
+the step to the next scheduled output or final time, and uses that same
+device time step throughout all three stages. Each stage fills ghosts,
+evaluates and synchronizes limited fluxes, redistributes small-cell updates
+and checks the Euler trial before combining it with the initial state.
+CUDA [conditional nodes](https://docs.nvidia.com/cuda/archive/12.4.0/cuda-c-programming-guide/index.html#conditional-graph-nodes)
+prevent later stages from running after a failed trial. The solver reports
+the offending cell and stops without retrying the step.
+
+Regridding, output and progress reporting stay on the host. CPU, multi-rank,
+older CUDA, laser-coupled and multiphase runs use ordinary time integration.
+Measure total elapsed time with replay on and off for the same mesh and output
+schedule. Frequent changes to the block layout increase the cost of recording.
 
 ## Source map
 
@@ -94,7 +101,7 @@ under [test](../test/) mirror the source modules.
 | Case setup | [Initial conditions](../src/initial_conditions/flow_cases.hpp), [domain boundaries](../src/boundary/physical_boundary.hpp), [immersed walls](../src/ibm/) |
 | State and material laws | [Conservation laws](../src/model/conservation_laws.hpp), [equations of state](../src/model/eos/), [ionization](../src/physics/ionization.hpp) |
 | Spatial discretization | [Face reconstruction](../src/hydro/reconstruction/), [Riemann fluxes](../src/hydro/riemann/), [flux divergence](../src/finite_volume/flux_divergence.hpp), [positivity](../src/hydro/positivity.hpp) |
-| Time integration | [CFL bounds](../src/time_integrator/cfl.hpp), [explicit Runge–Kutta stages](../src/time_integrator/explicit_runge_kutta.hpp) |
+| Time integration | [CFL bounds](../src/time_integrator/cfl.hpp), [explicit Runge–Kutta stages](../src/time_integrator/explicit_runge_kutta.hpp), [CUDA replay](../src/solver/ssprk3_graph.hpp) |
 | Material interfaces | [Conservative level set](../src/multiphase/conservative_level_set.hpp), [ghost fluid method](../src/multiphase/ghost_fluid.hpp), [PLIC](../src/vof/plic.hpp), [pressure projection](../src/vof/pressure_projection.hpp) |
 | Laser coupling | [Plasma energy deposition](../src/laser/energy_deposition.cpp), [surface pressure impulse](../src/laser/pressure_impulse.hpp) |
 | Shared operations | [Vector algebra and slope limiting](../src/math/), [mesh and fields](../src/mesh/), [refinement](../src/amr/), [input and output](../src/io/) |

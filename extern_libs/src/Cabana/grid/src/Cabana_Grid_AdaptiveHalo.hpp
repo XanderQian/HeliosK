@@ -32,6 +32,7 @@
 #include <map>
 #include <memory>
 #include <stdexcept>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 
@@ -64,20 +65,22 @@ KOKKOS_INLINE_FUNCTION int wrapOwnedCell( const int raw_idx, const int ng,
 // mirrored into flat device-resident tables once per regrid; pack/unpack
 // kernels then execute the full exchange without any host roundtrip.
 
-//! Device-compatible task descriptor: plain arrays only, no std:: types.
-struct DevicePatchTask
+//! Geometry shared by blocks with the same neighbor and refinement pattern.
+struct HaloPatchShape
 {
     int op = 0; //!< 0 = SameCopy, 1 = FineToCoarse, 2 = CoarseToFine
-    int src_gid = -1;
-    int dst_gid = -1;
     int delta[3] = { 0, 0, 0 };
     int dst_lo[3] = { 0, 0, 0 };
     int dst_hi[3] = { 0, 0, 0 };
     int coarse_pos[3] = { 0, 0, 0 };
-    long buf_offset = 0; //!< scalar offset into target pack buffer
-    long cell_offset =
-        0;          //!< prefix offset in cell units for work decomposition
-    int ncells = 0; //!< number of cells in the destination box
+    int ncells = 0;
+};
+
+struct HaloBlocks
+{
+    int src;
+    int dst;
+    long offset; //!< scalar offset in the original per-peer MPI message
 };
 
 //! Compile-time cap on components per cell for register-resident temporaries.
@@ -101,22 +104,38 @@ struct DeviceHaloCtx
     int level_nb[17 * 3] = {};
 };
 
-//! A sparse index into the flat cell range. Adjacent lanes read the same
-//! starting patch. Only groups crossing patch boundaries need to advance.
+//! A strip covers one or more cells on a power-of-two group of blocks.
+//! For LayoutLeft, consecutive lanes access the same cell of adjacent blocks.
+struct HaloStrip
+{
+    int shape;
+    int first_block;
+    int first_cell;
+    int block_shift;
+};
+
 template <class Space>
 struct DevicePatches
 {
     static constexpr int group_size = 32;
-    Kokkos::View<DevicePatchTask*, Space> tasks;
-    Kokkos::View<int*, Space> first;
-    long cells = 0;
+    Kokkos::View<HaloPatchShape*, Space> shapes;
+    Kokkos::View<HaloBlocks*, Space> blocks;
+    Kokkos::View<HaloStrip*, Space> strips;
 
-    KOKKOS_INLINE_FUNCTION const DevicePatchTask& patch( long cell ) const
+    long lanes() const
     {
-        int i = first( cell / group_size );
-        while ( cell >= tasks( i ).cell_offset + tasks( i ).ncells )
-            ++i;
-        return tasks( i );
+        return static_cast<long>( strips.extent( 0 ) ) * group_size;
+    }
+
+    KOKKOS_INLINE_FUNCTION const HaloPatchShape&
+    patch( const long w, int& block, int& cell ) const
+    {
+        const HaloStrip strip = strips( w / group_size );
+        const int lane = w % group_size;
+        block =
+            strip.first_block + ( lane & ( ( 1 << strip.block_shift ) - 1 ) );
+        cell = strip.first_cell + ( lane >> strip.block_shift );
+        return shapes( strip.shape );
     }
 };
 
@@ -160,54 +179,22 @@ deviceFindTask( const TaskView& tasks, const int ntasks, const long w ) noexcept
 }
 
 //---------------------------------------------------------------------------//
-//! Pack a single destination cell's components into the output buffer.
-//! Device cell packer: op 0 = SameCopy,
+//! Pack a single cell at a refinement transition.
 //! 1 = FineToCoarse restriction, 2 = CoarseToFine minmod-limited prolongation
 //! with admissibility-driven piecewise-constant fallback. One thread handles
 //! all components of the cell in registers (admissibility needs all of them).
 template <std::size_t NSD, class Scalar, class UView, class LevelsView,
           class Pred>
 KOKKOS_INLINE_FUNCTION void
-devicePackCell( const Impl::DevicePatchTask& t, const int i, const int j,
-                const int k, const Impl::DeviceHaloCtx& ctx,
+devicePackCell( const Impl::HaloPatchShape& t, const int sb, const int i,
+                const int j, const int k, const Impl::DeviceHaloCtx& ctx,
                 const LevelsView& levels, const UView& u, Scalar* out,
                 const Pred& is_admissible ) noexcept
 {
     const int ng = ctx.ng;
     const int hw = ctx.hw;
     const int ncomp = ctx.ncomp;
-    const int sb = t.src_gid;
     const int src_lvl = levels( sb );
-
-    if ( t.op == 0 ) // SameCopy
-    {
-        int s[3];
-        for ( std::size_t d = 0; d < 3; ++d )
-        {
-            if ( d >= NSD )
-            {
-                s[d] = 0;
-                continue;
-            }
-            const int p = ( d == 0 ? i : ( d == 1 ? j : k ) ) - t.dst_lo[d];
-            int raw =
-                ( t.delta[d] == -1 ) ? ( ng + ctx.bc[d] - hw + p ) : ( ng + p );
-            if ( ctx.periodic[d] && ctx.level_nb[src_lvl * 3 + d] == 1 )
-                raw = Impl::wrapOwnedCell( raw, ng, ctx.bc[d] );
-            s[d] = raw;
-        }
-        if constexpr ( NSD == 3 )
-        {
-            for ( int m = 0; m < ncomp; ++m )
-                out[m] = u( sb, s[0], s[1], s[2], m );
-        }
-        else
-        {
-            for ( int m = 0; m < ncomp; ++m )
-                out[m] = u( sb, s[0], s[1], m );
-        }
-        return;
-    }
 
     if ( t.op == 1 ) // FineToCoarse restriction
     {
@@ -403,30 +390,65 @@ struct DevicePackFunctor
 
     KOKKOS_INLINE_FUNCTION void operator()( const long w ) const
     {
-        const auto& t = patches.patch( w );
-        const int cell = static_cast<int>( w - t.cell_offset );
+        int block, cell;
+        const auto& t = patches.patch( w, block, cell );
+        if ( cell >= t.ncells )
+            return;
+        const auto& pair = patches.blocks( block );
         const int nx = t.dst_hi[0] - t.dst_lo[0];
         const int ny = t.dst_hi[1] - t.dst_lo[1];
         const int i = t.dst_lo[0] + cell % nx;
         const int j = t.dst_lo[1] + cell / nx % ny;
         const int k = NSD == 3 ? t.dst_lo[2] + cell / nx / ny : 0;
+        if ( t.op == 0 )
+        {
+            // Same-level neighbors differ by one block length. Only a thin
+            // periodic axis needs wrapping when the stencil spans it twice.
+            int src[3] = { i, j, k };
+            for ( std::size_t d = 0; d < NSD; ++d )
+            {
+                src[d] -= t.delta[d] * ctx.bc[d];
+                if ( ctx.bc[d] < ctx.hw && ctx.periodic[d] &&
+                     ctx.level_nb[levels( pair.src ) * 3 + d] == 1 )
+                    src[d] = wrapOwnedCell( src[d], ctx.ng, ctx.bc[d] );
+            }
+            for ( int m = 0; m < ctx.ncomp; ++m )
+            {
+                Scalar value;
+                if constexpr ( NSD == 3 )
+                    value = u( pair.src, src[0], src[1], src[2], m );
+                else
+                    value = u( pair.src, src[0], src[1], m );
+                if constexpr ( Local )
+                {
+                    if constexpr ( NSD == 3 )
+                        u( pair.dst, i, j, k, m ) = value;
+                    else
+                        u( pair.dst, i, j, m ) = value;
+                }
+                else
+                    send[pair.offset + static_cast<long>( cell ) * ctx.ncomp +
+                         m] = value;
+            }
+            return;
+        }
         if constexpr ( Local )
         {
             Scalar value[device_halo_max_comp];
-            devicePackCell<NSD, Scalar>( t, i, j, k, ctx, levels, u, value,
-                                         is_admissible );
+            devicePackCell<NSD, Scalar>( t, pair.src, i, j, k, ctx, levels, u,
+                                         value, is_admissible );
             for ( int m = 0; m < ctx.ncomp; ++m )
             {
                 if constexpr ( NSD == 3 )
-                    u( t.dst_gid, i, j, k, m ) = value[m];
+                    u( pair.dst, i, j, k, m ) = value[m];
                 else
-                    u( t.dst_gid, i, j, m ) = value[m];
+                    u( pair.dst, i, j, m ) = value[m];
             }
         }
         else
             devicePackCell<NSD, Scalar>(
-                t, i, j, k, ctx, levels, u,
-                send + t.buf_offset + static_cast<long>( cell ) * ctx.ncomp,
+                t, pair.src, i, j, k, ctx, levels, u,
+                send + pair.offset + static_cast<long>( cell ) * ctx.ncomp,
                 is_admissible );
     }
 };
@@ -441,20 +463,23 @@ struct DeviceUnpackFunctor
 
     KOKKOS_INLINE_FUNCTION void operator()( const long w ) const
     {
-        const auto& t = patches.patch( w );
-        const int cell = static_cast<int>( w - t.cell_offset );
+        int block, cell;
+        const auto& t = patches.patch( w, block, cell );
+        if ( cell >= t.ncells )
+            return;
+        const auto& pair = patches.blocks( block );
         const int nx = t.dst_hi[0] - t.dst_lo[0];
         const int ny = t.dst_hi[1] - t.dst_lo[1];
         const int i = t.dst_lo[0] + cell % nx;
         const int j = t.dst_lo[1] + cell / nx % ny;
         const int k = NSD == 3 ? t.dst_lo[2] + cell / nx / ny : 0;
-        const long base = t.buf_offset + static_cast<long>( cell ) * ncomp;
+        const long base = pair.offset + static_cast<long>( cell ) * ncomp;
         for ( int m = 0; m < ncomp; ++m )
         {
             if constexpr ( NSD == 3 )
-                u( t.dst_gid, i, j, k, m ) = in[base + m];
+                u( pair.dst, i, j, k, m ) = in[base + m];
             else
-                u( t.dst_gid, i, j, m ) = in[base + m];
+                u( pair.dst, i, j, m ) = in[base + m];
         }
     }
 };
@@ -503,29 +528,28 @@ struct DeviceFacePatchTask
     int fine_face_idx = 0;
     int coarse_lo[3] = { 0, 0, 0 };
     int coarse_hi[3] = { 0, 0, 0 };
-    int nfaces = 0;
     long data_offset = 0; //!< scalar offset into target value array
     long cell_offset = 0; //!< prefix offset in face units for work mapping
 };
 
-//! Flattened kernel averaging fine child fluxes into compact coarse patch
-//! slots.
+//! Average fine fluxes onto local coarse faces or into MPI messages.
+//! Each interface has one coarse writer, and a fine source cannot also be
+//! a coarse destination on the same oriented face.
 template <std::size_t NSD, class Scalar, class TaskView, class FaceView>
 struct DeviceFluxPackFunctor
 {
     TaskView tasks;
-    int ntasks = 0;
+    Kokkos::View<int*, typename TaskView::memory_space> face_patches;
     int ng = 0;
     int ncomp = 0;
     int rr[3] = { 1, 1, 1 };
     Kokkos::Array<FaceView, NSD> fviews;
-    Scalar* local_out = nullptr;
     Scalar* send_out = nullptr;
     int num_local = 0;
 
     KOKKOS_INLINE_FUNCTION void operator()( const long w ) const
     {
-        const int ti = deviceFindTask( tasks, ntasks, w );
+        const int ti = face_patches( w );
         const DeviceFacePatchTask& t = tasks( ti );
         int i = 0;
         int j = 0;
@@ -552,7 +576,6 @@ struct DeviceFluxPackFunctor
 
         const FaceView& fv = fviews[t.dir];
         const int fb = t.fine_local_id;
-        Scalar* out = ( ti < num_local ) ? local_out : send_out;
         const long base = t.data_offset + ( w - t.cell_offset ) * ncomp;
         // One scalar accumulation per component avoids the halo state's
         // register-array cap. Face fluxes may include extra capillary fields.
@@ -572,7 +595,15 @@ struct DeviceFluxPackFunctor
                     for ( int ox = 0; ox < rx; ++ox )
                         acc += fv( fb, fi0 + ox, fj0 + oy, m );
             }
-            out[base + m] = acc * inv_nsub;
+            if ( ti < num_local )
+            {
+                if constexpr ( NSD == 3 )
+                    fv( t.coarse_local_id, i, j, k, m ) = acc * inv_nsub;
+                else
+                    fv( t.coarse_local_id, i, j, m ) = acc * inv_nsub;
+            }
+            else
+                send_out[base + m] = acc * inv_nsub;
         }
     }
 };
@@ -582,14 +613,14 @@ template <std::size_t NSD, class Scalar, class TaskView, class FaceView>
 struct DeviceFluxUnpackFunctor
 {
     TaskView tasks;
-    int ntasks = 0;
+    Kokkos::View<int*, typename TaskView::memory_space> face_patches;
     int ncomp = 0;
     Kokkos::Array<FaceView, NSD> fviews;
     const Scalar* in = nullptr;
 
     KOKKOS_INLINE_FUNCTION void operator()( const long w ) const
     {
-        const int ti = deviceFindTask( tasks, ntasks, w );
+        const int ti = face_patches( w );
         const DeviceFacePatchTask& t = tasks( ti );
         int i = 0;
         int j = 0;
@@ -1199,46 +1230,66 @@ class AdaptiveHalo
         Impl::DevicePatches<device_memory_space> result;
         if ( tasks.empty() )
             return result;
-        result.tasks = device_view<Impl::DevicePatchTask>(
-            Kokkos::view_alloc( Kokkos::WithoutInitializing, "halo_patches" ),
+        // Keep the original block order within a shape. All lanes of a
+        // strip share the geometry, operation and interpolation stencil.
+        using Indices = std::array<int, num_space_dim>;
+        using Shape = std::tuple<PatchOp, Indices, Indices, Indices, Indices>;
+        std::map<Shape, std::vector<Impl::HaloBlocks>> groups;
+        for ( const auto& t : tasks )
+            groups[{ t.op, t.delta, t.dst_lo, t.dst_hi, t.coarse_pos }]
+                .push_back( { t.src_gid, t.dst_gid,
+                              static_cast<long>( t.buf_offset ) } );
+
+        result.shapes = device_view<Impl::HaloPatchShape>(
+            Kokkos::view_alloc( Kokkos::WithoutInitializing, "halo_shapes" ),
+            groups.size() );
+        result.blocks = device_view<Impl::HaloBlocks>(
+            Kokkos::view_alloc( Kokkos::WithoutInitializing, "halo_blocks" ),
             tasks.size() );
-        auto host = Kokkos::create_mirror_view( result.tasks );
-        for ( std::size_t i = 0; i < tasks.size(); ++i )
+        auto shapes = Kokkos::create_mirror_view( result.shapes );
+        auto blocks = Kokkos::create_mirror_view( result.blocks );
+        std::vector<Impl::HaloStrip> strips;
+        constexpr int span = decltype( result )::group_size;
+        int shape = 0;
+        int begin = 0;
+        for ( const auto& [key, pairs] : groups )
         {
-            const auto& t = tasks[i];
-            auto& patch = host( i );
-            patch = Impl::DevicePatchTask{};
-            patch.op = static_cast<int>( t.op );
-            patch.src_gid = t.src_gid;
-            patch.dst_gid = t.dst_gid;
-            patch.cell_offset = result.cells;
-            patch.buf_offset = static_cast<long>( t.buf_offset );
-            patch.ncells = 1;
+            const auto& [op, delta, lo, hi, pos] = key;
+            auto& patch = shapes( shape );
+            patch = Impl::HaloPatchShape{};
+            patch.op = static_cast<int>( op );
+            patch.ncells = static_cast<int>( boxCells( lo, hi ) );
             for ( std::size_t d = 0; d < num_space_dim; ++d )
             {
-                patch.delta[d] = t.delta[d];
-                patch.dst_lo[d] = t.dst_lo[d];
-                patch.dst_hi[d] = t.dst_hi[d];
-                patch.coarse_pos[d] = t.coarse_pos[d];
-                patch.ncells *= t.dst_hi[d] - t.dst_lo[d];
+                patch.delta[d] = delta[d];
+                patch.dst_lo[d] = lo[d];
+                patch.dst_hi[d] = hi[d];
+                patch.coarse_pos[d] = pos[d];
             }
-            result.cells += patch.ncells;
+
+            std::copy( pairs.begin(), pairs.end(), blocks.data() + begin );
+            const int end = begin + static_cast<int>( pairs.size() );
+            // Redistribute spare lanes across cells for small groups and
+            // tails, including isolated corner patches at MPI boundaries.
+            while ( begin < end )
+            {
+                int shift = 0;
+                while ( ( 2 << shift ) <= std::min( span, end - begin ) )
+                    ++shift;
+                for ( int cell = 0; cell < patch.ncells; cell += span >> shift )
+                    strips.push_back( { shape, begin, cell, shift } );
+                begin += 1 << shift;
+            }
+            ++shape;
         }
-        constexpr int span = decltype( result )::group_size;
-        result.first =
-            device_view<int>( Kokkos::view_alloc( Kokkos::WithoutInitializing,
-                                                  "halo_first_patch" ),
-                              ( result.cells + span - 1 ) / span );
-        auto first = Kokkos::create_mirror_view( result.first );
-        int index = 0;
-        for ( long cell = 0; cell < result.cells; cell += span )
-        {
-            while ( cell >= host( index ).cell_offset + host( index ).ncells )
-                ++index;
-            first( cell / span ) = index;
-        }
-        Kokkos::deep_copy( result.tasks, host );
-        Kokkos::deep_copy( result.first, first );
+        result.strips = device_view<Impl::HaloStrip>(
+            Kokkos::view_alloc( Kokkos::WithoutInitializing, "halo_strips" ),
+            strips.size() );
+        auto host_strips = Kokkos::create_mirror_view( result.strips );
+        std::copy( strips.begin(), strips.end(), host_strips.data() );
+        Kokkos::deep_copy( result.shapes, shapes );
+        Kokkos::deep_copy( result.blocks, blocks );
+        Kokkos::deep_copy( result.strips, host_strips );
         return result;
     }
 
@@ -1329,12 +1380,13 @@ class AdaptiveHalo
         // querying MPI or synchronizing the device on an all-local pass.
         auto fill_local = [&]()
         {
-            if ( dp.local.cells > 0 )
+            if ( dp.local.lanes() > 0 )
             {
                 local_f local{ dp.local, _dev_ctx, _dev_levels,
                                u,        nullptr,  is_admissible };
-                Kokkos::parallel_for(
-                    "halo_local", CellRange( exec, 0, dp.local.cells ), local );
+                Kokkos::parallel_for( "halo_local",
+                                      CellRange( exec, 0, dp.local.lanes() ),
+                                      local );
             }
         };
         if ( plan.recv_ranks.empty() && plan.send_ranks.empty() )
@@ -1372,12 +1424,12 @@ class AdaptiveHalo
             reqs.push_back( req );
         }
 
-        if ( dp.send.cells > 0 )
+        if ( dp.send.lanes() > 0 )
         {
             send_f pf{ dp.send, _dev_ctx,           _dev_levels,
                        u,       dp.send_buf.data(), is_admissible };
             Kokkos::parallel_for( "halo_dev_pack",
-                                  CellRange( exec, 0, dp.send.cells ), pf );
+                                  CellRange( exec, 0, dp.send.lanes() ), pf );
         }
 
         // Stage send buffer through host when MPI is not device-aware.
@@ -1391,7 +1443,7 @@ class AdaptiveHalo
                 dp.send_buf );
         }
 
-        if ( dp.send.cells > 0 )
+        if ( dp.send.lanes() > 0 )
             exec.fence( "AdaptiveHalo before MPI_Isend" );
         for ( std::size_t idx = 0; idx < plan.send_ranks.size(); ++idx )
         {
@@ -1427,11 +1479,11 @@ class AdaptiveHalo
                     h_recv.data(), dp.recv_scalars ) );
         }
 
-        if ( dp.recv.cells > 0 )
+        if ( dp.recv.lanes() > 0 )
         {
             unpack_f uf{ dp.recv, _num_comp, u, dp.recv_buf.data() };
             Kokkos::parallel_for( "halo_dev_unpack_recv",
-                                  CellRange( exec, 0, dp.recv.cells ), uf );
+                                  CellRange( exec, 0, dp.recv.lanes() ), uf );
             // MPI may reuse the receive storage on the next exchange.
             exec.fence( "AdaptiveHalo after MPI unpack" );
         }
@@ -1683,7 +1735,10 @@ class AdaptiveFluxSync
         _recv_offsets.clear();
 
         if ( ggrid.maxLevel() == 0 )
+        {
+            buildDeviceTables();
             return;
+        }
 
         std::map<int, std::vector<FacePatchTask>> by_dst_rank;
         std::map<int, std::vector<FacePatchTask>> by_src_rank;
@@ -1819,10 +1874,11 @@ class AdaptiveFluxSync
     }
 
     template <class FaceView>
-    void
-    synchronize( const std::array<FaceView, num_space_dim>& face_views ) const
+    void synchronize( const std::array<FaceView, num_space_dim>& face_views,
+                      const execution_space& exec = {} ) const
     {
-        if ( _total_pack_faces == 0 && _total_unpack_recv == 0 )
+        if ( _dev_pack_patches.extent( 0 ) == 0 &&
+             _dev_recv_patches.extent( 0 ) == 0 )
             return;
 
         Kokkos::Array<FaceView, num_space_dim> kfviews{};
@@ -1837,10 +1893,13 @@ class AdaptiveFluxSync
             num_space_dim, ValueType, device_view<Impl::DeviceFacePatchTask>,
             FaceView>;
 
-        const execution_space exec;
-        const bool direct = ( _send_ranks.empty() && _recv_ranks.empty() ) ||
-                            Impl::mpiDeviceDirect<memory_space>();
-        const MPI_Datatype mpi_type = MpiTraits<ValueType>::type();
+        using FaceRange = Kokkos::RangePolicy<
+            execution_space, long,
+            Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
+        const bool local = _send_ranks.empty() && _recv_ranks.empty();
+        const bool direct = local || Impl::mpiDeviceDirect<memory_space>();
+        const MPI_Datatype mpi_type =
+            local ? MPI_DATATYPE_NULL : MpiTraits<ValueType>::type();
 
         std::vector<ValueType> h_send, h_recv;
         const ValueType* send_ptr = _dev_send_values.data();
@@ -1867,23 +1926,21 @@ class AdaptiveFluxSync
             reqs.push_back( req );
         }
 
-        if ( _total_pack_faces > 0 )
+        if ( _dev_pack_patches.extent( 0 ) > 0 )
         {
             pack_f pf;
             pf.tasks = _dev_pack_tasks;
-            pf.ntasks = static_cast<int>( _dev_pack_tasks.extent( 0 ) );
+            pf.face_patches = _dev_pack_patches;
             pf.ng = _halo_width;
             pf.ncomp = _num_comp;
             for ( std::size_t d = 0; d < num_space_dim; ++d )
                 pf.rr[d] = _shape.refine_ratio[d];
             pf.fviews = kfviews;
-            pf.local_out = _dev_local_values.data();
             pf.send_out = _dev_send_values.data();
-            pf.num_local = _num_local_tasks;
-            Kokkos::parallel_for( "flux_sync_pack",
-                                  Kokkos::RangePolicy<execution_space, long>(
-                                      exec, 0, _total_pack_faces ),
-                                  pf );
+            pf.num_local = static_cast<int>( _local_tasks.size() );
+            Kokkos::parallel_for(
+                "flux_sync_pack",
+                FaceRange( exec, 0, _dev_pack_patches.extent( 0 ) ), pf );
         }
 
         if ( !_send_ranks.empty() )
@@ -1910,17 +1967,6 @@ class AdaptiveFluxSync
             }
         }
 
-        if ( _total_unpack_local > 0 )
-        {
-            unpack_f uf{ _dev_unpack_local,
-                         static_cast<int>( _dev_unpack_local.extent( 0 ) ),
-                         _num_comp, kfviews, _dev_local_values.data() };
-            Kokkos::parallel_for( "flux_sync_unpack_local",
-                                  Kokkos::RangePolicy<execution_space, long>(
-                                      exec, 0, _total_unpack_local ),
-                                  uf );
-        }
-
         if ( !reqs.empty() )
         {
             MPI_Waitall( static_cast<int>( reqs.size() ), reqs.data(),
@@ -1937,16 +1983,13 @@ class AdaptiveFluxSync
                                  Kokkos::MemoryTraits<Kokkos::Unmanaged>>(
                         h_recv.data(), _recv_scalars ) );
             }
-            if ( _total_unpack_recv > 0 )
+            if ( _dev_recv_patches.extent( 0 ) > 0 )
             {
-                unpack_f uf{ _dev_unpack_recv,
-                             static_cast<int>( _dev_unpack_recv.extent( 0 ) ),
-                             _num_comp, kfviews, _dev_recv_values.data() };
+                unpack_f uf{ _dev_unpack_recv, _dev_recv_patches, _num_comp,
+                             kfviews, _dev_recv_values.data() };
                 Kokkos::parallel_for(
                     "flux_sync_unpack_recv",
-                    Kokkos::RangePolicy<execution_space, long>(
-                        exec, 0, _total_unpack_recv ),
-                    uf );
+                    FaceRange( exec, 0, _dev_recv_patches.extent( 0 ) ), uf );
                 exec.fence( "AdaptiveFluxSync after MPI unpack" );
             }
         }
@@ -1968,151 +2011,85 @@ class AdaptiveFluxSync
     std::vector<std::size_t> _recv_offsets;
 
     device_view<Impl::DeviceFacePatchTask> _dev_pack_tasks;
-    device_view<Impl::DeviceFacePatchTask> _dev_unpack_local;
     device_view<Impl::DeviceFacePatchTask> _dev_unpack_recv;
-    device_view<ValueType> _dev_local_values;
+    device_view<int> _dev_pack_patches;
+    device_view<int> _dev_recv_patches;
     device_view<ValueType> _dev_send_values;
     device_view<ValueType> _dev_recv_values;
-    int _num_local_tasks = 0;
-    long _total_pack_faces = 0;
-    long _total_unpack_local = 0;
-    long _total_unpack_recv = 0;
     std::size_t _send_scalars = 0;
     std::size_t _recv_scalars = 0;
 
     void buildDeviceTables()
     {
-        _dev_pack_tasks = device_view<Impl::DeviceFacePatchTask>();
-        _dev_unpack_local = device_view<Impl::DeviceFacePatchTask>();
-        _dev_unpack_recv = device_view<Impl::DeviceFacePatchTask>();
-        _dev_local_values = device_view<ValueType>();
-        _dev_send_values = device_view<ValueType>();
-        _dev_recv_values = device_view<ValueType>();
-        _num_local_tasks = static_cast<int>( _local_tasks.size() );
-        _total_pack_faces = 0;
-        _total_unpack_local = 0;
-        _total_unpack_recv = 0;
+        // A direct per-face index replaces a search over candidate patches.
+        // The first pass combines local reflux and packing outbound faces.
+        auto upload = []( const std::vector<FacePatchTask>& local,
+                          const std::vector<FacePatchTask>& remote,
+                          device_view<Impl::DeviceFacePatchTask>& tasks,
+                          device_view<int>& patches )
+        {
+            const auto count = local.size() + remote.size();
+            if ( count == 0 )
+            {
+                tasks = device_view<Impl::DeviceFacePatchTask>();
+                patches = device_view<int>();
+                return;
+            }
+            tasks = device_view<Impl::DeviceFacePatchTask>(
+                Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                    "flux_sync_tasks" ),
+                count );
+            auto host = Kokkos::create_mirror_view( tasks );
+            long faces = 0;
+            for ( std::size_t idx = 0; idx < count; ++idx )
+            {
+                const auto& t = idx < local.size() ? local[idx]
+                                                   : remote[idx - local.size()];
+                auto& patch = host( idx );
+                patch = Impl::DeviceFacePatchTask{};
+                patch.dir = t.dir;
+                patch.fine_local_id = t.fine_local_id;
+                patch.coarse_local_id = t.coarse_local_id;
+                patch.fine_face_idx = t.fine_face_idx;
+                patch.cell_offset = faces;
+                patch.data_offset = static_cast<long>( t.buf_offset );
+                int nfaces = 1;
+                for ( std::size_t d = 0; d < num_space_dim; ++d )
+                {
+                    patch.coarse_lo[d] = t.coarse_lo[d];
+                    patch.coarse_hi[d] = t.coarse_hi[d];
+                    nfaces *= t.coarse_hi[d] - t.coarse_lo[d];
+                }
+                faces += nfaces;
+            }
+            patches = device_view<int>(
+                Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                    "flux_face_patches" ),
+                faces );
+            auto indices = Kokkos::create_mirror_view( patches );
+            for ( std::size_t idx = 0; idx < count; ++idx )
+            {
+                const long end =
+                    idx + 1 < count ? host( idx + 1 ).cell_offset : faces;
+                std::fill( indices.data() + host( idx ).cell_offset,
+                           indices.data() + end, static_cast<int>( idx ) );
+            }
+            Kokkos::deep_copy( tasks, host );
+            Kokkos::deep_copy( patches, indices );
+        };
+        upload( _local_tasks, _send_tasks, _dev_pack_tasks, _dev_pack_patches );
+        upload( {}, _recv_tasks, _dev_unpack_recv, _dev_recv_patches );
+
         _send_scalars = _send_offsets.empty() ? 0 : _send_offsets.back();
         _recv_scalars = _recv_offsets.empty() ? 0 : _recv_offsets.back();
-
-        if ( _local_tasks.empty() && _send_tasks.empty() &&
-             _recv_tasks.empty() )
-        {
-            return;
-        }
-
-        const std::size_t nlocal = _local_tasks.size();
-        const std::size_t nsend = _send_tasks.size();
-        const std::size_t nrecv = _recv_tasks.size();
-
-        Kokkos::View<Impl::DeviceFacePatchTask*, Kokkos::HostSpace> h_pack(
-            "flux_sync_pack_host", nlocal + nsend );
-        Kokkos::View<Impl::DeviceFacePatchTask*, Kokkos::HostSpace> h_uloc(
-            "flux_sync_uloc_host", nlocal );
-        Kokkos::View<Impl::DeviceFacePatchTask*, Kokkos::HostSpace> h_urecv(
-            "flux_sync_urecv_host", nrecv );
-
-        long face_prefix = 0;
-        long local_scalars = 0;
-        for ( std::size_t idx = 0; idx < nlocal; ++idx )
-        {
-            const auto& t = _local_tasks[idx];
-            Impl::DeviceFacePatchTask dt;
-            dt.dir = t.dir;
-            dt.fine_local_id = t.fine_local_id;
-            dt.coarse_local_id = t.coarse_local_id;
-            dt.fine_face_idx = t.fine_face_idx;
-            int nf = 1;
-            for ( std::size_t d = 0; d < num_space_dim; ++d )
-            {
-                dt.coarse_lo[d] = t.coarse_lo[d];
-                dt.coarse_hi[d] = t.coarse_hi[d];
-                nf *= t.coarse_hi[d] - t.coarse_lo[d];
-            }
-            dt.nfaces = nf;
-            dt.cell_offset = face_prefix;
-            dt.data_offset = local_scalars;
-            face_prefix += nf;
-            local_scalars += static_cast<long>( t.scalar_count );
-            h_pack( idx ) = dt;
-            h_uloc( idx ) = dt;
-        }
-        _total_unpack_local = face_prefix;
-
-        for ( std::size_t idx = 0; idx < nsend; ++idx )
-        {
-            const auto& t = _send_tasks[idx];
-            Impl::DeviceFacePatchTask dt;
-            dt.dir = t.dir;
-            dt.fine_local_id = t.fine_local_id;
-            dt.coarse_local_id = t.coarse_local_id;
-            dt.fine_face_idx = t.fine_face_idx;
-            int nf = 1;
-            for ( std::size_t d = 0; d < num_space_dim; ++d )
-            {
-                dt.coarse_lo[d] = t.coarse_lo[d];
-                dt.coarse_hi[d] = t.coarse_hi[d];
-                nf *= t.coarse_hi[d] - t.coarse_lo[d];
-            }
-            dt.nfaces = nf;
-            dt.cell_offset = face_prefix;
-            dt.data_offset = static_cast<long>( t.buf_offset );
-            face_prefix += nf;
-            h_pack( nlocal + idx ) = dt;
-        }
-        _total_pack_faces = face_prefix;
-
-        long recv_faces = 0;
-        for ( std::size_t idx = 0; idx < nrecv; ++idx )
-        {
-            const auto& t = _recv_tasks[idx];
-            Impl::DeviceFacePatchTask dt;
-            dt.dir = t.dir;
-            dt.fine_local_id = t.fine_local_id;
-            dt.coarse_local_id = t.coarse_local_id;
-            dt.fine_face_idx = t.fine_face_idx;
-            int nf = 1;
-            for ( std::size_t d = 0; d < num_space_dim; ++d )
-            {
-                dt.coarse_lo[d] = t.coarse_lo[d];
-                dt.coarse_hi[d] = t.coarse_hi[d];
-                nf *= t.coarse_hi[d] - t.coarse_lo[d];
-            }
-            dt.nfaces = nf;
-            dt.cell_offset = recv_faces;
-            dt.data_offset = static_cast<long>( t.buf_offset );
-            recv_faces += nf;
-            h_urecv( idx ) = dt;
-        }
-        _total_unpack_recv = recv_faces;
-
-        if ( nlocal + nsend > 0 )
-        {
-            _dev_pack_tasks = device_view<Impl::DeviceFacePatchTask>(
-                "flux_sync_pack_tasks", nlocal + nsend );
-            Kokkos::deep_copy( _dev_pack_tasks, h_pack );
-        }
-        if ( nlocal > 0 )
-        {
-            _dev_unpack_local = device_view<Impl::DeviceFacePatchTask>(
-                "flux_sync_uloc_tasks", nlocal );
-            Kokkos::deep_copy( _dev_unpack_local, h_uloc );
-        }
-        if ( nrecv > 0 )
-        {
-            _dev_unpack_recv = device_view<Impl::DeviceFacePatchTask>(
-                "flux_sync_urecv_tasks", nrecv );
-            Kokkos::deep_copy( _dev_unpack_recv, h_urecv );
-        }
-        if ( local_scalars > 0 )
-            _dev_local_values =
-                device_view<ValueType>( "flux_sync_local", local_scalars );
-        if ( _send_scalars > 0 )
-            _dev_send_values =
-                device_view<ValueType>( "flux_sync_send", _send_scalars );
-        if ( _recv_scalars > 0 )
-            _dev_recv_values =
-                device_view<ValueType>( "flux_sync_recv", _recv_scalars );
+        _dev_send_values =
+            _send_scalars
+                ? device_view<ValueType>( "flux_sync_send", _send_scalars )
+                : device_view<ValueType>();
+        _dev_recv_values =
+            _recv_scalars
+                ? device_view<ValueType>( "flux_sync_recv", _recv_scalars )
+                : device_view<ValueType>();
     }
 };
 

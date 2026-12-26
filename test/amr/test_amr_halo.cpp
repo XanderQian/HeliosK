@@ -10,6 +10,7 @@
 #include "../mesh/conserved_integral.hpp"
 #include "amr/refinement_indicator.hpp"
 #include "boundary/physical_boundary.hpp"
+#include "finite_volume/face_flux.hpp"
 #include "mesh/field.hpp"
 #include "mesh/mesh.hpp"
 #include "solver/compressible_scheme.hpp"
@@ -278,4 +279,141 @@ TEST_CASE( "AdaptiveMesh Halo reproduces smooth linear profiles across 3 "
         REQUIRE( global_bad == 0 );
     }
     (void)shape;
+}
+
+TEST_CASE( "Periodic halo covers a partial group of blocks at the requested "
+           "stencil width",
+           "[amr][halo]" )
+{
+    constexpr int ng = 3;
+    constexpr int width = 2;
+    std::array<Scalar, Dim> low{}, high{};
+    high.fill( 1 );
+    std::array<bool, Dim> periodic{};
+    periodic.fill( true );
+    // 65 blocks with unequal edge lengths and a thin periodic z direction.
+    std::array<int, Dim> cells{ 52, 30 }, block{ 4, 6 };
+    if constexpr ( Dim == 3 )
+        cells[2] = block[2] = 1;
+    Mesh<Scalar, Dim> mesh( MPI_COMM_WORLD, low, high, cells, periodic, ng, 0,
+                            block );
+    Field<Scalar, Dim, 2> field( "periodic", mesh.localGrid() );
+    auto h = Kokkos::create_mirror_view( field.view() );
+    Kokkos::deep_copy( h, Scalar( -1 ) );
+    const auto own =
+        field.indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
+    const auto ghost =
+        field.indexSpace( Cabana::Grid::Ghost(), Cabana::Grid::Local() );
+    const auto exact = [&]( int b, int i, int j, int m )
+    {
+        const auto& coord = mesh.globalGrid()->localLeaf( b ).coord;
+        const int x =
+            ( int( coord[0] ) * block[0] + i - ng + cells[0] ) % cells[0];
+        const int y =
+            ( int( coord[1] ) * block[1] + j - ng + cells[1] ) % cells[1];
+        return Scalar( x + cells[0] * ( y + m * cells[1] ) );
+    };
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+        for ( int j = own.min( 2 ); j < own.max( 2 ); ++j )
+            for ( int i = own.min( 1 ); i < own.max( 1 ); ++i )
+                for ( int m = 0; m < 2; ++m )
+                    component( h, b, i, j, firstK( own ), m ) =
+                        exact( b, i, j, m );
+
+    Kokkos::deep_copy( field.view(), h );
+    Kokkos::DefaultExecutionSpace exec;
+    field.fillGhosts( width, exec );
+    Kokkos::deep_copy( h, field.view() );
+
+    int mismatches = 0;
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+        for ( int k = firstK( ghost ); k < pastLastK( ghost ); ++k )
+            for ( int j = ghost.min( 2 ); j < ghost.max( 2 ); ++j )
+                for ( int i = ghost.min( 1 ); i < ghost.max( 1 ); ++i )
+                {
+                    const bool active =
+                        i >= own.min( 1 ) - width && i < own.max( 1 ) + width &&
+                        j >= own.min( 2 ) - width && j < own.max( 2 ) + width &&
+                        k >= firstK( own ) - width &&
+                        k < pastLastK( own ) + width;
+                    for ( int m = 0; m < 2; ++m )
+                    {
+                        const Scalar value =
+                            active ? exact( b, i, j, m ) : Scalar( -1 );
+                        mismatches += component( h, b, i, j, k, m ) != value;
+                    }
+                }
+    MPI_Allreduce( MPI_IN_PLACE, &mismatches, 1, MPI_INT, MPI_SUM,
+                   MPI_COMM_WORLD );
+    REQUIRE( mismatches == 0 );
+}
+
+TEST_CASE( "Coarse faces receive fine flux averages on both sides of a "
+           "refined column",
+           "[amr][halo][flux]" )
+{
+    constexpr int ng = 3;
+    std::array<Scalar, Dim> low{}, high{};
+    high.fill( 1 );
+    std::array<bool, Dim> periodic{};
+    periodic.fill( true );
+    std::array<int, Dim> cells{ 32, 18 }, block{ 8, 6 };
+    if constexpr ( Dim == 3 )
+        cells[2] = block[2] = 1;
+    Mesh<Scalar, Dim> mesh( MPI_COMM_WORLD, low, high, cells, periodic, ng, 1,
+                            block );
+    using Flag = Cabana::Grid::RefineFlag;
+    std::vector<Flag> flags( mesh.numLocalBlocks(), Flag::Keep );
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+        if ( mesh.globalGrid()->localLeaf( b ).coord[0] == 1 )
+            flags[b] = Flag::Refine;
+    mesh.adapt( flags, 0 );
+
+    heliosk::finite_volume::FaceFlux<Field<Scalar, Dim, 2>> flux(
+        mesh.localGrid() );
+    auto x = flux.flux<0>().view();
+    auto h = Kokkos::create_mirror_view( x );
+    Kokkos::deep_copy( h, Scalar( -1 ) );
+    const auto& grid = *mesh.globalGrid();
+    const int k = Dim == 3 ? ng : 0;
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+    {
+        const auto& leaf = grid.localLeaf( b );
+        if ( leaf.level == 0 )
+            continue;
+        for ( int j = 0; j < block[1]; ++j )
+            for ( int side = 0; side < 2; ++side )
+                for ( int m = 0; m < 2; ++m )
+                {
+                    const int y = leaf.coord[1] * block[1] + j;
+                    component( h, b, ng + side * block[0], ng + j, k, m ) =
+                        Scalar( 2 * y + 100 * side + 1000 * m );
+                }
+    }
+    Kokkos::deep_copy( x, h );
+    flux.synchronize( Kokkos::DefaultExecutionSpace{} );
+    Kokkos::deep_copy( h, x );
+
+    int mismatches = 0;
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+    {
+        const auto& leaf = grid.localLeaf( b );
+        for ( int j = 0; j < block[1]; ++j )
+            for ( int side = 0; side < 2; ++side )
+                for ( int m = 0; m < 2; ++m )
+                {
+                    const int y = leaf.coord[1] * block[1] + j;
+                    Scalar value = -1;
+                    if ( leaf.level == 1 )
+                        value = Scalar( 2 * y + 100 * side + 1000 * m );
+                    else if ( leaf.coord[0] == 2u * ( 1 - side ) )
+                        value =
+                            Scalar( 4 * y + 1 + 100 * ( 1 - side ) + 1000 * m );
+                    mismatches += component( h, b, ng + side * block[0], ng + j,
+                                             k, m ) != value;
+                }
+    }
+    MPI_Allreduce( MPI_IN_PLACE, &mismatches, 1, MPI_INT, MPI_SUM,
+                   MPI_COMM_WORLD );
+    REQUIRE( mismatches == 0 );
 }

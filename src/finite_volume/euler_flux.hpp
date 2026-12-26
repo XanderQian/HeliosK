@@ -1,28 +1,32 @@
 //---------------------------------------------------------------------------//
 /*!
   \file euler_flux.hpp
-  \brief Block-packed hyperbolic Euler face-flux evaluation.
+  \brief Block-packed Euler and Navier-Stokes face fluxes.
 
   Gathers the cell conservative stencil around each face, converts each
   stencil point to primitive variables, reconstructs left/right face
-  primitives component by component, solves the Riemann problem, and stores
-  the resulting hyperbolic flux on the face-centered field.
+  primitives component by component, and solves the Riemann problem.
+  For complete halos, add the viscous terms and limit the total flux before
+  writing it to the face-centered field.
 */
 #ifndef HELIOSK_FINITE_VOLUME_EULER_FLUX_HPP
 #define HELIOSK_FINITE_VOLUME_EULER_FLUX_HPP
 
 #include <stdexcept>
+#include <type_traits>
 
 #include <Cabana_Grid.hpp>
 #include <Kokkos_Core.hpp>
 
 #include "finite_volume/face_flux.hpp"
+#include "finite_volume/viscous_flux.hpp"
 #include "hydro/positivity.hpp"
 #include "hydro/reconstruction/face_stencil.hpp"
 #include "hydro/riemann/riemann_solver.hpp"
 #include "math/precision.hpp"
 #include "mesh/field.hpp"
 #include "model/euler_model.hpp"
+#include "time_integrator/time_step.hpp"
 
 namespace heliosk
 {
@@ -41,13 +45,15 @@ enum class FaceRegion
 //! The offsets still define the order of each side, including asymmetric
 //! schemes. WENO7 needs eight distinct cells for its two seven-point stencils.
 template <int Dir, class Model, class Reconstruction, class Riemann,
-          class State, class Flux, class Counts>
+          class State, class Flux, class Counts, class Spacing>
 struct EulerFace
 {
     State u;
     Flux f;
     typename Model::Params params;
     Counts counts;
+    Spacing inv_dx;
+    TimeStep dt;
 
     KOKKOS_INLINE_FUNCTION void operator()( int b, int i, int j,
                                             int k = 0 ) const
@@ -55,6 +61,8 @@ struct EulerFace
         constexpr int ncons = Model::ncons();
         constexpr int nprim = Model::nprim();
         constexpr int radius = Reconstruction::requiredNumGhost();
+        constexpr bool total_flux = !std::is_null_pointer_v<Spacing>;
+        Scalar left[ncons], right[ncons];
         Scalar primitive[2 * radius][nprim];
         for ( int s = 0; s < 2 * radius; ++s )
         {
@@ -63,6 +71,15 @@ struct EulerFace
                 q[c] = mesh::component( u, b, i + ( Dir == 0 ? s - radius : 0 ),
                                         j + ( Dir == 1 ? s - radius : 0 ),
                                         k + ( Dir == 2 ? s - radius : 0 ), c );
+            if constexpr ( total_flux )
+            {
+                if ( s == radius - 1 )
+                    for ( int c = 0; c < ncons; ++c )
+                        left[c] = q[c];
+                if ( s == radius )
+                    for ( int c = 0; c < ncons; ++c )
+                        right[c] = q[c];
+            }
             Model::consToPrim( q, primitive[s], params );
         }
         Scalar pl[nprim], pr[nprim], flux[ncons];
@@ -74,6 +91,37 @@ struct EulerFace
         if ( ( theta_l < 1 || theta_r < 1 ) && counts.data() )
             Kokkos::atomic_add( &counts( 0 ), 1ULL );
         Riemann::solve( params, pl, pr, Dir, flux );
+        if constexpr ( total_flux )
+        {
+            constexpr std::size_t dim = State::rank - 2;
+            if constexpr ( model::ViscousModel<Model> )
+            {
+                if ( params.enabled )
+                {
+                    const long face[3] = { i, j, k };
+                    computeViscousFluxAtFace<Dir, Model, dim>(
+                        u, flux, inv_dx, b, face, params, primitive[radius - 1],
+                        primitive[radius] );
+                }
+            }
+
+            const Scalar step = dt;
+            if ( step > 0 )
+            {
+                Scalar beta = 0, velocity = 0;
+                for ( std::size_t d = 0; d < dim; ++d )
+                    beta += 2 * step * inv_dx( b, d );
+                const Scalar theta = hydro::limitFlux<Model>(
+                    left, right, flux, velocity, Dir, beta, params,
+                    primitive[radius - 1], primitive[radius] );
+                if ( theta != 1 && counts.data() )
+                {
+                    Kokkos::atomic_add( &counts( 1 ), 1ULL );
+                    if ( theta < 0 )
+                        Kokkos::atomic_add( &counts( 2 ), 1ULL );
+                }
+            }
+        }
         for ( int c = 0; c < ncons; ++c )
             mesh::component( f, b, i, j, k, c ) = flux[c];
     }
@@ -81,7 +129,8 @@ struct EulerFace
 
 //! Evaluate numerical fluxes on all faces bounding owned cells along Dir.
 template <int Dir, class ModelType, class ReconstructorType, class RiemannType,
-          class CellFieldType, class FaceFieldType>
+          class CellFieldType, class FaceFieldType,
+          class Spacing = std::nullptr_t>
     requires( model::EulerFluxModel<ModelType> &&
               riemann::RiemannSolver<RiemannType, ModelType> )
 void computeEulerFluxDir(
@@ -89,7 +138,9 @@ void computeEulerFluxDir(
     const typename ModelType::Params& params,
     Kokkos::View<unsigned long long*, typename CellFieldType::FieldMemory>
         counts = {},
-    FaceRegion region = FaceRegion::All )
+    FaceRegion region = FaceRegion::All,
+    const typename CellFieldType::ExecutionSpace& exec = {},
+    Spacing inv_dx = nullptr, TimeStep dt = 0 )
 {
     constexpr std::size_t NSD = CellFieldType::num_space_dim;
     if ( state.layout()->localGrid()->haloCellWidth() <
@@ -113,13 +164,14 @@ void computeEulerFluxDir(
     }
 
     using ExecutionSpace = typename CellFieldType::ExecutionSpace;
-    using CellRange =
-        Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<NSD + 1>,
-                              Kokkos::IndexType<long>>;
+    using CellRange = Kokkos::MDRangePolicy<
+        ExecutionSpace, Kokkos::Rank<NSD + 1>, Kokkos::IndexType<long>,
+        Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
     const EulerFace<Dir, ModelType, ReconstructorType, RiemannType,
                     typename CellFieldType::FieldValues,
-                    typename FaceFieldType::FieldValues, decltype( counts )>
-        evaluate{ state.view(), flux_field.view(), params, counts };
+                    typename FaceFieldType::FieldValues, decltype( counts ),
+                    Spacing>
+        evaluate{ state.view(), flux_field.view(), params, counts, inv_dx, dt };
 
     // A face at index i reads [i-radius, i+radius). No transverse
     // ghost cells participate. Narrow blocks may have no interior faces.
@@ -132,7 +184,27 @@ void computeEulerFluxDir(
             return;
         fmin[axis] = begin;
         fmax[axis] = end;
-        Kokkos::parallel_for( "euler_flux_dir", CellRange( fmin, fmax ),
+#ifdef KOKKOS_ENABLE_CUDA
+        if constexpr ( std::is_same_v<ExecutionSpace, Kokkos::Cuda> &&
+                       !std::is_null_pointer_v<Spacing> )
+        {
+            // WENO and viscous gradients keep many registers live. Limit
+            // each tile to four warps and keep the block dimension contiguous.
+            using Faces = Kokkos::MDRangePolicy<
+                ExecutionSpace, Kokkos::Rank<NSD + 1>, Kokkos::IndexType<int>,
+                Kokkos::LaunchBounds<128, 3>,
+                Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
+            Kokkos::Array<long, NSD + 1> tile{};
+            tile[0] = 32;
+            tile[1] = tile[2] = 2;
+            if constexpr ( NSD == 3 )
+                tile[3] = 1;
+            Kokkos::parallel_for( "total_face_flux",
+                                  Faces( exec, fmin, fmax, tile ), evaluate );
+            return;
+        }
+#endif
+        Kokkos::parallel_for( "euler_flux_dir", CellRange( exec, fmin, fmax ),
                               evaluate );
     };
     if ( region == FaceRegion::Interior )
@@ -147,30 +219,48 @@ void computeEulerFluxDir(
 }
 
 //---------------------------------------------------------------------------//
-//! Evaluate hyperbolic Euler numerical fluxes on all owned faces.
+//! Without cell spacings only the hyperbolic flux is evaluated. This lets
+//! MPI overlap the interior reconstruction with the transverse halo exchange.
 template <class ModelType, class ReconstructorType, class RiemannType,
-          class CellFieldType>
+          class CellFieldType, class Spacing = std::nullptr_t>
     requires( model::EulerFluxModel<ModelType> &&
               riemann::RiemannSolver<RiemannType, ModelType> )
 void computeEulerFlux( FaceFlux<CellFieldType>& face_flux,
                        const CellFieldType& state,
                        const typename ModelType::Params& params,
-                       FaceRegion region = FaceRegion::All )
+                       FaceRegion region = FaceRegion::All,
+                       const typename CellFieldType::ExecutionSpace& exec = {},
+                       Spacing inv_dx = nullptr, TimeStep dt = 0 )
 {
     constexpr std::size_t NSD = CellFieldType::num_space_dim;
 
     computeEulerFluxDir<0, ModelType, ReconstructorType, RiemannType>(
         face_flux.template flux<0>(), state, params, face_flux.limitCounts(),
-        region );
+        region, exec, inv_dx, dt );
     computeEulerFluxDir<1, ModelType, ReconstructorType, RiemannType>(
         face_flux.template flux<1>(), state, params, face_flux.limitCounts(),
-        region );
+        region, exec, inv_dx, dt );
     if constexpr ( NSD == 3 )
     {
         computeEulerFluxDir<2, ModelType, ReconstructorType, RiemannType>(
             face_flux.template flux<2>(), state, params,
-            face_flux.limitCounts(), region );
+            face_flux.limitCounts(), region, exec, inv_dx, dt );
     }
+}
+
+//! Compute the limited total flux, leaving coarse-fine synchronization
+//! to the cell balance (regular or cut cell).
+template <class ModelType, class ReconstructorType, class RiemannType,
+          class CellFieldType, class MeshType>
+void computeFaceFluxes(
+    FaceFlux<CellFieldType>& face_flux, const CellFieldType& state,
+    const MeshType& mesh, const typename ModelType::Params& params, TimeStep dt,
+    const typename CellFieldType::ExecutionSpace& exec = {} )
+{
+    const auto inv_dx =
+        mesh.template blockInvCellSizes<typename CellFieldType::FieldMemory>();
+    computeEulerFlux<ModelType, ReconstructorType, RiemannType>(
+        face_flux, state, params, FaceRegion::All, exec, inv_dx, dt );
 }
 
 //---------------------------------------------------------------------------//
@@ -178,7 +268,8 @@ void computeEulerFlux( FaceFlux<CellFieldType>& face_flux,
 //! restriction. A face shared by two same-level blocks has identical inputs.
 template <int Dir, class M, class Field, class Faces, class Mesh>
 void limitFluxDir( const Field& state, Faces& faces, const Mesh& mesh,
-                   const typename M::Params& params, Scalar dt )
+                   const typename M::Params& params, TimeStep dt,
+                   const typename Field::ExecutionSpace& exec = {} )
 {
     constexpr auto nsd = Field::num_space_dim;
     constexpr int n = M::ncons();
@@ -196,7 +287,10 @@ void limitFluxDir( const Field& state, Faces& faces, const Mesh& mesh,
     using ExecutionSpace = typename Field::ExecutionSpace;
     Kokkos::parallel_for(
         "limit_compressible_flux",
-        Kokkos::RangePolicy<ExecutionSpace>( 0, mesh.numLocalBlocks() * count ),
+        Kokkos::RangePolicy<
+            ExecutionSpace,
+            Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>(
+            exec, 0, mesh.numLocalBlocks() * count ),
         KOKKOS_LAMBDA( int index ) {
             // NVCC requires capture before the first if constexpr.
             (void)u;
@@ -206,8 +300,11 @@ void limitFluxDir( const Field& state, Faces& faces, const Mesh& mesh,
             const int i = ng + offset % nx, j = ng + offset / nx % ny,
                       k = ng + offset / ( nx * ny );
             Scalar beta = 0;
+            const Scalar step = dt;
+            if ( step <= 0 )
+                return;
             for ( std::size_t d = 0; d < nsd; ++d )
-                beta += 2 * dt * inv_dx( b, d );
+                beta += 2 * step * inv_dx( b, d );
             Scalar l[n], r[n], flux[n], velocity = 0;
             for ( int c = 0; c < n; ++c )
             {
@@ -279,14 +376,15 @@ void limitFluxDir( const Field& state, Faces& faces, const Mesh& mesh,
 
 template <class M, class Field, class Faces, class Mesh>
 void limitFaceFluxes( const Field& state, Faces& faces, const Mesh& mesh,
-                      const typename M::Params& params, Scalar dt )
+                      const typename M::Params& params, TimeStep dt,
+                      const typename Field::ExecutionSpace& exec = {} )
 {
-    if ( dt <= 0 )
+    if ( !dt.needsFluxLimit() )
         return;
-    limitFluxDir<0, M>( state, faces, mesh, params, dt );
-    limitFluxDir<1, M>( state, faces, mesh, params, dt );
+    limitFluxDir<0, M>( state, faces, mesh, params, dt, exec );
+    limitFluxDir<1, M>( state, faces, mesh, params, dt, exec );
     if constexpr ( Field::num_space_dim == 3 )
-        limitFluxDir<2, M>( state, faces, mesh, params, dt );
+        limitFluxDir<2, M>( state, faces, mesh, params, dt, exec );
 }
 
 } // namespace finite_volume

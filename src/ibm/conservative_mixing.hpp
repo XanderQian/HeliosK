@@ -9,12 +9,18 @@
 #ifndef HELIOSK_IBM_CONSERVATIVE_MIXING_HPP
 #define HELIOSK_IBM_CONSERVATIVE_MIXING_HPP
 
+#include <array>
+#include <cmath>
+#include <map>
+#include <vector>
+
 #include <Kokkos_Core.hpp>
 
 #include "ibm/cut_cell_mesh.hpp"
 #include "math/precision.hpp"
 #include "mesh/field.hpp"
 #include "model/euler_model.hpp"
+#include "time_integrator/time_step.hpp"
 
 namespace heliosk
 {
@@ -262,28 +268,28 @@ struct MixingStencil
 };
 
 //---------------------------------------------------------------------------//
-//! Apply conservative volume-weighted redistribution. A donor i assigns
-//! fractions xi_ij of its extensive state and volume to regular neighbors j.
-//! Each j receives ONE pool P_j = (W_j + sum xi_ij W_i) /
-//! (alpha_j + sum xi_ij alpha_i). Returning sum xi_ij P_j to i preserves
-//! sum alpha U exactly, even with overlapping neighborhoods. Positive pools
-//! imply positive donor states by convexity. The RK acceptance test rejects
-//! the entire step if a pool or isolated cell is inadmissible.
-template <class ModelType, class FieldType, class MeshType, class CutMeshType>
-    requires model::EulerFluxModel<ModelType>
-// NVCC stores the extended-lambda copy functions per translation unit.
-// Keep their callers local when both a test and the solver instantiate them.
-static void
-applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
-                         FieldType& tentative_w, const MeshType& mesh,
-                         const CutMeshType& cut_mesh,
-                         const typename ModelType::Params&, const Scalar dt,
-                         const Scalar mix_threshold )
+//! Signed contributions of one non-isolated donor on the local block
+//! or its first halo, used when assembling the two sparse stencils.
+template <int Dim>
+struct MixingDonor
 {
-    if ( dt <= 0 )
+    int block, i, j, k;
+    int count, offsets[Dim][3];
+    Scalar alpha, weights[Dim], recipient_alpha[Dim];
+};
+
+//! Build both orientations of the sparse mixing stencil once per geometry
+//! and threshold. The first exchange shares donor fractions across ranks,
+//! including the signed direction of the concave-corner fallback.
+template <class FieldType, class MeshType, class CutMeshType>
+static void prepareMixingNeighborhoods(
+    FieldType& rhs_out, const MeshType& mesh, const CutMeshType& cut_mesh,
+    const Scalar mix_threshold, const typename FieldType::ExecutionSpace& exec )
+{
+    if ( cut_mesh.mixingFractions( mix_threshold ) )
         return;
     constexpr int dim = FieldType::num_space_dim;
-    constexpr int ncons = ModelType::ncons();
+    constexpr int ncons = FieldType::num_components;
     using ExecutionSpace = typename FieldType::ExecutionSpace;
     using FieldMemory = typename FieldType::FieldMemory;
     MixingStencil<dim, FieldMemory> stencil( mesh, cut_mesh, mix_threshold );
@@ -295,168 +301,322 @@ applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
     const auto ids = cut_mesh.cutBlockIds();
     const auto alpha = stencil.alpha;
     const auto physical = stencil.physical;
-    const auto u = state.view(), w = tentative_w.view(), r = rhs_out.view();
+    const auto r = rhs_out.view();
     const auto range = Kokkos::RangePolicy<ExecutionSpace>(
-        0, cut_mesh.numCutBlocks() * cells );
+        exec, 0, cut_mesh.numCutBlocks() * cells );
 
-    // Reuse the cut-block RHS for the initial collective exchange. The
-    // geometry stores only the one-layer neighborhood on cut blocks.
-    if ( !cut_mesh.mixingFractions( mix_threshold ) )
-    {
-        // The donor owns its stencil. Exchange signed axial weights so
-        // recipients across a partition never need a second halo layer to
-        // rediscover it. A diagonal fallback has one unit-weight target and a
-        // separate flag.
-        Kokkos::parallel_for(
-            "mixing_fractions", range, KOKKOS_LAMBDA( int index ) {
-                const int cb = index / cells, b = ids( cb ), q = index % cells;
-                const int i = ng + q % bc[0], j = ng + q / bc[0] % bc[1],
-                          k = dim == 3 ? ng + q / ( bc[0] * bc[1] ) : 0;
-                const Scalar a = fluidVolume( alpha, cb, i, j, k );
-                int targets[dim][3]{}, count = 0;
-                Scalar xi[dim]{};
-                if ( a > 0 && a < mix_threshold )
-                    findMixingTargets<dim>( b, cb, i, j, k, ng, bc, alpha,
-                                            stencil.normals, stencil.aperture,
-                                            physical, mix_threshold, targets,
-                                            xi, count );
-                for ( int c = 0; c < ncons; ++c )
-                    mesh::component( r, b, i, j, k, c ) = 0;
-                for ( int t = 0; t < count; ++t )
+    // The donor owns its stencil. Exchange signed axial weights so
+    // recipients across a partition never need a second halo layer to
+    // rediscover it. A diagonal fallback has one unit-weight target and a
+    // separate flag.
+    Kokkos::parallel_for(
+        "mixing_fractions", range, KOKKOS_LAMBDA( int index ) {
+            const int cb = index / cells, b = ids( cb ), q = index % cells;
+            const int i = ng + q % bc[0], j = ng + q / bc[0] % bc[1],
+                      k = dim == 3 ? ng + q / ( bc[0] * bc[1] ) : 0;
+            const Scalar a = fluidVolume( alpha, cb, i, j, k );
+            int targets[dim][3]{}, count = 0;
+            Scalar xi[dim]{};
+            if ( a > 0 && a < mix_threshold )
+                findMixingTargets<dim>( b, cb, i, j, k, ng, bc, alpha,
+                                        stencil.normals, stencil.aperture,
+                                        physical, mix_threshold, targets, xi,
+                                        count );
+            for ( int c = 0; c < ncons; ++c )
+                mesh::component( r, b, i, j, k, c ) = 0;
+            for ( int t = 0; t < count; ++t )
+            {
+                int axes = 0;
+                for ( int d = 0; d < dim; ++d )
                 {
-                    int axes = 0;
-                    for ( int d = 0; d < dim; ++d )
-                    {
-                        mesh::component( r, b, i, j, k, d ) +=
-                            xi[t] * targets[t][d];
-                        axes += targets[t][d] != 0;
-                    }
-                    if ( axes > 1 )
-                        mesh::component( r, b, i, j, k, dim ) = 1;
+                    mesh::component( r, b, i, j, k, d ) +=
+                        xi[t] * targets[t][d];
+                    axes += targets[t][d] != 0;
                 }
-            } );
-        // All ranks participate, even those without cut blocks.
-        rhs_out.fillGhosts( 1 );
+                if ( axes > 1 )
+                    mesh::component( r, b, i, j, k, dim ) = 1;
+            }
+        } );
+    // All ranks participate, even those without cut blocks.
+    rhs_out.fillGhosts( 1, exec );
 
-        int padded = 1;
-        for ( int d = 0; d < dim; ++d )
-            padded *= bc[d] + 2;
-        using Fractions = typename CutMeshType::MixingFractions;
-        const Fractions fractions(
-            Kokkos::view_alloc( Kokkos::WithoutInitializing,
-                                "ibm_mixing_fractions" ),
-            cut_mesh.numCutBlocks(), padded );
-        Kokkos::parallel_for(
-            "ibm_store_mixing_fractions",
-            Kokkos::RangePolicy<ExecutionSpace>( 0, cut_mesh.numCutBlocks() *
-                                                        padded ),
-            KOKKOS_LAMBDA( int index ) {
-                const int cb = index / padded, b = ids( cb ),
-                          q = index % padded;
+    int padded = 1;
+    for ( int d = 0; d < dim; ++d )
+        padded *= bc[d] + 2;
+    using Fractions = typename CutMeshType::MixingFractions;
+    const Fractions fractions( Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                                   "ibm_mixing_fractions" ),
+                               cut_mesh.numCutBlocks(), padded );
+    int num_active = 0;
+    Kokkos::parallel_reduce(
+        "ibm_store_mixing_fractions",
+        Kokkos::RangePolicy<ExecutionSpace>( exec, 0,
+                                             cut_mesh.numCutBlocks() * padded ),
+        KOKKOS_LAMBDA( int index, int& active ) {
+            const int cb = index / padded, b = ids( cb ), q = index % padded;
+            const int i = ng - 1 + q % ( bc[0] + 2 ),
+                      j = ng - 1 + q / ( bc[0] + 2 ) % ( bc[1] + 2 ),
+                      k = dim == 3
+                              ? ng - 1 + q / ( ( bc[0] + 2 ) * ( bc[1] + 2 ) )
+                              : 0;
+            // Exterior ghosts have no donor and no initialized RHS.
+            // Exclude them once here, before gathering any pools.
+            const int pos[3] = { i, j, k };
+            const Scalar a = fluidVolume( alpha, cb, i, j, k );
+            bool donor = a > 0 && a < mix_threshold;
+            for ( int d = 0; d < dim; ++d )
+                if ( ( pos[d] < ng && physical( b, 2 * d ) ) ||
+                     ( pos[d] >= ng + bc[d] && physical( b, 2 * d + 1 ) ) )
+                    donor = false;
+            bool has_target = false;
+            for ( int d = 0; d <= dim; ++d )
+            {
+                fractions( cb, q, d ) =
+                    donor ? mesh::component( r, b, i, j, k, d ) : 0;
+                has_target |= fractions( cb, q, d ) != 0;
+            }
+            active += has_target;
+        },
+        num_active );
+    stencil.fractions = fractions;
+
+    // Keep the host transfer proportional to the interface. The order of
+    // donors is x-fast, matching the original Moore-neighborhood accumulation.
+    using Cell = typename CutMeshType::MixingCell;
+    using Row = typename CutMeshType::MixingRow;
+    using Neighbor = typename CutMeshType::MixingNeighbor;
+    using Donor = MixingDonor<dim>;
+    Kokkos::View<Donor*, FieldMemory> donors(
+        Kokkos::view_alloc( Kokkos::WithoutInitializing, "ibm_donors" ),
+        num_active );
+    Kokkos::parallel_scan(
+        "ibm_active_donors",
+        Kokkos::RangePolicy<ExecutionSpace>( exec, 0,
+                                             cut_mesh.numCutBlocks() * padded ),
+        KOKKOS_LAMBDA( int index, int& offset, bool final_pass ) {
+            const int cb = index / padded, q = index % padded;
+            bool active = false;
+            for ( int d = 0; d < dim; ++d )
+                active |= fractions( cb, q, d ) != 0;
+            if ( !active )
+                return;
+            if ( final_pass )
+            {
                 const int i = ng - 1 + q % ( bc[0] + 2 ),
                           j = ng - 1 + q / ( bc[0] + 2 ) % ( bc[1] + 2 ),
                           k = dim == 3
                                   ? ng - 1 +
                                         q / ( ( bc[0] + 2 ) * ( bc[1] + 2 ) )
                                   : 0;
-                // Exterior ghosts have no donor and no initialized RHS.
-                // Exclude them once here, before gathering any pools.
-                const int pos[3] = { i, j, k };
-                const Scalar a = fluidVolume( alpha, cb, i, j, k );
-                bool donor = a > 0 && a < mix_threshold;
-                for ( int d = 0; d < dim; ++d )
-                    if ( ( pos[d] < ng && physical( b, 2 * d ) ) ||
-                         ( pos[d] >= ng + bc[d] && physical( b, 2 * d + 1 ) ) )
-                        donor = false;
-                for ( int d = 0; d <= dim; ++d )
-                    fractions( cb, q, d ) =
-                        donor ? mesh::component( r, b, i, j, k, d ) : 0;
-            } );
-        cut_mesh.setMixingFractions( mix_threshold, fractions );
-        stencil.fractions = fractions;
-    }
-    const auto fractions = stencil.fractions;
-
-    // Only regular cells write W. Their stencil reads W only from donors.
-    Kokkos::parallel_for(
-        "mixing_pools", range, KOKKOS_LAMBDA( int index ) {
-            const int cb = index / cells, b = ids( cb ), q = index % cells;
-            const int i = ng + q % bc[0], j = ng + q / bc[0] % bc[1],
-                      k = dim == 3 ? ng + q / ( bc[0] * bc[1] ) : 0;
-            Scalar volume = fluidVolume( alpha, cb, i, j, k );
-            if ( volume <= 0 || volume < mix_threshold )
-                return;
-            Scalar total[ncons];
-            for ( int c = 0; c < ncons; ++c )
-                total[c] = mesh::component( w, b, i, j, k, c );
-            for ( int dz = dim == 3 ? -1 : 0; dz <= ( dim == 3 ? 1 : 0 ); ++dz )
-                for ( int dy = -1; dy <= 1; ++dy )
-                    for ( int dx = -1; dx <= 1; ++dx )
-                    {
-                        const int shift[3] = { dx, dy, dz };
-                        const int x = i + dx, y = j + dy, z = k + dz;
-                        const Scalar a = fluidVolume( alpha, cb, x, y, z );
-                        if ( a <= 0 || a >= mix_threshold )
-                            continue;
-                        const int donor = stencil.mixingCell( x, y, z );
-                        const bool diagonal = fractions( cb, donor, dim ) != 0;
-                        int axes = 0;
-                        Scalar fraction = 0;
-                        for ( int d = 0; d < dim; ++d )
-                        {
-                            const Scalar weight = fractions( cb, donor, d );
-                            if ( diagonal && weight != -shift[d] )
-                            {
-                                fraction = 0;
-                                break;
-                            }
-                            if ( shift[d] != 0 )
-                            {
-                                ++axes;
-                                fraction = -shift[d] * weight;
-                            }
-                        }
-                        if ( fraction <= 0 || ( !diagonal && axes != 1 ) )
-                            continue;
-                        volume += fraction * a;
-                        for ( int c = 0; c < ncons; ++c )
-                            total[c] +=
-                                fraction * mesh::component( w, b, x, y, z, c );
-                    }
-            for ( int c = 0; c < ncons; ++c )
-                mesh::component( w, b, i, j, k, c ) = total[c] / volume;
-        } );
-    tentative_w.fillGhosts( 1 );
-
-    Kokkos::parallel_for(
-        "mixing_return", range, KOKKOS_LAMBDA( int index ) {
-            const int cb = index / cells, b = ids( cb ), q = index % cells;
-            const int i = ng + q % bc[0], j = ng + q / bc[0] % bc[1],
-                      k = dim == 3 ? ng + q / ( bc[0] * bc[1] ) : 0;
-            const Scalar a = fluidVolume( alpha, cb, i, j, k );
-            if ( a <= 0 )
-                return;
-            int targets[dim][3]{}, count = 0;
-            Scalar xi[dim]{};
-            if ( a < mix_threshold )
-                count = stencil.targets( cb, i, j, k, targets, xi );
-            for ( int c = 0; c < ncons; ++c )
-            {
-                Scalar mixed = 0;
-                if ( count == 0 )
+                auto& donor = donors( offset );
+                donor.block = ids( cb );
+                donor.i = i;
+                donor.j = j;
+                donor.k = k;
+                donor.alpha = fluidVolume( alpha, cb, i, j, k );
+                donor.count = stencil.targets( cb, i, j, k, donor.offsets,
+                                               donor.weights );
+                for ( int t = 0; t < donor.count; ++t )
                 {
-                    mixed = mesh::component( w, b, i, j, k, c );
-                    if ( a < mix_threshold )
-                        mixed /= a;
+                    const auto& shift = donor.offsets[t];
+                    const int x = i + shift[0], y = j + shift[1],
+                              z = k + shift[2];
+                    // A halo donor can point away from this block.
+                    if ( x >= ng && x < ng + bc[0] && y >= ng &&
+                         y < ng + bc[1] &&
+                         ( dim == 2 || ( z >= ng && z < ng + bc[2] ) ) )
+                        donor.recipient_alpha[t] =
+                            fluidVolume( alpha, cb, x, y, z );
                 }
-                for ( int t = 0; t < count; ++t )
-                    mixed += xi[t] * mesh::component( w, b, i + targets[t][0],
-                                                      j + targets[t][1],
-                                                      k + targets[t][2], c );
-                mesh::component( r, b, i, j, k, c ) =
-                    ( mixed - mesh::component( u, b, i, j, k, c ) ) / dt;
             }
+            ++offset;
         } );
+    auto host = Kokkos::create_mirror_view( donors );
+    Kokkos::deep_copy( exec, host, donors );
+    exec.fence();
+
+    // Resolve both halo reads directly to the same-level owner on one rank.
+    // If a stencil crosses levels, let the standard AMR exchange supply it.
+    const auto& grid = *mesh.globalGrid();
+    typename CutMeshType::MixingNeighborhoods neighborhoods;
+    neighborhoods.needs_exchange = grid.commSize() > 1;
+    const auto owned = [&]( Cell cell )
+    {
+        return cell.i >= ng && cell.i < ng + bc[0] && cell.j >= ng &&
+               cell.j < ng + bc[1] &&
+               ( dim == 2 || ( cell.k >= ng && cell.k < ng + bc[2] ) );
+    };
+    const auto source = [&]( Cell cell )
+    {
+        if ( owned( cell ) || neighborhoods.needs_exchange )
+            return cell;
+        int coord[3] = { cell.i, cell.j, cell.k };
+        std::array<int, dim> delta{};
+        for ( int d = 0; d < dim; ++d )
+        {
+            delta[d] = ( coord[d] >= ng + bc[d] ) - ( coord[d] < ng );
+            coord[d] -= delta[d] * bc[d];
+        }
+        const auto nb = grid.queryNeighbor( grid.localLeaf( cell.b ), delta );
+        if ( nb.kind != Cabana::Grid::AdaptiveNeighborKind::SameLevel )
+        {
+            neighborhoods.needs_exchange = true;
+            return cell;
+        }
+        return Cell{ grid.globalToLocal( nb.gid ), coord[0], coord[1],
+                     coord[2] };
+    };
+
+    // Group all incoming fractions by recipient. Isolated slivers have no
+    // row, so the volume-normalized divergence remains untouched.
+    struct Pool
+    {
+        Scalar volume;
+        std::vector<Neighbor> donors;
+    };
+    std::map<std::array<int, 4>, Pool> pools;
+    std::vector<Row> rows;
+    std::vector<Neighbor> neighbors;
+    for ( int n = 0; n < num_active; ++n )
+    {
+        const auto& d = host( n );
+        const Cell donor{ d.block, d.i, d.j, d.k };
+        const int first = static_cast<int>( neighbors.size() );
+        for ( int t = 0; t < d.count; ++t )
+        {
+            const auto& shift = d.offsets[t];
+            const Cell target{ d.block, d.i + shift[0], d.j + shift[1],
+                               d.k + shift[2] };
+            const Scalar weight = d.weights[t];
+            if ( owned( donor ) )
+                neighbors.push_back( { source( target ), weight } );
+            if ( owned( target ) )
+            {
+                auto& pool = pools[{ target.b, target.i, target.j, target.k }];
+                if ( pool.donors.empty() )
+                    pool.volume = d.recipient_alpha[t];
+                pool.volume = std::fma( weight, d.alpha, pool.volume );
+                pool.donors.push_back( { source( donor ), weight } );
+            }
+        }
+        if ( owned( donor ) )
+            rows.push_back(
+                { donor, first, static_cast<int>( neighbors.size() ), 0 } );
+    }
+    neighborhoods.num_donors = static_cast<int>( rows.size() );
+    for ( const auto& [target, pool] : pools )
+    {
+        const int first = static_cast<int>( neighbors.size() );
+        neighbors.insert( neighbors.end(), pool.donors.begin(),
+                          pool.donors.end() );
+        rows.push_back( { { target[0], target[1], target[2], target[3] },
+                          first,
+                          static_cast<int>( neighbors.size() ),
+                          pool.volume } );
+    }
+
+    neighborhoods.rows = decltype( neighborhoods.rows )(
+        Kokkos::view_alloc( Kokkos::WithoutInitializing, "ibm_mixing_rows" ),
+        rows.size() );
+    neighborhoods.neighbors = decltype( neighborhoods.neighbors )(
+        Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                            "ibm_mixing_neighbors" ),
+        neighbors.size() );
+    Kokkos::deep_copy(
+        neighborhoods.rows,
+        Kokkos::View<const Row*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
+            rows.data(), rows.size() ) );
+    Kokkos::deep_copy( neighborhoods.neighbors,
+                       Kokkos::View<const Neighbor*, Kokkos::HostSpace,
+                                    Kokkos::MemoryUnmanaged>(
+                           neighbors.data(), neighbors.size() ) );
+    cut_mesh.setMixingNeighborhoods( mix_threshold, fractions, neighborhoods );
+}
+
+//---------------------------------------------------------------------------//
+//! Apply conservative volume-weighted redistribution. A donor i assigns
+//! fractions xi_ij of its extensive state and volume to regular neighbors j.
+//! Each j receives ONE pool P_j = (W_j + sum xi_ij W_i) /
+//! (alpha_j + sum xi_ij alpha_i). Returning sum xi_ij P_j to i preserves
+//! sum alpha U exactly, even with overlapping neighborhoods. Positive pools
+//! imply positive donor states by convexity. The RK acceptance test rejects
+//! the entire step if a pool or isolated cell is inadmissible.
+//! The divergence already supplies the unmixed RHS outside these rows.
+template <class FieldType, class CutMeshType>
+static void
+applyConservativeMixing( FieldType& rhs_out, const FieldType& state,
+                         FieldType& tentative_w, const CutMeshType& cut_mesh,
+                         TimeStep dt,
+                         const typename FieldType::ExecutionSpace& exec )
+{
+    constexpr int ncons = FieldType::num_components;
+    using Range = Kokkos::RangePolicy<
+        typename FieldType::ExecutionSpace,
+        Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
+    const auto& stencil = cut_mesh.mixingNeighborhoods();
+    const auto rows = stencil.rows;
+    const auto neighbors = stencil.neighbors;
+    const auto u = state.view(), w = tentative_w.view(), r = rhs_out.view();
+    if ( stencil.needs_exchange )
+        tentative_w.fillGhosts( 1, exec );
+
+    if ( rows.extent_int( 0 ) > stencil.num_donors )
+        Kokkos::parallel_for(
+            "mixing_pools",
+            Range( exec, stencil.num_donors, rows.extent_int( 0 ) ),
+            KOKKOS_LAMBDA( int index ) {
+                const auto row = rows( index );
+                const auto cell = row.cell;
+                Scalar total[ncons];
+                for ( int c = 0; c < ncons; ++c )
+                    total[c] =
+                        mesh::component( w, cell.b, cell.i, cell.j, cell.k, c );
+                for ( int m = row.first; m < row.last; ++m )
+                {
+                    const auto donor = neighbors( m ).cell;
+                    const Scalar weight = neighbors( m ).weight;
+                    for ( int c = 0; c < ncons; ++c )
+                        total[c] +=
+                            weight * mesh::component( w, donor.b, donor.i,
+                                                      donor.j, donor.k, c );
+                }
+                for ( int c = 0; c < ncons; ++c )
+                {
+                    const Scalar average = total[c] / row.volume;
+                    mesh::component( w, cell.b, cell.i, cell.j, cell.k, c ) =
+                        average;
+                    mesh::component( r, cell.b, cell.i, cell.j, cell.k, c ) =
+                        ( average - mesh::component( u, cell.b, cell.i, cell.j,
+                                                     cell.k, c ) ) /
+                        dt;
+                }
+            } );
+
+    if ( stencil.needs_exchange )
+        tentative_w.fillGhosts( 1, exec );
+
+    if ( stencil.num_donors > 0 )
+        Kokkos::parallel_for(
+            "mixing_return", Range( exec, 0, stencil.num_donors ),
+            KOKKOS_LAMBDA( int index ) {
+                const auto row = rows( index );
+                const auto cell = row.cell;
+                Scalar mixed[ncons]{};
+                for ( int m = row.first; m < row.last; ++m )
+                {
+                    const auto pool = neighbors( m ).cell;
+                    const Scalar weight = neighbors( m ).weight;
+                    for ( int c = 0; c < ncons; ++c )
+                        mixed[c] +=
+                            weight * mesh::component( w, pool.b, pool.i, pool.j,
+                                                      pool.k, c );
+                }
+                for ( int c = 0; c < ncons; ++c )
+                    mesh::component( r, cell.b, cell.i, cell.j, cell.k, c ) =
+                        ( mixed[c] - mesh::component( u, cell.b, cell.i, cell.j,
+                                                      cell.k, c ) ) /
+                        dt;
+            } );
 }
 
 } // namespace ibm

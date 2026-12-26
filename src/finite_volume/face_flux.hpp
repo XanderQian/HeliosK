@@ -28,6 +28,7 @@ class FaceFlux
     using ScalarValue = typename CellFieldType::ScalarValue;
     using FieldLayout = typename CellFieldType::FieldLayout;
     using FieldMemory = typename CellFieldType::FieldMemory;
+    using ExecutionSpace = typename CellFieldType::ExecutionSpace;
     using GridMesh = typename CellFieldType::GridMesh;
 
     static constexpr std::size_t num_space_dim = CellFieldType::num_space_dim;
@@ -65,11 +66,11 @@ class FaceFlux
 
     //! Synchronize fine face fluxes onto coarse-fine interfaces (no-op when
     //! max_level == 0).
-    void synchronize() const
+    void synchronize( const ExecutionSpace& exec = {} ) const
     {
         std::apply(
-            [this]( const auto&... faces )
-            { _flux_sync.synchronize( std::array{ faces.view()... } ); },
+            [this, &exec]( const auto&... faces )
+            { _flux_sync.synchronize( std::array{ faces.view()... }, exec ); },
             _fluxes );
     }
 

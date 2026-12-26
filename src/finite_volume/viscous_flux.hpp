@@ -25,6 +25,7 @@
 #include <Kokkos_Core.hpp>
 
 #include "math/precision.hpp"
+#include "mesh/field.hpp"
 #include "model/conservation_laws.hpp"
 
 namespace heliosk
@@ -101,31 +102,25 @@ KOKKOS_INLINE_FUNCTION Scalar tangentialVelocityDerivative(
     return Scalar( 0.25 ) * ( lp - lm + rp - rm ) * inv_dx;
 }
 
-//! Accumulate the viscous flux on one face whose normal direction is Dir.
+//! Subtract stress and heat conduction using the two cell-centered states
+//! already available to the hyperbolic reconstruction.
 template <int Dir, class ModelType, std::size_t NSD, class CellViewType,
-          class FaceViewType, class InvDxViewType>
+          class InvDxViewType>
 KOKKOS_INLINE_FUNCTION void computeViscousFluxAtFace(
-    const CellViewType& u_view, const FaceViewType& f_view,
-    const InvDxViewType& inv_dx, const long b, const long face_idx[NSD],
-    const typename ModelType::Params& params ) noexcept
+    const CellViewType& u_view, Scalar* flux, const InvDxViewType& inv_dx,
+    const long b, const long face_idx[NSD],
+    const typename ModelType::Params& params, const Scalar* primitive_left,
+    const Scalar* primitive_right ) noexcept
 {
     static_assert( NSD == Dim, "viscous flux: inconsistent spatial dimension" );
-    constexpr int nprim = ModelType::nprim();
     using PrimitiveIndex = typename ModelType::PrimitiveIndex;
     using ConservedIndex = typename ModelType::ConservedIndex;
 
-    long idx_left[NSD], idx_right[NSD];
+    long idx_left[NSD];
     for ( std::size_t d = 0; d < NSD; ++d )
-    {
         idx_left[d] = face_idx[d];
-        idx_right[d] = face_idx[d];
-    }
     --idx_left[Dir];
-
-    Scalar primitive_left[nprim], primitive_right[nprim];
-    primitiveAt<ModelType, NSD>( u_view, b, idx_left, primitive_left, params );
-    primitiveAt<ModelType, NSD>( u_view, b, idx_right, primitive_right,
-                                 params );
+    const auto* idx_right = face_idx;
 
     Scalar velocity_face[NSD]{};
     Scalar gradient[NSD][NSD]{};
@@ -158,16 +153,7 @@ KOKKOS_INLINE_FUNCTION void computeViscousFluxAtFace(
         const Scalar stress = ModelType::viscousStress(
             gradient, Dir, static_cast<int>( velocity_comp ), params );
         tau_dot_u += stress * velocity_face[velocity_comp];
-        if constexpr ( NSD == 3 )
-        {
-            f_view( b, face_idx[0], face_idx[1], face_idx[2],
-                    ConservedIndex::rhou + velocity_comp ) -= stress;
-        }
-        else
-        {
-            f_view( b, face_idx[0], face_idx[1],
-                    ConservedIndex::rhou + velocity_comp ) -= stress;
-        }
+        flux[ConservedIndex::rhou + velocity_comp] -= stress;
     }
 
     const Scalar temperature_left =
@@ -182,11 +168,7 @@ KOKKOS_INLINE_FUNCTION void computeViscousFluxAtFace(
         tau_dot_u +
         ModelType::thermalConductivity( params ) * temperature_gradient;
 
-    if constexpr ( NSD == 3 )
-        f_view( b, face_idx[0], face_idx[1], face_idx[2], ConservedIndex::E ) -=
-            energy_flux;
-    else
-        f_view( b, face_idx[0], face_idx[1], ConservedIndex::E ) -= energy_flux;
+    flux[ConservedIndex::E] -= energy_flux;
 }
 
 //---------------------------------------------------------------------------//
@@ -196,9 +178,10 @@ KOKKOS_INLINE_FUNCTION void computeViscousFluxAtFace(
 template <int Dir, class ModelType, class CellFieldType, class FaceFieldType,
           class MeshType>
     requires( model::ViscousModel<ModelType> )
-void computeViscousFluxDir( FaceFieldType& flux_field,
-                            const CellFieldType& state, const MeshType& mesh,
-                            const typename ModelType::Params& params )
+void computeViscousFluxDir(
+    FaceFieldType& flux_field, const CellFieldType& state, const MeshType& mesh,
+    const typename ModelType::Params& params,
+    const typename CellFieldType::ExecutionSpace& exec = {} )
 {
     if ( !params.enabled )
         return;
@@ -220,35 +203,32 @@ void computeViscousFluxDir( FaceFieldType& flux_field,
 
     using ExecutionSpace = typename CellFieldType::ExecutionSpace;
     using FieldMemory = typename CellFieldType::FieldMemory;
-    using CellRange =
-        Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<NSD + 1>,
-                              Kokkos::IndexType<long>>;
+    using CellRange = Kokkos::MDRangePolicy<
+        ExecutionSpace, Kokkos::Rank<NSD + 1>, Kokkos::IndexType<long>,
+        Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
 
     const auto inv_dx = mesh.template blockInvCellSizes<FieldMemory>();
     auto u_view = state.view();
     auto f_view = flux_field.view();
 
-    if constexpr ( NSD == 3 )
-    {
-        Kokkos::parallel_for(
-            "viscous_flux_dir", CellRange( fmin, fmax ),
-            KOKKOS_LAMBDA( const long b, const long i, const long j,
-                           const long k ) {
-                const long face_idx[3] = { i, j, k };
-                computeViscousFluxAtFace<Dir, ModelType, 3>(
-                    u_view, f_view, inv_dx, b, face_idx, params );
-            } );
-    }
-    else
-    {
-        Kokkos::parallel_for(
-            "viscous_flux_dir", CellRange( fmin, fmax ),
-            KOKKOS_LAMBDA( const long b, const long i, const long j ) {
-                const long face_idx[2] = { i, j };
-                computeViscousFluxAtFace<Dir, ModelType, 2>(
-                    u_view, f_view, inv_dx, b, face_idx, params );
-            } );
-    }
+    Kokkos::parallel_for(
+        "viscous_flux_dir", CellRange( exec, fmin, fmax ),
+        KOKKOS_LAMBDA( const long b, const long i, const long j,
+                       const long k = 0 ) {
+            const long right[3] = { i, j, k };
+            const long left[3] = { i - ( Dir == 0 ), j - ( Dir == 1 ),
+                                   k - ( Dir == 2 ) };
+            Scalar pl[ModelType::nprim()], pr[ModelType::nprim()];
+            primitiveAt<ModelType, NSD>( u_view, b, left, pl, params );
+            primitiveAt<ModelType, NSD>( u_view, b, right, pr, params );
+            Scalar flux[ModelType::ncons()];
+            for ( int c = 0; c < ModelType::ncons(); ++c )
+                flux[c] = mesh::component( f_view, b, i, j, k, c );
+            computeViscousFluxAtFace<Dir, ModelType, NSD>(
+                u_view, flux, inv_dx, b, right, params, pl, pr );
+            for ( int c = 0; c < ModelType::ncons(); ++c )
+                mesh::component( f_view, b, i, j, k, c ) = flux[c];
+        } );
 }
 
 //---------------------------------------------------------------------------//
@@ -257,15 +237,16 @@ template <class ModelType, class Faces, class CellFieldType, class MeshType>
     requires model::ViscousModel<ModelType>
 void addViscousFlux( Faces& faces, const CellFieldType& state,
                      const MeshType& mesh,
-                     const typename ModelType::Params& params )
+                     const typename ModelType::Params& params,
+                     const typename CellFieldType::ExecutionSpace& exec = {} )
 {
     computeViscousFluxDir<0, ModelType>( faces.template flux<0>(), state, mesh,
-                                         params );
+                                         params, exec );
     computeViscousFluxDir<1, ModelType>( faces.template flux<1>(), state, mesh,
-                                         params );
+                                         params, exec );
     if constexpr ( CellFieldType::num_space_dim == 3 )
         computeViscousFluxDir<2, ModelType>( faces.template flux<2>(), state,
-                                             mesh, params );
+                                             mesh, params, exec );
 }
 
 } // namespace finite_volume

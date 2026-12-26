@@ -36,6 +36,7 @@ using heliosk::ibm::CutCellMesh;
 using heliosk::ibm::ExactWallRiemann;
 using heliosk::ibm::extrapolateSolidGhosts;
 using heliosk::ibm::ExtrapolationOrder;
+using heliosk::ibm::prepareMixingNeighborhoods;
 using heliosk::ibm::SolidGeometry;
 using heliosk::ibm::SphereConfig;
 using heliosk::mesh::component;
@@ -49,7 +50,7 @@ namespace wall_test
 
 inline constexpr auto cutAlphaAt = []( const auto& v, const int cb,
                                        const long i, const long j,
-                                       const long k ) -> Scalar
+                                       const long k ) -> decltype( auto )
 {
     if constexpr ( std::decay_t<decltype( v )>::rank == 4 )
         return v( cb, i, j, k );
@@ -183,6 +184,7 @@ TEST_CASE( "ConservativeMixing conserves mass/momentum/energy across small "
 
     auto h_u = Kokkos::create_mirror_view( state.view() );
     auto h_w = Kokkos::create_mirror( tentative.view() );
+    Kokkos::deep_copy( h_w, Scalar( -123 ) );
     int negative_donors = 0;
     std::array<Scalar, ncons> local_w_sum{};
 
@@ -259,16 +261,51 @@ TEST_CASE( "ConservativeMixing conserves mass/momentum/energy across small "
     Kokkos::deep_copy( state.view(), h_u );
     const auto mix = [&]( Scalar threshold, Scalar stage_dt )
     {
+        const typename FieldT::ExecutionSpace exec;
+        prepareMixingNeighborhoods( rhs, mesh, cut_mesh, threshold, exec );
+        // As in the cut-cell divergence, initialize the unmixed rates.
+        // Poison every halo so a missing cross-block read is visible.
+        auto h_unmixed = Kokkos::create_mirror_view( rhs.view() );
+        Kokkos::deep_copy( h_unmixed, Scalar( -123 ) );
+        for ( int b = 0; b < nlocal; ++b )
+        {
+            const int cb = h_to_cut( b );
+            if ( cb < 0 )
+                continue;
+            for ( long k = firstK( own ); k < pastLastK( own ); ++k )
+                for ( long j = own.min( 2 ); j < own.max( 2 ); ++j )
+                    for ( long i = own.min( 1 ); i < own.max( 1 ); ++i )
+                    {
+                        const Scalar a =
+                            wall_test::cutAlphaAt( h_alpha, cb, i, j, k );
+                        if ( a > 0 )
+                            for ( int c = 0; c < ncons; ++c )
+                                component( h_unmixed, b, i, j, k, c ) =
+                                    ( component( h_w, b, i, j, k, c ) / a -
+                                      component( h_u, b, i, j, k, c ) ) /
+                                    stage_dt;
+                    }
+        }
+        Kokkos::deep_copy( rhs.view(), h_unmixed );
         Kokkos::deep_copy( tentative.view(), h_w );
-        tentative.fillGhosts( 1 );
-        applyConservativeMixing<ModelType>( rhs, state, tentative, mesh,
-                                            cut_mesh, params, stage_dt,
-                                            threshold );
+        applyConservativeMixing( rhs, state, tentative, cut_mesh, stage_dt,
+                                 exec );
     };
     REQUIRE( cut_mesh.mixingFractions( 0.5 ) == nullptr );
     mix( 0.5, 2 * dt );
     REQUIRE( cut_mesh.mixingFractions( 0.5 ) != nullptr );
     const auto fractions = *cut_mesh.mixingFractions( 0.5 );
+    const auto neighborhoods = cut_mesh.mixingNeighborhoods();
+    CHECK( neighborhoods.needs_exchange == ( ggrid.commSize() > 1 ) );
+    if ( ggrid.commSize() == 1 )
+    {
+        CHECK( neighborhoods.num_donors >= total_negative );
+        CHECK( neighborhoods.num_donors < neighborhoods.rows.extent_int( 0 ) );
+        CHECK( neighborhoods.rows.extent_int( 0 ) <
+               cut_mesh.numCutBlocks() * ( own.max( 1 ) - own.min( 1 ) ) *
+                   ( own.max( 2 ) - own.min( 2 ) ) *
+                   ( pastLastK( own ) - firstK( own ) ) );
+    }
     const auto first_rhs = Kokkos::create_mirror( rhs.view() );
     Kokkos::deep_copy( first_rhs, rhs.view() );
 
@@ -278,6 +315,10 @@ TEST_CASE( "ConservativeMixing conserves mass/momentum/energy across small "
     mix( 0.5, dt );
     REQUIRE( cut_mesh.mixingFractions( 0.5 ) != nullptr );
     CHECK( cut_mesh.mixingFractions( 0.5 )->data() == fractions.data() );
+    CHECK( cut_mesh.mixingNeighborhoods().rows.data() ==
+           neighborhoods.rows.data() );
+    CHECK( cut_mesh.mixingNeighborhoods().neighbors.data() ==
+           neighborhoods.neighbors.data() );
 
     auto h_r =
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), rhs.view() );
@@ -336,6 +377,59 @@ TEST_CASE( "ConservativeMixing conserves mass/momentum/energy across small "
         CHECK( cut_mesh.mixingFractions( 0.25 )->data() != fractions.data() );
     cut_mesh.rebuild( mesh, scene, ng );
     CHECK( cut_mesh.mixingFractions( 0.25 ) == nullptr );
+    CHECK( cut_mesh.mixingNeighborhoods().rows.extent( 0 ) == 0 );
+
+    // Force a diagonal fallback from (7,7[,7]) to (8,8[,8]) across
+    // the common block corner. A second sliver at (5,5[,5]) is isolated.
+    h_alpha = Kokkos::create_mirror_view( cut_mesh.volumeFraction() );
+    Kokkos::deep_copy( h_alpha, Scalar( 0 ) );
+    Kokkos::deep_copy( h_w, Scalar( -123 ) );
+    Kokkos::deep_copy( state.view(), Scalar( 0 ) );
+    Kokkos::deep_copy( h_u, Scalar( 0 ) );
+    const auto diagonal = [&]( int b, int x )
+    {
+        std::array<int, 3> cell{};
+        for ( std::size_t d = 0; d < Dim; ++d )
+            cell[d] = ng + x - ggrid.localLeaf( b ).coord[d] * block_hint[d];
+        return cell;
+    };
+    const auto owns = [&]( const std::array<int, 3>& cell )
+    {
+        for ( std::size_t d = 0; d < Dim; ++d )
+            if ( cell[d] < ng || cell[d] >= ng + block_hint[d] )
+                return false;
+        return true;
+    };
+    for ( int b = 0; b < nlocal; ++b )
+        for ( int x : { 5, 7, 8 } )
+        {
+            const auto cell = diagonal( b, x );
+            if ( x == 5 && !owns( cell ) )
+                continue;
+            const auto [i, j, k] = cell;
+            const Scalar a = x == 8 ? 1 : 0.25;
+            wall_test::cutAlphaAt( h_alpha, h_to_cut( b ), i, j, k ) = a;
+            if ( owns( cell ) )
+                for ( int c = 0; c < ncons; ++c )
+                    component( h_w, b, i, j, k, c ) = a * ( x == 8 ? 4 : 3 );
+        }
+    Kokkos::deep_copy( cut_mesh.volumeFraction(), h_alpha );
+    mix( 0.5, 1 );
+    CHECK( cut_mesh.mixingNeighborhoods().needs_exchange ==
+           ( ggrid.commSize() > 1 ) );
+    h_r =
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), rhs.view() );
+    for ( int b = 0; b < nlocal; ++b )
+        for ( int x : { 5, 7, 8 } )
+        {
+            const auto cell = diagonal( b, x );
+            if ( !owns( cell ) )
+                continue;
+            const auto [i, j, k] = cell;
+            for ( int c = 0; c < ncons; ++c )
+                CHECK( component( h_r, b, i, j, k, c ) ==
+                       Catch::Approx( x == 5 ? 3 : ( 4 + 0.25 * 3 ) / 1.25 ) );
+        }
 }
 
 #if HELIOSK_DIM == 2
