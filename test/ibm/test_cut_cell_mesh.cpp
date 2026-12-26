@@ -1,9 +1,13 @@
+#include <algorithm>
 #include <array>
+#include <functional>
 
 #include <Cabana_Grid.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include "../mesh/conserved_integral.hpp"
 #include "ibm/cut_cell_mesh.hpp"
+#include "ibm/ghost_extrapolation.hpp"
 #include "ibm/solid_geometry.hpp"
 #include "mesh/mesh.hpp"
 #include "solver/compressible_scheme.hpp"
@@ -79,6 +83,8 @@ TEST_CASE( "CutCellMesh classifies blocks, locks AMR max_level, and packs "
     auto h_cls = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
                                                       cut_mesh.blockClasses() );
     const auto& ggrid = *mesh.globalGrid();
+    if ( ggrid.commSize() > 1 )
+        CHECK( cut_mesh.solidGhostDonors( 2 ) == nullptr );
     int global_cut = 0;
     int local_cut = cut_mesh.numCutBlocks();
     MPI_Allreduce( &local_cut, &global_cut, 1, MPI_INT, MPI_SUM,
@@ -103,4 +109,110 @@ TEST_CASE( "CutCellMesh classifies blocks, locks AMR max_level, and packs "
     MPI_Allreduce( &local_ghost, &global_ghost, 1, MPI_INT, MPI_SUM,
                    MPI_COMM_WORLD );
     REQUIRE( global_ghost > 0 );
+}
+
+namespace ibm_test
+{
+// Run the same extrapolation kernels with the original per-layer exchange.
+struct ExtrapolationMesh : CutCellMesh<Scalar, Dim>
+{
+    bool full_exchange = false;
+    const SolidGhostDonors* solidGhostDonors( int layer ) const
+    {
+        return full_exchange ? nullptr : CutCellMesh::solidGhostDonors( layer );
+    }
+};
+} // namespace ibm_test
+
+TEST_CASE( "Sparse solid ghost donors match full layer exchanges",
+           "[ibm][amr][extrapolation]" )
+{
+    using heliosk::ConservedField;
+    using heliosk::ModelType;
+    using heliosk::ibm::ExtrapolationOrder;
+    using heliosk::mesh::component;
+    using C = ModelType::ConservedIndex;
+    constexpr int ng = 4;
+    std::array<Scalar, Dim> high;
+    std::array<int, Dim> cells, block;
+    high.fill( 1 );
+    cells.fill( 32 );
+    block.fill( 8 );
+    Mesh<Scalar, Dim> mesh( MPI_COMM_SELF, {}, high, cells, {}, ng, 1, block );
+    SolidGeometry<Dim> scene;
+    SphereConfig sphere;
+    sphere.center.fill( 0.5 );
+    sphere.radius = 0.24;
+    scene.addSphere( sphere );
+    scene.build();
+    ibm_test::ExtrapolationMesh solid;
+    solid.rebuild( mesh, scene, ng );
+    REQUIRE( solid.solidGhostDonors( 2 ) != nullptr );
+    REQUIRE( solid.solidGhostDonors( 2 )->extent( 0 ) > 0 );
+
+    ConservedField sparse( "sparse", mesh.localGrid() );
+    ConservedField full( "full", mesh.localGrid() );
+    const auto own =
+        sparse.indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
+    auto initial = Kokkos::create_mirror( sparse.view() );
+    Kokkos::deep_copy( initial, Scalar( 0 ) );
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+        for ( int i = own.min( 1 ); i < own.max( 1 ); ++i )
+            for ( int j = own.min( 2 ); j < own.max( 2 ); ++j )
+                for ( int k = heliosk::test::firstK( own );
+                      k < heliosk::test::pastLastK( own ); ++k )
+                {
+                    component( initial, b, i, j, k, C::rho ) =
+                        1 + 0.003 * ( b + i + 2 * j + 3 * k );
+                    component( initial, b, i, j, k, C::rhou ) =
+                        0.01 * ( b + i );
+                    component( initial, b, i, j, k, C::E ) = 4 + 0.01 * j;
+                }
+
+    const heliosk::EOSParams params{ 1.4 };
+    for ( const auto order :
+          { ExtrapolationOrder::Constant, ExtrapolationOrder::Linear } )
+    {
+        for ( auto* state : { &sparse, &full } )
+        {
+            Kokkos::deep_copy( state->view(), initial );
+            state->fillGhosts();
+            solid.full_exchange = state == &full;
+            int exchanges = 0;
+            const std::function<void( ConservedField& )> exchange =
+                [&]( ConservedField& u )
+            {
+                ++exchanges;
+                u.fillGhosts();
+            };
+            heliosk::ibm::extrapolateSolidGhosts<ModelType>(
+                *state, solid, params, order, exchange );
+            CHECK( exchanges == ( solid.full_exchange ? ng : 1 ) );
+        }
+        const auto a = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                            sparse.view() );
+        const auto b = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                            full.view() );
+        REQUIRE( a.span_is_contiguous() );
+        CHECK( std::equal( a.data(), a.data() + a.size(), b.data() ) );
+    }
+
+    // A solid crossing a physical face requires the original boundary fill.
+    solid.full_exchange = false;
+    sphere.center[0] = 0;
+    SolidGeometry<Dim> wall;
+    wall.addSphere( sphere );
+    wall.build();
+    solid.rebuild( mesh, wall, ng );
+    CHECK( solid.solidGhostDonors( 2 ) == nullptr );
+
+    // Split the original sphere across a coarse/fine interface.
+    using Flag = Cabana::Grid::RefineFlag;
+    std::vector<Flag> flags( mesh.numLocalBlocks(), Flag::Keep );
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+        if ( mesh.globalGrid()->localLeaf( b ).coord[0] >= 2 )
+            flags[b] = Flag::Refine;
+    REQUIRE( mesh.adapt( flags, 0 ) );
+    solid.rebuild( mesh, scene, ng );
+    CHECK( solid.solidGhostDonors( 2 ) == nullptr );
 }

@@ -84,10 +84,10 @@ void fillSolidReferenceState( FieldType& field, const CutMeshType& cut_mesh,
 //! Extrapolate unflipped fluid primitives into owned solid ghost layers 1..Ng.
 template <class ModelType, class FieldType, class CutMeshType, class SyncFn>
     requires model::EulerFluxModel<ModelType>
-void extrapolateFluidPrimitives( FieldType& state, const CutMeshType& cut_mesh,
-                                 const typename ModelType::Params& params,
-                                 const ExtrapolationOrder order,
-                                 SyncFn&& sync_halo )
+void extrapolateFluidPrimitives(
+    FieldType& state, const CutMeshType& cut_mesh,
+    const typename ModelType::Params& params, const ExtrapolationOrder order,
+    SyncFn&& sync_halo, const typename FieldType::ExecutionSpace& exec = {} )
 {
     constexpr std::size_t NSD = FieldType::num_space_dim;
     constexpr int dim_int = static_cast<int>( NSD );
@@ -95,6 +95,9 @@ void extrapolateFluidPrimitives( FieldType& state, const CutMeshType& cut_mesh,
     constexpr int nprim = ModelType::nprim();
     using PrimitiveIndex = typename ModelType::PrimitiveIndex;
     using ExecutionSpace = typename FieldType::ExecutionSpace;
+    using LayerRange = Kokkos::RangePolicy<
+        ExecutionSpace,
+        Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
 
     const int nlayers = cut_mesh.numSolidGhost();
     if ( !cut_mesh.isActive() || nlayers <= 0 )
@@ -123,8 +126,7 @@ void extrapolateFluidPrimitives( FieldType& state, const CutMeshType& cut_mesh,
         if ( end > begin )
         {
             Kokkos::parallel_for(
-                "ibm_extrapolate_fluid_layer",
-                Kokkos::RangePolicy<ExecutionSpace>( begin, end ),
+                "ibm_extrapolate_fluid_layer", LayerRange( exec, begin, end ),
                 KOKKOS_LAMBDA( const int idx ) {
                     // NVCC requires capture before the first if constexpr.
                     (void)wnorm_v;
@@ -352,10 +354,29 @@ void extrapolateFluidPrimitives( FieldType& state, const CutMeshType& cut_mesh,
                 } );
         }
 
-        // Propagate layer l to neighboring blocks so layer l+1 sees it across
-        // block boundaries and MPI ranks.
-        if ( l < nlayers )
+        if ( l == nlayers )
+            break;
+        const auto* next = cut_mesh.solidGhostDonors( l + 1 );
+        if ( !next )
             sync_halo( state );
+        else if ( next->extent( 0 ) )
+        {
+            const auto donors = *next;
+            Kokkos::parallel_for(
+                "ibm_extrapolation_halo",
+                LayerRange( exec, 0, donors.extent( 0 ) ),
+                KOKKOS_LAMBDA( int n ) {
+                    const int kz = NSD == 3 ? donors( n, 0, 3 ) : 0;
+                    const int sz = NSD == 3 ? donors( n, 1, 3 ) : 0;
+                    for ( int c = 0; c < ncons; ++c )
+                        mesh::component( u_view, donors( n, 0, 0 ),
+                                         donors( n, 0, 1 ), donors( n, 0, 2 ),
+                                         kz, c ) =
+                            mesh::component( u_view, donors( n, 1, 0 ),
+                                             donors( n, 1, 1 ),
+                                             donors( n, 1, 2 ), sz, c );
+                } );
+        }
     }
 }
 
@@ -363,10 +384,10 @@ void extrapolateFluidPrimitives( FieldType& state, const CutMeshType& cut_mesh,
 //! Reflect momentum once across all solid ghost layers 1..Ng and sync.
 template <class ModelType, class FieldType, class CutMeshType, class SyncFn>
     requires model::EulerFluxModel<ModelType>
-void extrapolateSolidGhosts( FieldType& state, const CutMeshType& cut_mesh,
-                             const typename ModelType::Params& params,
-                             const ExtrapolationOrder order,
-                             SyncFn&& sync_halo )
+void extrapolateSolidGhosts(
+    FieldType& state, const CutMeshType& cut_mesh,
+    const typename ModelType::Params& params, const ExtrapolationOrder order,
+    SyncFn&& sync_halo, const typename FieldType::ExecutionSpace& exec = {} )
 {
     constexpr std::size_t NSD = FieldType::num_space_dim;
     constexpr int dim_int = static_cast<int>( NSD );
@@ -378,7 +399,7 @@ void extrapolateSolidGhosts( FieldType& state, const CutMeshType& cut_mesh,
         return;
 
     extrapolateFluidPrimitives<ModelType>( state, cut_mesh, params, order,
-                                           sync_halo );
+                                           sync_halo, exec );
 
     const int total = cut_mesh.totalSolidGhostCells();
     if ( total > 0 )
@@ -395,7 +416,10 @@ void extrapolateSolidGhosts( FieldType& state, const CutMeshType& cut_mesh,
             no_slip = params.enabled && ModelType::shearViscosity( params ) > 0;
         Kokkos::parallel_for(
             "ibm_reflect_solid_ghosts",
-            Kokkos::RangePolicy<ExecutionSpace>( 0, total ),
+            Kokkos::RangePolicy<
+                ExecutionSpace,
+                Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>(
+                exec, 0, total ),
             KOKKOS_LAMBDA( const int idx ) {
                 // NVCC requires capture before the first if constexpr.
                 (void)wnorm_v;

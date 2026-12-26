@@ -182,7 +182,7 @@ TEST_CASE( "ConservativeMixing conserves mass/momentum/energy across small "
     }
 
     auto h_u = Kokkos::create_mirror_view( state.view() );
-    auto h_w = Kokkos::create_mirror_view( tentative.view() );
+    auto h_w = Kokkos::create_mirror( tentative.view() );
     int negative_donors = 0;
     std::array<Scalar, ncons> local_w_sum{};
 
@@ -257,11 +257,27 @@ TEST_CASE( "ConservativeMixing conserves mass/momentum/energy across small "
                    MPI_COMM_WORLD );
     REQUIRE( total_negative > 0 );
     Kokkos::deep_copy( state.view(), h_u );
-    Kokkos::deep_copy( tentative.view(), h_w );
-    tentative.fillGhosts();
+    const auto mix = [&]( Scalar threshold, Scalar stage_dt )
+    {
+        Kokkos::deep_copy( tentative.view(), h_w );
+        tentative.fillGhosts( 1 );
+        applyConservativeMixing<ModelType>( rhs, state, tentative, mesh,
+                                            cut_mesh, params, stage_dt,
+                                            threshold );
+    };
+    REQUIRE( cut_mesh.mixingFractions( 0.5 ) == nullptr );
+    mix( 0.5, 2 * dt );
+    REQUIRE( cut_mesh.mixingFractions( 0.5 ) != nullptr );
+    const auto fractions = *cut_mesh.mixingFractions( 0.5 );
+    const auto first_rhs = Kokkos::create_mirror( rhs.view() );
+    Kokkos::deep_copy( first_rhs, rhs.view() );
 
-    applyConservativeMixing<ModelType>( rhs, state, tentative, mesh, cut_mesh,
-                                        params, dt, Scalar( 0.5 ) );
+    // The geometry remains fixed across stages. Poison the old RHS so
+    // returning the original donor weights must use the stored fractions.
+    Kokkos::deep_copy( rhs.view(), Scalar( -123 ) );
+    mix( 0.5, dt );
+    REQUIRE( cut_mesh.mixingFractions( 0.5 ) != nullptr );
+    CHECK( cut_mesh.mixingFractions( 0.5 )->data() == fractions.data() );
 
     auto h_r =
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), rhs.view() );
@@ -291,6 +307,8 @@ TEST_CASE( "ConservativeMixing conserves mass/momentum/energy across small "
                         const Scalar u_mixed =
                             component( h_u, b, i, j, k, c ) +
                             dt * component( h_r, b, i, j, k, c );
+                        CHECK( component( h_r, b, i, j, k, c ) ==
+                               2 * component( first_rhs, b, i, j, k, c ) );
                         mixed[c] = u_mixed;
                         local_mixed_sum[c] += alpha * u_mixed * cell_vol;
                     }
@@ -310,6 +328,14 @@ TEST_CASE( "ConservativeMixing conserves mass/momentum/energy across small "
         REQUIRE( global_mixed[c] ==
                  Catch::Approx( global_w[c] ).margin( 1.0e-13 ) );
     }
+
+    mix( 0.25, dt );
+    CHECK( cut_mesh.mixingFractions( 0.5 ) == nullptr );
+    REQUIRE( cut_mesh.mixingFractions( 0.25 ) != nullptr );
+    if ( cut_mesh.numCutBlocks() > 0 )
+        CHECK( cut_mesh.mixingFractions( 0.25 )->data() != fractions.data() );
+    cut_mesh.rebuild( mesh, scene, ng );
+    CHECK( cut_mesh.mixingFractions( 0.25 ) == nullptr );
 }
 
 #if HELIOSK_DIM == 2

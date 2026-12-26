@@ -336,7 +336,7 @@ void computeCutCellFluxBalance(
 
     // 5. Collective 1-layer halo sync of tentative_w across CutBlocks / MPI,
     // followed by atomic-free gather conservative mixing.
-    tentative_w.fillGhosts();
+    tentative_w.fillGhosts( 1 );
     applyConservativeMixing<ModelType>( rhs, state, tentative_w, mesh, cut_mesh,
                                         params, dt, mix_threshold );
 }
