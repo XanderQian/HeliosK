@@ -84,7 +84,10 @@ TEST_CASE( "CutCellMesh classifies blocks, locks AMR max_level, and packs "
                                                       cut_mesh.blockClasses() );
     const auto& ggrid = *mesh.globalGrid();
     if ( ggrid.commSize() > 1 )
+    {
         CHECK( cut_mesh.solidGhostDonors( 2 ) == nullptr );
+        CHECK( cut_mesh.solidGhostDonors( ng + 1 ) == nullptr );
+    }
     int global_cut = 0;
     int local_cut = cut_mesh.numCutBlocks();
     MPI_Allreduce( &local_cut, &global_cut, 1, MPI_INT, MPI_SUM,
@@ -149,6 +152,8 @@ TEST_CASE( "Sparse solid ghost donors match full layer exchanges",
     solid.rebuild( mesh, scene, ng );
     REQUIRE( solid.solidGhostDonors( 2 ) != nullptr );
     REQUIRE( solid.solidGhostDonors( 2 )->extent( 0 ) > 0 );
+    REQUIRE( solid.solidGhostDonors( ng + 1 ) != nullptr );
+    REQUIRE( solid.solidGhostDonors( ng + 1 )->extent( 0 ) > 0 );
 
     ConservedField sparse( "sparse", mesh.localGrid() );
     ConservedField full( "full", mesh.localGrid() );
@@ -187,12 +192,14 @@ TEST_CASE( "Sparse solid ghost donors match full layer exchanges",
             };
             heliosk::ibm::extrapolateSolidGhosts<ModelType>(
                 *state, solid, params, order, exchange );
-            CHECK( exchanges == ( solid.full_exchange ? ng : 1 ) );
+            CHECK( exchanges == ( solid.full_exchange ? ng : 0 ) );
         }
         const auto a = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
                                                             sparse.view() );
         const auto b = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
                                                             full.view() );
+        // Include the full halo, even corners and cells outside the wall
+        // stencil.
         REQUIRE( a.span_is_contiguous() );
         CHECK( std::equal( a.data(), a.data() + a.size(), b.data() ) );
     }
@@ -205,6 +212,29 @@ TEST_CASE( "Sparse solid ghost donors match full layer exchanges",
     wall.build();
     solid.rebuild( mesh, wall, ng );
     CHECK( solid.solidGhostDonors( 2 ) == nullptr );
+    CHECK( solid.solidGhostDonors( ng + 1 ) == nullptr );
+
+    // The fourth mirrored boundary donor can change even when the two-cell
+    // inter-layer stencil is entirely in the domain.
+    SphereConfig near_face = sphere;
+    near_face.center[0] = 0.25;
+    near_face.radius = 0.168;
+    SolidGeometry<Dim> near_wall;
+    near_wall.addSphere( near_face );
+    near_wall.build();
+    solid.rebuild( mesh, near_wall, ng );
+    CHECK( solid.solidGhostDonors( 2 ) != nullptr );
+    CHECK( solid.solidGhostDonors( ng + 1 ) == nullptr );
+
+    auto thin_cells = cells;
+    auto thin_block = block;
+    thin_cells.back() = thin_block.back() = 3;
+    std::array<bool, Dim> periodic{};
+    periodic.back() = true;
+    Mesh<Scalar, Dim> thin( MPI_COMM_SELF, {}, high, thin_cells, periodic, ng,
+                            0, thin_block );
+    solid.rebuild( thin, scene, ng );
+    CHECK( solid.solidGhostDonors( ng + 1 ) == nullptr );
 
     // Split the original sphere across a coarse/fine interface.
     using Flag = Cabana::Grid::RefineFlag;
@@ -215,4 +245,16 @@ TEST_CASE( "Sparse solid ghost donors match full layer exchanges",
     REQUIRE( mesh.adapt( flags, 0 ) );
     solid.rebuild( mesh, scene, ng );
     CHECK( solid.solidGhostDonors( 2 ) == nullptr );
+    CHECK( solid.solidGhostDonors( ng + 1 ) == nullptr );
+
+    // A donor six fine cells from the coarse block contributes to the
+    // restricted halo even though the ordinary halo is only four cells.
+    near_face.center[0] = 0.75;
+    near_face.radius = 0.16;
+    SolidGeometry<Dim> near_coarse;
+    near_coarse.addSphere( near_face );
+    near_coarse.build();
+    solid.rebuild( mesh, near_coarse, ng );
+    CHECK( solid.solidGhostDonors( 2 ) != nullptr );
+    CHECK( solid.solidGhostDonors( ng + 1 ) == nullptr );
 }

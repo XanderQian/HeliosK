@@ -16,13 +16,13 @@
 
 #include "finite_volume/euler_flux.hpp"
 #include "finite_volume/face_flux.hpp"
-#include "finite_volume/viscous_flux.hpp"
 #include "hydro/riemann/riemann_solver.hpp"
 #include "ibm/conservative_mixing.hpp"
 #include "ibm/cut_cell_mesh.hpp"
 #include "ibm/wall_riemann.hpp"
 #include "math/precision.hpp"
 #include "model/euler_model.hpp"
+#include "time_integrator/time_step.hpp"
 
 namespace heliosk
 {
@@ -68,7 +68,8 @@ void computeCutCellFluxBalance(
     finite_volume::FaceFlux<CellFieldType>& face_flux,
     CellFieldType& tentative_w, const MeshType& mesh,
     const CutMeshType& cut_mesh, const typename ModelType::Params& params,
-    const Scalar dt, const Scalar mix_threshold )
+    TimeStep dt, const Scalar mix_threshold,
+    const typename CellFieldType::ExecutionSpace& exec = {} )
 {
     constexpr std::size_t NSD = CellFieldType::num_space_dim;
     constexpr int dim_int = static_cast<int>( NSD );
@@ -76,17 +77,14 @@ void computeCutCellFluxBalance(
     constexpr int nprim = ModelType::nprim();
     using ExecutionSpace = typename CellFieldType::ExecutionSpace;
     using FieldMemory = typename CellFieldType::FieldMemory;
+    using Light = Kokkos::Experimental::WorkItemProperty::HintLightWeight_t;
 
     // 1. Evaluate non-degrading high-order Riemann face fluxes across all
     // blocks.
-    finite_volume::computeEulerFlux<ModelType, ReconstructorType, RiemannType>(
-        face_flux, state, params );
-    if constexpr ( model::ViscousModel<ModelType> )
-        finite_volume::addViscousFlux<ModelType>( face_flux, state, mesh,
-                                                  params );
-    finite_volume::limitFaceFluxes<ModelType>( state, face_flux, mesh, params,
-                                               dt );
-    face_flux.synchronize();
+    prepareMixingNeighborhoods( rhs, mesh, cut_mesh, mix_threshold, exec );
+    finite_volume::computeFaceFluxes<ModelType, ReconstructorType, RiemannType>(
+        face_flux, state, mesh, params, dt, exec );
+    face_flux.synchronize( exec );
 
     const int ng = cut_mesh.haloWidth();
     const auto& block_cells = cut_mesh.blockCells();
@@ -99,6 +97,7 @@ void computeCutCellFluxBalance(
     const auto u_view = state.view();
     const auto w_view = tentative_w.view();
     const auto r_view = rhs.view();
+    const bool exchange = cut_mesh.mixingNeighborhoods().needs_exchange;
 
     // 2. PureFluid blocks: standard high-order divergence fast path.
     const int npf = cut_mesh.numPureFluidBlocks();
@@ -112,8 +111,8 @@ void computeCutCellFluxBalance(
             const auto fz = face_flux.template flux<2>().view();
             Kokkos::parallel_for(
                 "ibm_pure_fluid_div_3d",
-                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<4>>(
-                    { 0, ng, ng, ng },
+                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<4>, Light>(
+                    exec, { 0, ng, ng, ng },
                     { npf, ng + bc[0], ng + bc[1], ng + bc[2] } ),
                 KOKKOS_LAMBDA( const int pb, const int i, const int j,
                                const int k ) {
@@ -128,8 +127,9 @@ void computeCutCellFluxBalance(
                             ( fz( b, i, j, k + 1, c ) - fz( b, i, j, k, c ) ) *
                                 inv_dx( b, 2 ) );
                         r_view( b, i, j, k, c ) = div;
-                        w_view( b, i, j, k, c ) =
-                            u_view( b, i, j, k, c ) + dt * div;
+                        if ( exchange )
+                            w_view( b, i, j, k, c ) =
+                                u_view( b, i, j, k, c ) + dt * div;
                     }
                 } );
         }
@@ -139,8 +139,8 @@ void computeCutCellFluxBalance(
             const auto fy = face_flux.template flux<1>().view();
             Kokkos::parallel_for(
                 "ibm_pure_fluid_div_2d",
-                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<3>>(
-                    { 0, ng, ng }, { npf, ng + bc[0], ng + bc[1] } ),
+                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<3>, Light>(
+                    exec, { 0, ng, ng }, { npf, ng + bc[0], ng + bc[1] } ),
                 KOKKOS_LAMBDA( const int pb, const int i, const int j ) {
                     const int b = pf_ids( pb );
                     for ( int c = 0; c < ncons; ++c )
@@ -151,7 +151,9 @@ void computeCutCellFluxBalance(
                                ( fy( b, i, j + 1, c ) - fy( b, i, j, c ) ) *
                                    inv_dx( b, 1 ) );
                         r_view( b, i, j, c ) = div;
-                        w_view( b, i, j, c ) = u_view( b, i, j, c ) + dt * div;
+                        if ( exchange )
+                            w_view( b, i, j, c ) =
+                                u_view( b, i, j, c ) + dt * div;
                     }
                 } );
         }
@@ -166,8 +168,8 @@ void computeCutCellFluxBalance(
         {
             Kokkos::parallel_for(
                 "ibm_pure_solid_zero_3d",
-                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<4>>(
-                    { 0, ng, ng, ng },
+                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<4>, Light>(
+                    exec, { 0, ng, ng, ng },
                     { nps, ng + bc[0], ng + bc[1], ng + bc[2] } ),
                 KOKKOS_LAMBDA( const int sb, const int i, const int j,
                                const int k ) {
@@ -175,7 +177,8 @@ void computeCutCellFluxBalance(
                     for ( int c = 0; c < ncons; ++c )
                     {
                         r_view( b, i, j, k, c ) = Scalar( 0.0 );
-                        w_view( b, i, j, k, c ) = Scalar( 0.0 );
+                        if ( exchange )
+                            w_view( b, i, j, k, c ) = Scalar( 0.0 );
                     }
                 } );
         }
@@ -183,14 +186,15 @@ void computeCutCellFluxBalance(
         {
             Kokkos::parallel_for(
                 "ibm_pure_solid_zero_2d",
-                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<3>>(
-                    { 0, ng, ng }, { nps, ng + bc[0], ng + bc[1] } ),
+                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<3>, Light>(
+                    exec, { 0, ng, ng }, { nps, ng + bc[0], ng + bc[1] } ),
                 KOKKOS_LAMBDA( const int sb, const int i, const int j ) {
                     const int b = ps_ids( sb );
                     for ( int c = 0; c < ncons; ++c )
                     {
                         r_view( b, i, j, c ) = Scalar( 0.0 );
-                        w_view( b, i, j, c ) = Scalar( 0.0 );
+                        if ( exchange )
+                            w_view( b, i, j, c ) = Scalar( 0.0 );
                     }
                 } );
         }
@@ -216,8 +220,8 @@ void computeCutCellFluxBalance(
 
             Kokkos::parallel_for(
                 "ibm_cut_block_vol_rhs_3d",
-                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<4>>(
-                    { 0, ng, ng, ng },
+                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<4>, Light>(
+                    exec, { 0, ng, ng, ng },
                     { ncb, ng + bc[0], ng + bc[1], ng + bc[2] } ),
                 KOKKOS_LAMBDA( const int cb, const int i, const int j,
                                const int k ) {
@@ -228,7 +232,8 @@ void computeCutCellFluxBalance(
                         for ( int c = 0; c < ncons; ++c )
                         {
                             r_view( b, i, j, k, c ) = Scalar( 0.0 );
-                            w_view( b, i, j, k, c ) = Scalar( 0.0 );
+                            if ( exchange )
+                                w_view( b, i, j, k, c ) = Scalar( 0.0 );
                         }
                         return;
                     }
@@ -270,8 +275,11 @@ void computeCutCellFluxBalance(
                                  bz_lo * fz( b, i, j, k, c ) ) *
                                    inv_dx( b, 2 ) );
                         const Scalar r_vol = div + wall_fac * F_wall[c];
-                        w_view( b, i, j, k, c ) =
+                        const Scalar w =
                             alpha * u_view( b, i, j, k, c ) + dt * r_vol;
+                        w_view( b, i, j, k, c ) = w;
+                        r_view( b, i, j, k, c ) =
+                            ( w / alpha - u_view( b, i, j, k, c ) ) / dt;
                     }
                 } );
         }
@@ -282,8 +290,8 @@ void computeCutCellFluxBalance(
 
             Kokkos::parallel_for(
                 "ibm_cut_block_vol_rhs_2d",
-                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<3>>(
-                    { 0, ng, ng }, { ncb, ng + bc[0], ng + bc[1] } ),
+                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<3>, Light>(
+                    exec, { 0, ng, ng }, { ncb, ng + bc[0], ng + bc[1] } ),
                 KOKKOS_LAMBDA( const int cb, const int i, const int j ) {
                     const int b = cut_ids( cb );
                     const Scalar alpha = alpha_v( cb, i, j );
@@ -292,7 +300,8 @@ void computeCutCellFluxBalance(
                         for ( int c = 0; c < ncons; ++c )
                         {
                             r_view( b, i, j, c ) = Scalar( 0.0 );
-                            w_view( b, i, j, c ) = Scalar( 0.0 );
+                            if ( exchange )
+                                w_view( b, i, j, c ) = Scalar( 0.0 );
                         }
                         return;
                     }
@@ -327,18 +336,18 @@ void computeCutCellFluxBalance(
                                                 by_lo * fy( b, i, j, c ) ) *
                                                   inv_dx( b, 1 ) );
                         const Scalar r_vol = div + wall_fac * F_wall[c];
-                        w_view( b, i, j, c ) =
+                        const Scalar w =
                             alpha * u_view( b, i, j, c ) + dt * r_vol;
+                        w_view( b, i, j, c ) = w;
+                        r_view( b, i, j, c ) =
+                            ( w / alpha - u_view( b, i, j, c ) ) / dt;
                     }
                 } );
         }
     }
 
-    // 5. Collective 1-layer halo sync of tentative_w across CutBlocks / MPI,
-    // followed by atomic-free gather conservative mixing.
-    tentative_w.fillGhosts( 1 );
-    applyConservativeMixing<ModelType>( rhs, state, tentative_w, mesh, cut_mesh,
-                                        params, dt, mix_threshold );
+    // 5. Overwrite the unmixed RHS only on active donor and recipient rows.
+    applyConservativeMixing( rhs, state, tentative_w, cut_mesh, dt, exec );
 }
 
 } // namespace ibm

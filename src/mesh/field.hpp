@@ -120,12 +120,11 @@ class Field
     void fillGhosts() { fillGhosts( haloWidth() ); }
 
     //! Exchange only the inner stencil, including edges and corners.
-    void fillGhosts( const int width )
+    void fillGhosts( const int width, const ExecutionSpace& exec = {} )
     {
         if ( width == 0 )
             return;
         auto& exchange = halo( width );
-        const ExecutionSpace exec;
         exchange.gather( exec, *_array );
         exchange.scatter( exec, Cabana::Grid::ScatterReduce::Replace(),
                           *_array );
@@ -134,6 +133,7 @@ class Field
     //! Multi-resolution ghost synchronization interleaved with per-level
     //! physical boundary fills and prolongation slope admissibility check.
     template <class AdmissiblePred, class LevelBcFn>
+        requires( !std::is_integral_v<std::remove_cvref_t<AdmissiblePred>> )
     void fillGhosts( AdmissiblePred&& is_admissible, LevelBcFn&& fill_level_bc,
                      const std::function<void()>& interior = {},
                      const ExecutionSpace& exec = ExecutionSpace{} )

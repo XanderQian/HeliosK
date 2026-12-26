@@ -225,12 +225,11 @@ template <class M>
 KOKKOS_INLINE_FUNCTION Scalar limitFlux( const Scalar* left,
                                          const Scalar* right, Scalar* flux,
                                          Scalar& velocity, int dir, Scalar beta,
-                                         const typename M::Params& params )
+                                         const typename M::Params& params,
+                                         const Scalar* pl, const Scalar* pr )
 {
     constexpr int n = M::ncons();
-    Scalar pl[M::nprim()], pr[M::nprim()], fl[n], fr[n], low[n];
-    M::consToPrim( left, pl, params );
-    M::consToPrim( right, pr, params );
+    Scalar fl[n], fr[n], low[n];
     M::fluxFromPrim( pl, dir, fl, params );
     M::fluxFromPrim( pr, dir, fr, params );
     const Scalar vl = pl[M::PrimitiveIndex::u + dir],
@@ -287,6 +286,20 @@ KOKKOS_INLINE_FUNCTION Scalar limitFlux( const Scalar* left,
             lower == 0 ? low[c] : ( 1 - lower ) * low[c] + lower * flux[c];
     velocity = lower == 0 ? v0 : ( 1 - lower ) * v0 + lower * velocity;
     return safe ? lower : Scalar( -1 );
+}
+
+//! Individual flux passes do not retain the adjacent cell primitives.
+template <class M>
+KOKKOS_INLINE_FUNCTION Scalar limitFlux( const Scalar* left,
+                                         const Scalar* right, Scalar* flux,
+                                         Scalar& velocity, int dir, Scalar beta,
+                                         const typename M::Params& params )
+{
+    Scalar pl[M::nprim()], pr[M::nprim()];
+    M::consToPrim( left, pl, params );
+    M::consToPrim( right, pr, params );
+    return limitFlux<M>( left, right, flux, velocity, dir, beta, params, pl,
+                         pr );
 }
 
 } // namespace hydro

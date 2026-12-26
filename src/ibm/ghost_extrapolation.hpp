@@ -81,6 +81,41 @@ void fillSolidReferenceState( FieldType& field, const CutMeshType& cut_mesh,
 }
 
 //---------------------------------------------------------------------------//
+//! Copy the next layer's stencil or the reflected wall into neighboring halos.
+template <class FieldType, class CutMeshType, class SyncFn>
+void exchangeSolidGhosts( FieldType& state, const CutMeshType& cut_mesh,
+                          int layer, SyncFn&& sync_halo,
+                          const typename FieldType::ExecutionSpace& exec )
+{
+    constexpr auto NSD = FieldType::num_space_dim;
+    constexpr int ncons = FieldType::num_components;
+    using LayerRange = Kokkos::RangePolicy<
+        typename FieldType::ExecutionSpace,
+        Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
+    const auto u_view = state.view();
+    const auto* next = cut_mesh.solidGhostDonors( layer );
+    if ( !next )
+        sync_halo( state );
+    else if ( next->extent( 0 ) )
+    {
+        const auto donors = *next;
+        Kokkos::parallel_for(
+            "ibm_extrapolation_halo", LayerRange( exec, 0, donors.extent( 0 ) ),
+            KOKKOS_LAMBDA( int n ) {
+                const int kz = NSD == 3 ? donors( n, 0, 3 ) : 0;
+                const int sz = NSD == 3 ? donors( n, 1, 3 ) : 0;
+                for ( int c = 0; c < ncons; ++c )
+                    mesh::component( u_view, donors( n, 0, 0 ),
+                                     donors( n, 0, 1 ), donors( n, 0, 2 ), kz,
+                                     c ) =
+                        mesh::component( u_view, donors( n, 1, 0 ),
+                                         donors( n, 1, 1 ), donors( n, 1, 2 ),
+                                         sz, c );
+            } );
+    }
+}
+
+//---------------------------------------------------------------------------//
 //! Extrapolate unflipped fluid primitives into owned solid ghost layers 1..Ng.
 template <class ModelType, class FieldType, class CutMeshType, class SyncFn>
     requires model::EulerFluxModel<ModelType>
@@ -356,27 +391,7 @@ void extrapolateFluidPrimitives(
 
         if ( l == nlayers )
             break;
-        const auto* next = cut_mesh.solidGhostDonors( l + 1 );
-        if ( !next )
-            sync_halo( state );
-        else if ( next->extent( 0 ) )
-        {
-            const auto donors = *next;
-            Kokkos::parallel_for(
-                "ibm_extrapolation_halo",
-                LayerRange( exec, 0, donors.extent( 0 ) ),
-                KOKKOS_LAMBDA( int n ) {
-                    const int kz = NSD == 3 ? donors( n, 0, 3 ) : 0;
-                    const int sz = NSD == 3 ? donors( n, 1, 3 ) : 0;
-                    for ( int c = 0; c < ncons; ++c )
-                        mesh::component( u_view, donors( n, 0, 0 ),
-                                         donors( n, 0, 1 ), donors( n, 0, 2 ),
-                                         kz, c ) =
-                            mesh::component( u_view, donors( n, 1, 0 ),
-                                             donors( n, 1, 1 ),
-                                             donors( n, 1, 2 ), sz, c );
-                } );
-        }
+        exchangeSolidGhosts( state, cut_mesh, l + 1, sync_halo, exec );
     }
 }
 
@@ -472,7 +487,7 @@ void extrapolateSolidGhosts(
             } );
     }
 
-    sync_halo( state );
+    exchangeSolidGhosts( state, cut_mesh, nlayers + 1, sync_halo, exec );
 }
 
 } // namespace ibm

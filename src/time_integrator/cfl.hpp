@@ -1,7 +1,8 @@
 //---------------------------------------------------------------------------//
 /*!
   \file cfl.hpp
-  \brief Unsplit hyperbolic CFL time-step evaluation across multi-level blocks.
+  \brief Acoustic and viscous CFL time-step evaluation across multi-level
+  blocks.
 
   Point-wise signal rate:
       sigma_i = sum_d ( |u_d| + c ) / dx_{b,d}
@@ -84,131 +85,6 @@ struct HyperbolicCFL
         }
         return rate;
     }
-
-    template <class FieldType, class MeshType>
-    static Scalar computeDt(
-        const FieldType& state, const MeshType& mesh, const Params& params,
-        const Scalar cfl,
-        const ibm::CutCellMesh<Scalar, FieldType::num_space_dim,
-                               typename FieldType::FieldMemory>* cut_mesh =
-            nullptr )
-    {
-        constexpr std::size_t NSD = FieldType::num_space_dim;
-        constexpr int ncons = M::ncons();
-        constexpr int nprim = M::nprim();
-        using ExecutionSpace = typename FieldType::ExecutionSpace;
-        using FieldMemory = typename FieldType::FieldMemory;
-
-        const auto inv_dx = mesh.template blockInvCellSizes<FieldMemory>();
-        auto owned = mesh.localGrid()->indexSpace(
-            Cabana::Grid::Own(), Cabana::Grid::Cell(), Cabana::Grid::Local() );
-        auto u_view = state.view();
-
-        const bool has_cut = ( cut_mesh != nullptr && cut_mesh->isActive() );
-        Kokkos::View<int*, FieldMemory> blk_class;
-        Kokkos::View<int*, FieldMemory> to_cut;
-        typename ibm::CutCellMesh<Scalar, NSD, FieldMemory>::CellScalars
-            alpha_v;
-        if ( has_cut )
-        {
-            blk_class = cut_mesh->blockClasses();
-            to_cut = cut_mesh->blockToCutIndex();
-            alpha_v = cut_mesh->volumeFraction();
-        }
-        constexpr int pure_solid_val =
-            static_cast<int>( ibm::BlockClass::PureSolid );
-
-        Scalar local_max_rate = 0.0;
-        if ( owned.size() > 0 )
-        {
-            Kokkos::Array<long, NSD + 1> cmin, cmax;
-            for ( std::size_t d = 0; d < NSD + 1; ++d )
-            {
-                cmin[d] = owned.min( d );
-                cmax[d] = owned.max( d );
-            }
-            using CellRange =
-                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<NSD + 1>,
-                                      Kokkos::IndexType<long>>;
-
-            if constexpr ( NSD == 3 )
-            {
-                Kokkos::parallel_reduce(
-                    "hyperbolic_cfl", CellRange( cmin, cmax ),
-                    KOKKOS_LAMBDA( const long b, const long i, const long j,
-                                   const long k, Scalar& max_rate ) {
-                        if ( has_cut )
-                        {
-                            if ( blk_class( b ) == pure_solid_val )
-                                return;
-                            const int cb = to_cut( b );
-                            if ( cb >= 0 &&
-                                 alpha_v( cb, i, j, k ) <= Scalar( 0.0 ) )
-                                return;
-                        }
-                        Scalar C[ncons], P[nprim];
-                        for ( int m = 0; m < ncons; ++m )
-                            C[m] = u_view( b, i, j, k, m );
-                        M::consToPrim( C, P, params );
-                        Kokkos::Array<Scalar, 3> block_inv_dx = {
-                            inv_dx( b, 0 ), inv_dx( b, 1 ), inv_dx( b, 2 ) };
-                        const Scalar r =
-                            inverseDt<3>( P, block_inv_dx, params, cfl );
-                        if ( !Kokkos::isfinite( r ) )
-                            max_rate = std::numeric_limits<Scalar>::infinity();
-                        else if ( r > max_rate )
-                            max_rate = r;
-                    },
-                    Kokkos::Max<Scalar>( local_max_rate ) );
-            }
-            else
-            {
-                Kokkos::parallel_reduce(
-                    "hyperbolic_cfl", CellRange( cmin, cmax ),
-                    KOKKOS_LAMBDA( const long b, const long i, const long j,
-                                   Scalar& max_rate ) {
-                        if ( has_cut )
-                        {
-                            if ( blk_class( b ) == pure_solid_val )
-                                return;
-                            const int cb = to_cut( b );
-                            if ( cb >= 0 &&
-                                 alpha_v( cb, i, j ) <= Scalar( 0.0 ) )
-                                return;
-                        }
-                        Scalar C[ncons], P[nprim];
-                        for ( int m = 0; m < ncons; ++m )
-                            C[m] = u_view( b, i, j, m );
-                        M::consToPrim( C, P, params );
-                        Kokkos::Array<Scalar, 2> block_inv_dx = {
-                            inv_dx( b, 0 ), inv_dx( b, 1 ) };
-                        const Scalar r =
-                            inverseDt<2>( P, block_inv_dx, params, cfl );
-                        if ( !Kokkos::isfinite( r ) )
-                            max_rate = std::numeric_limits<Scalar>::infinity();
-                        else if ( r > max_rate )
-                            max_rate = r;
-                    },
-                    Kokkos::Max<Scalar>( local_max_rate ) );
-            }
-        }
-
-        Scalar global_max_rate = local_max_rate;
-        const MPI_Datatype mpi_scalar =
-            std::is_same_v<Scalar, double> ? MPI_DOUBLE : MPI_FLOAT;
-        MPI_Allreduce( &local_max_rate, &global_max_rate, 1, mpi_scalar,
-                       MPI_MAX, mesh.globalGrid()->comm() );
-
-        if ( !std::isfinite( global_max_rate ) )
-            throw std::runtime_error( "Nonfinite CFL rate" );
-        if ( global_max_rate <= Scalar( 0.0 ) )
-        {
-            throw std::runtime_error(
-                "HyperbolicCFL::computeDt: zero active fluid signal speed" );
-        }
-
-        return cfl / global_max_rate;
-    }
 };
 
 //---------------------------------------------------------------------------//
@@ -254,82 +130,72 @@ struct ParabolicCFL
                  momentum_diffusivity * wall_metric ) /
                volume_fraction;
     }
+};
 
-    template <class FieldType, class MeshType>
-    static Scalar computeDt(
-        const FieldType& state, const MeshType& mesh, const Params& params,
-        const Scalar cfl,
-        const ibm::CutCellMesh<Scalar, FieldType::num_space_dim,
-                               typename FieldType::FieldMemory>* cut_mesh =
-            nullptr,
-        Scalar mix_threshold = 0.5 )
+//---------------------------------------------------------------------------//
+//! Share primitive conversion and cut-cell geometry between wave propagation
+//! and diffusion. A device reducer keeps the maximum on the solver stream.
+template <model::PhysicalModel M, class SoundSpeed>
+struct StabilityLimit
+{
+    using Params = typename M::Params;
+    template <class Field>
+    using CutCells = ibm::CutCellMesh<Scalar, Field::num_space_dim,
+                                      typename Field::FieldMemory>;
+
+    template <class Field, class Mesh, class Maximum>
+    static void maxRate( const Field& state, const Mesh& mesh,
+                         const Params& params, Scalar cfl,
+                         const CutCells<Field>* cut_mesh, Scalar mix_threshold,
+                         const typename Field::ExecutionSpace& exec,
+                         const Maximum& maximum )
     {
-        if ( !params.enabled )
-            return std::numeric_limits<Scalar>::max();
-
-        constexpr std::size_t NSD = FieldType::num_space_dim;
-        constexpr int ncons = M::ncons();
-        constexpr int nprim = M::nprim();
-        using ExecutionSpace = typename FieldType::ExecutionSpace;
-        using FieldMemory = typename FieldType::FieldMemory;
-
-        const auto inv_dx = mesh.template blockInvCellSizes<FieldMemory>();
-        auto owned = mesh.localGrid()->indexSpace(
-            Cabana::Grid::Own(), Cabana::Grid::Cell(), Cabana::Grid::Local() );
-        auto u_view = state.view();
-
-        const bool has_cut = ( cut_mesh != nullptr && cut_mesh->isActive() );
-        Kokkos::View<int*, FieldMemory> blk_class;
-        Kokkos::View<int*, FieldMemory> to_cut;
-        ibm::MixingStencil<NSD, FieldMemory> stencil;
-        typename ibm::CutCellMesh<Scalar, NSD, FieldMemory>::CellScalars
-            wall_area;
-        if ( has_cut )
+        constexpr std::size_t NSD = Field::num_space_dim;
+        using Space = typename Field::FieldMemory;
+        const auto inv_dx = mesh.template blockInvCellSizes<Space>();
+        const auto u = state.view();
+        const bool cut = cut_mesh && cut_mesh->isActive();
+        Kokkos::View<int*, Space> classes, to_cut;
+        ibm::MixingStencil<NSD, Space> stencil;
+        typename CutCells<Field>::CellScalars wall_area;
+        if ( cut )
         {
-            blk_class = cut_mesh->blockClasses();
+            classes = cut_mesh->blockClasses();
             to_cut = cut_mesh->blockToCutIndex();
             stencil = { mesh, *cut_mesh, mix_threshold };
             wall_area = cut_mesh->wallArea();
         }
-        constexpr int pure_solid_val =
-            static_cast<int>( ibm::BlockClass::PureSolid );
 
-        Scalar local_max_rate = 0.0;
-        if ( owned.size() > 0 )
+        const auto rate =
+            KOKKOS_LAMBDA( int b, int i, int j, int k, Scalar& peak )
         {
-            Kokkos::Array<long, NSD + 1> cmin, cmax;
-            for ( std::size_t d = 0; d < NSD + 1; ++d )
+            if ( cut && classes( b ) ==
+                            static_cast<int>( ibm::BlockClass::PureSolid ) )
+                return;
+            const int cb = cut ? to_cut( b ) : -1;
+            const Scalar alpha =
+                cb >= 0 ? ibm::fluidVolume( stencil.alpha, cb, i, j, k ) : 1;
+            if ( alpha <= 0 )
+                return;
+            Scalar q[M::ncons()], p[M::nprim()];
+            for ( int m = 0; m < M::ncons(); ++m )
+                q[m] = mesh::component( u, b, i, j, k, m );
+            M::consToPrim( q, p, params );
+            Kokkos::Array<Scalar, NSD> metric;
+            for ( std::size_t d = 0; d < NSD; ++d )
+                metric[d] = inv_dx( b, d );
+            const Scalar wave = HyperbolicCFL<M, SoundSpeed>::inverseDt(
+                p, metric, params, cfl );
+            peak = Kokkos::isfinite( wave ) ? Kokkos::max( peak, wave )
+                                            : Kokkos::infinity_v<Scalar>;
+            const Scalar area =
+                cb >= 0 ? ibm::fluidVolume( wall_area, cb, i, j, k ) : 0;
+            if constexpr ( model::ViscousModel<M> )
             {
-                cmin[d] = owned.min( d );
-                cmax[d] = owned.max( d );
-            }
-            using CellRange =
-                Kokkos::MDRangePolicy<ExecutionSpace, Kokkos::Rank<NSD + 1>,
-                                      Kokkos::IndexType<long>>;
-
-            // Evaluate the same wall length as the momentum flux. For
-            // mixed donors use the minimum recipient volume in the rate
-            // estimate, so a vanishing sliver does not collapse the step.
-            const auto rate = KOKKOS_LAMBDA( long b, long i, long j, long k )
-            {
-                if ( has_cut && blk_class( b ) == pure_solid_val )
-                    return Scalar( 0 );
-                const int cb = has_cut ? to_cut( b ) : -1;
-                Scalar alpha = 1, area = 0;
-                if ( cb >= 0 )
-                {
-                    alpha = ibm::fluidVolume( stencil.alpha, cb, i, j, k );
-                    area = ibm::fluidVolume( wall_area, cb, i, j, k );
-                    if ( alpha <= 0 )
-                        return Scalar( 0 );
-                }
-                Scalar C[ncons], P[nprim];
-                for ( int m = 0; m < ncons; ++m )
-                    C[m] = mesh::component( u_view, b, i, j, k, m );
-                M::consToPrim( C, P, params );
-                Kokkos::Array<Scalar, NSD> metric;
-                for ( std::size_t d = 0; d < NSD; ++d )
-                    metric[d] = inv_dx( b, d );
+                if ( !params.enabled )
+                    return;
+                // Use the same wall distance and minimum recipient volume
+                // as the momentum flux and conservative redistribution.
                 const bool mixed =
                     cb >= 0 && stencil.isDonor( b, cb, i, j, k, alpha );
                 Scalar wall_metric = 0;
@@ -347,44 +213,59 @@ struct ParabolicCFL
                                   ibm::inverseWallDistance( normal, metric,
                                                             alpha, mixed );
                 }
-                return inverseDt( P, metric, params, wall_metric,
-                                  mixed ? mix_threshold : alpha );
-            };
-            if constexpr ( NSD == 3 )
-                Kokkos::parallel_reduce(
-                    "parabolic_cfl", CellRange( cmin, cmax ),
-                    KOKKOS_LAMBDA( long b, long i, long j, long k,
-                                   Scalar& maximum ) {
-                        const Scalar r = rate( b, i, j, k );
-                        maximum = Kokkos::isfinite( r )
-                                      ? Kokkos::max( maximum, r )
-                                      : Kokkos::infinity_v<Scalar>;
-                    },
-                    Kokkos::Max<Scalar>( local_max_rate ) );
-            else
-                Kokkos::parallel_reduce(
-                    "parabolic_cfl", CellRange( cmin, cmax ),
-                    KOKKOS_LAMBDA( long b, long i, long j, Scalar& maximum ) {
-                        const Scalar r = rate( b, i, j, 0 );
-                        maximum = Kokkos::isfinite( r )
-                                      ? Kokkos::max( maximum, r )
-                                      : Kokkos::infinity_v<Scalar>;
-                    },
-                    Kokkos::Max<Scalar>( local_max_rate ) );
+                const Scalar diffusion = ParabolicCFL<M>::inverseDt(
+                    p, metric, params, wall_metric,
+                    mixed ? stencil.threshold : alpha );
+                peak = Kokkos::isfinite( diffusion )
+                           ? Kokkos::max( peak, diffusion )
+                           : Kokkos::infinity_v<Scalar>;
+            }
+        };
+        const auto owned = mesh.localGrid()->indexSpace(
+            Cabana::Grid::Own(), Cabana::Grid::Cell(), Cabana::Grid::Local() );
+        Kokkos::Array<int, NSD + 1> lower, upper;
+        for ( std::size_t d = 0; d <= NSD; ++d )
+        {
+            lower[d] = owned.min( d );
+            upper[d] = owned.max( d );
         }
+        using Cells = Kokkos::MDRangePolicy<
+            typename Field::ExecutionSpace, Kokkos::Rank<NSD + 1>,
+            Kokkos::IndexType<int>,
+            Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
+        const Cells cells( exec, lower, upper );
+        if constexpr ( NSD == 3 )
+            Kokkos::parallel_reduce( "max_signal_rate", cells, rate, maximum );
+        else
+            Kokkos::parallel_reduce(
+                "max_signal_rate", cells,
+                KOKKOS_LAMBDA( int b, int i, int j, Scalar& peak ) {
+                    rate( b, i, j, 0, peak );
+                },
+                maximum );
+    }
 
-        Scalar global_max_rate = local_max_rate;
+    template <class Field, class Mesh>
+    static Scalar computeDt( const Field& state, const Mesh& mesh,
+                             const Params& params, Scalar cfl,
+                             const CutCells<Field>* cut_mesh = nullptr,
+                             Scalar mix_threshold = 0.5 )
+    {
+        Scalar local = 0;
+        if ( mesh.numLocalBlocks() > 0 )
+            maxRate( state, mesh, params, cfl, cut_mesh, mix_threshold, {},
+                     Kokkos::Max<Scalar>( local ) );
+
+        Scalar global = local;
         const MPI_Datatype mpi_scalar =
             std::is_same_v<Scalar, double> ? MPI_DOUBLE : MPI_FLOAT;
-        MPI_Allreduce( &local_max_rate, &global_max_rate, 1, mpi_scalar,
-                       MPI_MAX, mesh.globalGrid()->comm() );
-
-        if ( !std::isfinite( global_max_rate ) )
+        MPI_Allreduce( &local, &global, 1, mpi_scalar, MPI_MAX,
+                       mesh.globalGrid()->comm() );
+        if ( !std::isfinite( global ) )
             throw std::runtime_error( "Nonfinite CFL rate" );
-        if ( global_max_rate <= Scalar( 0.0 ) )
-            return std::numeric_limits<Scalar>::max();
-
-        return cfl / global_max_rate;
+        if ( global <= 0 )
+            throw std::runtime_error( "zero active fluid signal speed" );
+        return cfl / global;
     }
 };
 

@@ -74,11 +74,12 @@ struct FluxDivergence
 //---------------------------------------------------------------------------//
 template <class ModelType, class ReconstructorType, class RiemannType,
           class CellFieldType, class MeshType, int NumExtra>
-void computeFluxBalance( CellFieldType& rhs, const CellFieldType& state,
-                         FaceFlux<CellFieldType, NumExtra>& face_flux,
-                         const MeshType& mesh,
-                         const typename ModelType::Params& params,
-                         Scalar dt = 0, FaceRegion remaining = FaceRegion::All )
+void computeFluxBalance(
+    CellFieldType& rhs, const CellFieldType& state,
+    FaceFlux<CellFieldType, NumExtra>& face_flux, const MeshType& mesh,
+    const typename ModelType::Params& params, TimeStep dt = 0,
+    FaceRegion remaining = FaceRegion::All,
+    const typename CellFieldType::ExecutionSpace& exec = {} )
 {
     static_assert( model::EulerFluxModel<ModelType>,
                    "computeFluxBalance: no RHS implementation for ModelType" );
@@ -107,19 +108,27 @@ void computeFluxBalance( CellFieldType& rhs, const CellFieldType& state,
                     state, face_flux.template flux<2>(), mesh, params,
                     face_flux.limitCounts() );
         }
+        else if ( remaining == FaceRegion::All )
+            computeFaceFluxes<ModelType, ReconstructorType, RiemannType>(
+                face_flux, state, mesh, params, dt, exec );
         else
             computeEulerFlux<ModelType, ReconstructorType, RiemannType>(
-                face_flux, state, params, remaining );
+                face_flux, state, params, remaining, exec );
 
-        // Diffusive fluxes share the hyperbolic face storage and must therefore
-        // be computed before coarse-fine flux synchronization. That makes the
-        // conservation fix at refinement interfaces apply to the total flux.
-        if constexpr ( model::ViscousModel<ModelType> )
-            addViscousFlux<ModelType>( face_flux, state, mesh, params );
+        // Overlapped interior faces were computed before transverse velocity
+        // gradients were available. Finish them together with boundary faces.
+        if ( model::ConservativeLevelSet<ModelType> ||
+             remaining != FaceRegion::All )
+        {
+            if constexpr ( model::ViscousModel<ModelType> )
+                addViscousFlux<ModelType>( face_flux, state, mesh, params,
+                                           exec );
+            limitFaceFluxes<ModelType>( state, face_flux, mesh, params, dt,
+                                        exec );
+        }
 
-        limitFaceFluxes<ModelType>( state, face_flux, mesh, params, dt );
         // Collective across MPI ranks even when a rank owns zero local blocks.
-        face_flux.synchronize();
+        face_flux.synchronize( exec );
 
         auto owned =
             rhs.indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
@@ -138,10 +147,12 @@ void computeFluxBalance( CellFieldType& rhs, const CellFieldType& state,
         divergence.flux[1] = face_flux.template flux<1>().view();
         if constexpr ( NSD == 3 )
             divergence.flux[2] = face_flux.template flux<2>().view();
-        Kokkos::parallel_for(
-            "flux_divergence",
-            Cabana::Grid::createExecutionPolicy( owned, ExecutionSpace() ),
-            divergence );
+        using CellRange = Kokkos::MDRangePolicy<
+            ExecutionSpace, Kokkos::Rank<NSD + 2>,
+            Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
+        Kokkos::parallel_for( "flux_divergence",
+                              CellRange( exec, owned.min(), owned.max() ),
+                              divergence );
         if constexpr ( model::ConservativeLevelSet<ModelType> )
             multiphase::addSurfaceTensionRhs( state, rhs, face_flux, mesh,
                                               params );

@@ -70,6 +70,31 @@ class CutCellMesh
     using CornerScalars = CellScalars;
     using MixingFractions = Kokkos::View<ScalarType* * [NumDim + 1],
                                          Kokkos::LayoutRight, MemorySpace>;
+    //! A regular cell receives a pool of small-cell contributions. Donors
+    //! subsequently read a weighted sum of the resulting pool averages.
+    struct MixingCell
+    {
+        int b, i, j, k;
+    };
+    struct MixingNeighbor
+    {
+        MixingCell cell;
+        ScalarType weight;
+    };
+    struct MixingRow
+    {
+        MixingCell cell;
+        int first, last;
+        ScalarType volume;
+    };
+    struct MixingNeighborhoods
+    {
+        Kokkos::View<MixingRow*, MemorySpace> rows;
+        Kokkos::View<MixingNeighbor*, MemorySpace> neighbors;
+        int num_donors = 0;
+        bool needs_exchange = false;
+    };
+
     using SolidGhostDonors =
         Kokkos::View<int* [2][NumDim + 1], Kokkos::LayoutRight, MemorySpace>;
 
@@ -124,9 +149,17 @@ class CutCellMesh
         return _mix_threshold == threshold ? &_mixing_fractions : nullptr;
     }
 
-    void setMixingFractions( ScalarType threshold,
-                             const MixingFractions& fractions ) const
+    const MixingNeighborhoods& mixingNeighborhoods() const noexcept
     {
+        return _mixing_neighborhoods;
+    }
+
+    void
+    setMixingNeighborhoods( ScalarType threshold,
+                            const MixingFractions& fractions,
+                            const MixingNeighborhoods& neighborhoods ) const
+    {
+        _mixing_neighborhoods = neighborhoods;
         _mixing_fractions = fractions;
         _mix_threshold = threshold;
     }
@@ -150,10 +183,13 @@ class CutCellMesh
     }
 
     //! Halo destination and owned donor coordinates for extrapolation.
-    //! A null result requests the general AMR and physical boundary fill.
+    //! Entry numSolidGhost()+1 is the final reflected halo. A null result
+    //! requests the general AMR exchange and physical boundary fill.
     const SolidGhostDonors* solidGhostDonors( int layer ) const
     {
-        return _ghost_donors.empty() ? nullptr : &_ghost_donors[layer];
+        return static_cast<std::size_t>( layer ) < _ghost_donors.size()
+                   ? &_ghost_donors[layer]
+                   : nullptr;
     }
 
     //-----------------------------------------------------------------------//
@@ -234,6 +270,7 @@ class CutCellMesh
         }
 
         _mixing_fractions = {};
+        _mixing_neighborhoods = {};
         _mix_threshold = -1;
         _ghost_donors.clear();
         _num_local_blocks = mesh.numLocalBlocks();
@@ -269,7 +306,7 @@ class CutCellMesh
     void buildSolidGhostDonors( const MeshType& mesh )
     {
         const auto& grid = *mesh.globalGrid();
-        if ( grid.commSize() != 1 || _num_solid_ghost < 2 ||
+        if ( grid.commSize() != 1 || _num_solid_ghost < 1 ||
              *std::min_element( _block_cells.begin(), _block_cells.end() ) < 2 )
             return;
 
@@ -290,6 +327,7 @@ class CutCellMesh
                     else
                         stencil.push_back( { x, y } );
                 }
+        const auto moore_size = stencil.size();
         for ( int d = 0; d < dim_int; ++d )
             for ( int step : { -2, 2 } )
                 stencil.emplace_back()[d] = step;
@@ -297,6 +335,21 @@ class CutCellMesh
         std::vector<SolidGhostDonors> donors( _num_solid_ghost + 1 );
         using Cell = std::array<int, NumDim + 1>;
         std::vector<std::array<Cell, 2>> pairs;
+        const auto upload = [&]( SolidGhostDonors& target )
+        {
+            if ( pairs.empty() )
+                return;
+            target = SolidGhostDonors(
+                Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                    "ibm_solid_ghost_donors" ),
+                pairs.size() );
+            auto host = Kokkos::create_mirror_view( target );
+            for ( std::size_t n = 0; n < pairs.size(); ++n )
+                for ( int side = 0; side < 2; ++side )
+                    for ( int d = 0; d <= dim_int; ++d )
+                        host( n, side, d ) = pairs[n][side][d];
+            Kokkos::deep_copy( target, host );
+        };
         for ( int l = 2; l <= _num_solid_ghost; ++l )
         {
             pairs.clear();
@@ -334,24 +387,69 @@ class CutCellMesh
             std::sort( pairs.begin(), pairs.end() );
             pairs.erase( std::unique( pairs.begin(), pairs.end() ),
                          pairs.end() );
-            donors[l] = SolidGhostDonors(
-                Kokkos::view_alloc( Kokkos::WithoutInitializing,
-                                    "ibm_solid_ghost_donors" ),
-                pairs.size() );
-            auto host = Kokkos::create_mirror_view( donors[l] );
-            for ( std::size_t n = 0; n < pairs.size(); ++n )
-                for ( int side = 0; side < 2; ++side )
-                    for ( int d = 0; d <= dim_int; ++d )
-                        host( n, side, d ) = pairs[n][side][d];
-            Kokkos::deep_copy( donors[l], host );
+            upload( donors[l] );
         }
         _ghost_donors = std::move( donors );
+
+        // The initial full exchange is still valid except where an owned
+        // solid cell changed. At the finest occupied level only restriction
+        // can propagate such changes into a different level. Its source
+        // stencil is twice as deep as a same-level halo.
+        for ( const int extent : _block_cells )
+            if ( extent < _halo_width )
+                return;
+        int finest = 0;
+        for ( int b = 0; b < _num_local_blocks; ++b )
+            finest = std::max( finest, grid.localLeaf( b ).level );
+        pairs.clear();
+        for ( int n = 0; n < totalSolidGhostCells(); ++n )
+        {
+            const int b = blocks( cells( n, 0 ) );
+            const auto& leaf = grid.localLeaf( b );
+            if ( leaf.level != finest )
+                return;
+            for ( std::size_t m = 0; m < moore_size; ++m )
+            {
+                const auto& delta = stencil[m];
+                if ( delta == std::array<int, NumDim>{} )
+                    continue;
+                Cell ghost{}, owned{};
+                int depth = 0;
+                for ( int d = 0; d < dim_int; ++d )
+                {
+                    const int x = cells( n, d + 1 );
+                    owned[d + 1] = x;
+                    ghost[d + 1] = x - delta[d] * _block_cells[d];
+                    if ( delta[d] < 0 )
+                        depth = std::max( depth, x - _halo_width );
+                    if ( delta[d] > 0 )
+                        depth = std::max( depth, _halo_width + _block_cells[d] -
+                                                     1 - x );
+                }
+                if ( depth >= 2 * _halo_width )
+                    continue;
+                const auto nb = grid.queryNeighbor( leaf, delta );
+                if ( nb.kind == Cabana::Grid::AdaptiveNeighborKind::Coarser )
+                    return;
+                if ( depth >= _halo_width )
+                    continue;
+                // Include edges and corners. Touching a physical face may
+                // change its mirrored donors, even through another halo.
+                if ( nb.kind != Cabana::Grid::AdaptiveNeighborKind::SameLevel )
+                    return;
+                ghost[0] = grid.globalToLocal( nb.gid );
+                owned[0] = b;
+                pairs.push_back( { ghost, owned } );
+            }
+        }
+        upload( _ghost_donors.emplace_back() );
     }
 
     void clearCutBlockViews()
     {
         _ghost_donors.clear();
         _mixing_fractions = {};
+        _mixing_neighborhoods = {};
         _mix_threshold = -1;
         _alpha = CellScalars{};
         _cell_class = CellLabels{};
@@ -1222,6 +1320,7 @@ class CutCellMesh
     FaceApertures _face_aperture;
     CellLabels _ghost_layer;
     mutable MixingFractions _mixing_fractions;
+    mutable MixingNeighborhoods _mixing_neighborhoods;
     mutable ScalarType _mix_threshold = -1;
 
     Kokkos::View<int**, Kokkos::LayoutRight, MemorySpace> _ghost_cell_coords;

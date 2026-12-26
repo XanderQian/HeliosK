@@ -136,8 +136,9 @@ TEST_CASE( "Dynamic multi-level AMR conserves mass and energy across coarse-"
     MPI_Comm_rank( MPI_COMM_WORLD, &rank );
     MPI_Comm_size( MPI_COMM_WORLD, &size );
 
-    const std::string out_dir =
-        "/tmp/heliosk_amr_sod_" + std::to_string( size ) + "ranks";
+    const std::string out_dir = "/tmp/heliosk_amr_sod_" +
+                                std::to_string( Dim ) + "d_" +
+                                std::to_string( size ) + "ranks";
     if ( rank == 0 )
         std::filesystem::remove_all( out_dir );
     MPI_Barrier( MPI_COMM_WORLD );
@@ -241,7 +242,7 @@ TEST_CASE( "Dynamic multi-level AMR conserves mass and energy across coarse-"
     MPI_Barrier( MPI_COMM_WORLD );
 }
 
-TEST_CASE( "Stage ghost replay follows the evolving mesh and both RK fields",
+TEST_CASE( "Full SSPRK3 replay follows the evolving mesh and both RK fields",
            "[amr][solver][cuda_graph]" )
 {
     SimulationInput input;
@@ -319,4 +320,53 @@ TEST_CASE( "Stage ghost replay follows the evolving mesh and both RK fields",
                                  component( b, block, i, j, k, c );
     }
     REQUIRE( equal );
+}
+
+TEST_CASE( "SSPRK3 clips replayed steps to the next plot and final time",
+           "[solver][cuda_graph][io]" )
+{
+    SimulationInput input;
+    input.case_name = "mach3_flow";
+    input.num_cells.fill( 16 );
+    input.amr.block_cells.fill( 8 );
+    input.amr.cuda_graph = true;
+    input.periodic.fill( true );
+    for ( int d = 0; d < static_cast<int>( Dim ); ++d )
+        for ( int side = 0; side < 2; ++side )
+            input.boundaries.setFace( d, side, Condition::Periodic );
+
+    CompressibleFlow flow( MPI_COMM_WORLD, input );
+    const auto& grid = *flow.mesh().globalGrid();
+    const Scalar dt = flow.computeDt( 0.3 );
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ( "heliosk_rk_plots_" + std::to_string( Dim ) + "d_" +
+                       std::to_string( grid.commSize() ) );
+    if ( grid.commRank() == 0 )
+        std::filesystem::remove_all( dir );
+    MPI_Barrier( MPI_COMM_WORLD );
+
+    input.output.output_dir = dir.string();
+    input.output.prefix = "rk";
+    input.output.plot_time_interval = 1.5 * dt;
+    flow.evolve( 3.25 * dt, 0.3, input.output, 10 );
+    CHECK( flow.stepCount() == 5 );
+    CHECK( flow.time() == 3.25 * dt );
+    if ( grid.commRank() == 0 )
+    {
+        for ( const auto& [name, time] :
+              { std::pair{ "rk00002.silo", 1.5 * dt },
+                std::pair{ "rk00004.silo", 3.0 * dt },
+                std::pair{ "rk00005.silo", 3.25 * dt } } )
+        {
+            auto* file = DBOpen( ( dir / name ).c_str(), DB_PDB, DB_READ );
+            REQUIRE( file != nullptr );
+            auto* block = DBGetQuadmesh( file, "/block_0/mesh" );
+            REQUIRE( block != nullptr );
+            CHECK( block->dtime == Catch::Approx( time ) );
+            DBFreeQuadmesh( block );
+            DBClose( file );
+        }
+        std::filesystem::remove_all( dir );
+    }
+    MPI_Barrier( MPI_COMM_WORLD );
 }

@@ -31,19 +31,28 @@ struct ShuOsherStage
     View initial, stage, rate;
     Scalar dt;
 
+    KOKKOS_INLINE_FUNCTION static Scalar combine( Scalar base, Scalar trial )
+    {
+        if constexpr ( Stage == 1 )
+            return trial;
+        else
+        {
+            constexpr Scalar weight = Stage == 2 ? 0.25 : 2.0 / 3.0;
+            constexpr Scalar original = Stage == 2 ? 0.75 : 1.0 / 3.0;
+            // Fix which product rounds first in both CUDA update kernels.
+            KOKKOS_IF_ON_DEVICE(
+                ( return Kokkos::fma( trial, weight, original * base ); ) )
+            KOKKOS_IF_ON_HOST( ( return original * base + weight * trial; ) )
+        }
+    }
+
     template <class... Indices>
     KOKKOS_INLINE_FUNCTION void operator()( Indices... cell ) const
     {
-        if constexpr ( Stage == 1 )
-            stage( cell... ) = initial( cell... ) + dt * rate( cell... );
-        else if constexpr ( Stage == 2 )
-            stage( cell... ) =
-                0.75 * initial( cell... ) +
-                0.25 * ( stage( cell... ) + dt * rate( cell... ) );
-        else
-            initial( cell... ) =
-                ( 1.0 / 3.0 ) * initial( cell... ) +
-                ( 2.0 / 3.0 ) * ( stage( cell... ) + dt * rate( cell... ) );
+        const auto& current = Stage == 1 ? initial : stage;
+        const auto& next = Stage == 3 ? initial : stage;
+        const Scalar trial = current( cell... ) + dt * rate( cell... );
+        next( cell... ) = combine( initial( cell... ), trial );
     }
 };
 

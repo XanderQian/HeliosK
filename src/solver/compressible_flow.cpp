@@ -24,6 +24,13 @@
 #include "io/silo_writer.hpp"
 #include "solver/time_step_progress.hpp"
 #include "time_integrator/cfl.hpp"
+#include "time_integrator/time_step.hpp"
+#if defined( KOKKOS_ENABLE_CUDA ) && CUDART_VERSION >= 12040 &&                \
+    !defined( HELIOSK_MODEL_TWO_PHASE ) &&                                     \
+    !defined( HELIOSK_MODEL_SHARP_INTERFACE )
+#define HELIOSK_SSPRK3_GRAPH
+#include "solver/ssprk3_graph.hpp"
+#endif
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
 #include "multiphase/ghost_fluid.hpp"
 #endif
@@ -32,81 +39,6 @@ namespace heliosk
 {
 namespace solver
 {
-
-#if defined( KOKKOS_ENABLE_CUDA ) && !defined( HELIOSK_MODEL_TWO_PHASE ) &&    \
-    !defined( HELIOSK_MODEL_SHARP_INTERFACE )
-//! Capture only the geometry-dependent operations preceding a stage. The
-//! two SSPRK fields have separate halo plans and device addresses. Their
-//! first exchange creates the plans before capture is allowed to start.
-class StageGhostGraph
-{
-  public:
-    StageGhostGraph() = default;
-    StageGhostGraph( const StageGhostGraph& ) = delete;
-    StageGhostGraph& operator=( const StageGhostGraph& ) = delete;
-
-    ~StageGhostGraph()
-    {
-        if ( _graph )
-            cudaGraphExecDestroy( _graph );
-    }
-
-    void prepare( const CompressibleFlow& flow, ConservedField& state,
-                  const Kokkos::Cuda& capture )
-    {
-        if ( _layout.lock() != state.layout() )
-        {
-            if ( _graph )
-            {
-                check( cudaGraphExecDestroy( _graph ) );
-                _graph = nullptr;
-            }
-            flow.prepareStateForRhs( state );
-            _layout = state.layout();
-            return;
-        }
-
-        if ( !_graph )
-        {
-            cudaGraph_t nodes = nullptr;
-            auto stream = capture.cuda_stream();
-            check( cudaStreamBeginCapture( stream,
-                                           cudaStreamCaptureModeThreadLocal ) );
-            try
-            {
-                flow.prepareStateForRhs( state, capture );
-            }
-            catch ( ... )
-            {
-                cudaStreamEndCapture( stream, &nodes );
-                if ( nodes )
-                    cudaGraphDestroy( nodes );
-                throw;
-            }
-            check( cudaStreamEndCapture( stream, &nodes ) );
-            const auto result =
-                cudaGraphInstantiate( &_graph, nodes, nullptr, nullptr, 0 );
-            cudaGraphDestroy( nodes );
-            check( result );
-        }
-        // Replay on the solver stream so reads follow the last RK update
-        // and all subsequent flux kernels see the completed ghost cells.
-        check( cudaGraphLaunch( _graph, Kokkos::Cuda().cuda_stream() ) );
-    }
-
-  private:
-    static void check( cudaError_t result )
-    {
-        if ( result != cudaSuccess )
-            throw std::runtime_error(
-                std::string( "CUDA ghost exchange graph failed: " ) +
-                cudaGetErrorString( result ) );
-    }
-
-    std::weak_ptr<ConservedField::ArrayLayout> _layout;
-    cudaGraphExec_t _graph = nullptr;
-};
-#endif
 
 //---------------------------------------------------------------------------//
 CompressibleFlow::CompressibleFlow(
@@ -287,6 +219,7 @@ void CompressibleFlow::validateState( const ConservedField& state,
     constexpr int n = ModelType::ncons();
     const auto u = state.view();
     const auto r = rhs ? rhs->view() : u;
+    const bool forward_euler = rhs && dt != 0;
     const auto params = _params;
     const auto shape = _mesh.blockCells();
     const int nx = shape[0], ny = shape[1], ng = _mesh.haloWidth();
@@ -319,7 +252,7 @@ void CompressibleFlow::validateState( const ConservedField& state,
         for ( int c = 0; c < n; ++c )
         {
             q[c] = mesh::component( u, b, i, j, k, c );
-            if ( dt != 0 )
+            if ( forward_euler )
                 q[c] += dt * mesh::component( r, b, i, j, k, c );
         }
         return true;
@@ -445,21 +378,10 @@ void CompressibleFlow::prepareStateForRhs(
 //---------------------------------------------------------------------------//
 Scalar CompressibleFlow::computeDt( const Scalar cfl ) const
 {
-    using AcousticCfl =
-        time_integrator::HyperbolicCFL<ModelType, SoundSpeedType>;
-    Scalar dt =
-        AcousticCfl::computeDt( _state, _mesh, _params, cfl, _cut_mesh.get() );
-
-#ifdef HELIOSK_MODEL_NAVIER_STOKES
-    if ( _params.enabled )
-    {
-        const Scalar dt_parabolic =
-            time_integrator::ParabolicCFL<ModelType>::computeDt(
-                _state, _mesh, _params, cfl, _cut_mesh.get(),
-                _ibm_cfg.mix_threshold );
-        dt = std::min( dt, dt_parabolic );
-    }
-#endif
+    const Scalar dt =
+        time_integrator::StabilityLimit<ModelType, SoundSpeedType>::computeDt(
+            _state, _mesh, _params, cfl, _cut_mesh.get(),
+            _ibm_cfg.mix_threshold );
     return _laser ? _laser->limitDt( _state, _mesh, _time, dt ) : dt;
 }
 
@@ -581,61 +503,39 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
     TimeStepProgress progress( _mesh.globalGrid()->commRank(), _time, t_end,
                                _step, max_steps );
     Scalar last_dt = Scalar( 0.0 );
-    Scalar step_dt = Scalar( 0.0 );
 
-#if defined( KOKKOS_ENABLE_CUDA ) && !defined( HELIOSK_MODEL_TWO_PHASE ) &&    \
-    !defined( HELIOSK_MODEL_SHARP_INTERFACE )
-    std::optional<Kokkos::Cuda> capture;
-    StageGhostGraph initial_ghosts, stage_ghosts;
-    if ( _amr_cfg.cuda_graph && _mesh.globalGrid()->commSize() == 1 )
-        capture.emplace(
-            Kokkos::Experimental::partition_space( Kokkos::Cuda(), 1 )
-                .front() );
+#ifdef HELIOSK_SSPRK3_GRAPH
+    std::optional<SSPRK3Graph> graph;
+    if ( _amr_cfg.cuda_graph && !_laser && _mesh.globalGrid()->commSize() == 1 )
+        graph.emplace();
 #endif
-    auto prepare_stage =
-        [&]( ConservedField& state, const std::function<void()>& interior = {} )
-    {
-#if defined( KOKKOS_ENABLE_CUDA ) && !defined( HELIOSK_MODEL_TWO_PHASE ) &&    \
-    !defined( HELIOSK_MODEL_SHARP_INTERFACE )
-        if ( capture )
-        {
-            auto& ghosts = &state == &_state ? initial_ghosts : stage_ghosts;
-            ghosts.prepare( *this, state, *capture );
-            return;
-        }
-#endif
-        if ( hasIbm() )
-            prepareStateForRhs( state );
-        else
-            prepareGhosts( state, interior );
-    };
 
-    int stage_number = 0;
-    auto rhs_fn = [this, &step_dt, &stage_number, &prepare_stage](
-                      ConservedField& stage_state, ConservedField& rhs_out,
-                      const Scalar /*stage_time*/ )
+    auto spatial_rate = [this]( ConservedField& stage_state,
+                                ConservedField& rhs_out, TimeStep dt,
+                                const ConservedField::ExecutionSpace& exec )
     {
 #if !defined( HELIOSK_MODEL_TWO_PHASE ) &&                                     \
     !defined( HELIOSK_MODEL_SHARP_INTERFACE )
         if ( hasIbm() )
         {
-            prepare_stage( stage_state );
+            prepareStateForRhs( stage_state, exec );
             ibm::computeCutCellFluxBalance<ModelType, ReconstructorType,
                                            RiemannType, SoundSpeedType>(
                 rhs_out, stage_state, _face_flux, _tentative_state, _mesh,
-                *_cut_mesh, _params, step_dt, _ibm_cfg.mix_threshold );
+                *_cut_mesh, _params, dt, _ibm_cfg.mix_threshold, exec );
         }
         else
 #endif
         {
             if ( _laser && _laser->config().hydro_scheme == "pcm_hlle" )
             {
-                prepare_stage( stage_state );
+                prepareStateForRhs( stage_state, exec );
                 using RoeWaves = riemann::RoeAverage<ModelType, SoundSpeedType>;
                 using EinfeldtFlux = riemann::HLLE<ModelType, RoeWaves>;
                 finite_volume::computeFluxBalance<ModelType, hydro::Weno1,
                                                   EinfeldtFlux>(
-                    rhs_out, stage_state, _face_flux, _mesh, _params, step_dt );
+                    rhs_out, stage_state, _face_flux, _mesh, _params, dt,
+                    finite_volume::FaceRegion::All, exec );
             }
             else
             {
@@ -647,68 +547,86 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
     !defined( HELIOSK_MODEL_SHARP_INTERFACE )
                 if constexpr ( !Kokkos::SpaceAccessibility<
                                    Kokkos::HostSpace, MemorySpace>::accessible )
-                    prepare_stage(
+                    prepareGhosts(
                         stage_state,
                         [&]
                         {
                             finite_volume::computeEulerFlux<
                                 ModelType, ReconstructorType, RiemannType>(
                                 _face_flux, stage_state, _params,
-                                finite_volume::FaceRegion::Interior );
+                                finite_volume::FaceRegion::Interior, exec );
                             remaining = finite_volume::FaceRegion::Boundary;
-                        } );
+                        },
+                        exec );
                 else
 #endif
-                    prepare_stage( stage_state );
+                    prepareStateForRhs( stage_state, exec );
                 finite_volume::computeFluxBalance<ModelType, ReconstructorType,
                                                   RiemannType>(
-                    rhs_out, stage_state, _face_flux, _mesh, _params, step_dt,
-                    remaining );
+                    rhs_out, stage_state, _face_flux, _mesh, _params, dt,
+                    remaining, exec );
             }
         }
+    };
+
+    Scalar step_dt = 0;
+    int stage_number = 0;
+    auto rhs_fn = [&]( ConservedField& stage_state, ConservedField& rhs_out,
+                       Scalar /*stage_time*/ )
+    {
+        spatial_rate( stage_state, rhs_out, step_dt, {} );
         validateState( stage_state, "forward Euler", ++stage_number, &rhs_out,
                        step_dt );
     };
 
     while ( _time < t_end && _step < max_steps )
     {
-        Scalar dt = computeDt( cfl );
-        if ( _time + dt > t_end )
-            dt = t_end - _time;
-        if ( timed_output && _time + dt > next_output )
-            dt = next_output - _time;
-        if ( !( dt > 0 ) || !std::isfinite( dt ) || _time + dt == _time )
-            throw std::runtime_error(
-                "invalid or unresolvable hydrodynamic time step" );
-
-        stage_number = 0;
-        const bool split =
-            _laser && _laser->config().coupling == "strang_midpoint";
-        step_dt = split ? 0.5 * dt : dt;
-        IntegratorType::advance( rhs_fn, _state, _stage, _rhs, _time, step_dt );
-        if ( _laser )
-        {
-            validateState( _state, "pre-deposition", stage_number );
-            _laser->deposit(
-                _state, _mesh, _params, _time, dt, _step + 1,
-                [this]( ConservedField& u ) { prepareGhosts( u ); },
-                /*defer_output=*/true );
-            validateState( _state, "laser source", stage_number );
-            if ( split )
-                IntegratorType::advance( rhs_fn, _state, _stage, _rhs,
-                                         _time + step_dt, step_dt );
-        }
-#ifdef HELIOSK_MODEL_SHARP_INTERFACE
-        if ( _params.reinitialization_interval > 0 &&
-             ( _step + 1 ) % _params.reinitialization_interval == 0 )
-            multiphase::sharp::reinitialize( _state, _stage, _mesh, _params,
-                                             [this]( ConservedField& u )
-                                             { prepareGhosts( u ); } );
+        Scalar dt;
+#ifdef HELIOSK_SSPRK3_GRAPH
+        if ( graph && graph->ready( _state ) )
+            dt = graph->advance( *this, _stage, _rhs, spatial_rate, cfl,
+                                 std::min( t_end, next_output ) );
+        else
 #endif
-        validateState( _state, "completed step", stage_number );
-        if ( _laser )
-            _laser->writeDiagnostics( _mesh, _step + 1, _time, dt );
+        {
+            dt = computeDt( cfl );
+            if ( _time + dt > t_end )
+                dt = t_end - _time;
+            if ( timed_output && _time + dt > next_output )
+                dt = next_output - _time;
+            if ( !( dt > 0 ) || !std::isfinite( dt ) || _time + dt == _time )
+                throw std::runtime_error(
+                    "invalid or unresolvable hydrodynamic time step" );
 
+            stage_number = 0;
+            const bool split =
+                _laser && _laser->config().coupling == "strang_midpoint";
+            step_dt = split ? 0.5 * dt : dt;
+            IntegratorType::advance( rhs_fn, _state, _stage, _rhs, _time,
+                                     step_dt );
+            if ( _laser )
+            {
+                validateState( _state, "pre-deposition", stage_number );
+                _laser->deposit(
+                    _state, _mesh, _params, _time, dt, _step + 1,
+                    [this]( ConservedField& u ) { prepareGhosts( u ); },
+                    /*defer_output=*/true );
+                validateState( _state, "laser source", stage_number );
+                if ( split )
+                    IntegratorType::advance( rhs_fn, _state, _stage, _rhs,
+                                             _time + step_dt, step_dt );
+            }
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+            if ( _params.reinitialization_interval > 0 &&
+                 ( _step + 1 ) % _params.reinitialization_interval == 0 )
+                multiphase::sharp::reinitialize( _state, _stage, _mesh, _params,
+                                                 [this]( ConservedField& u )
+                                                 { prepareGhosts( u ); } );
+#endif
+            validateState( _state, "completed step", stage_number );
+            if ( _laser )
+                _laser->writeDiagnostics( _mesh, _step + 1, _time, dt );
+        }
         last_dt = dt;
         _time += dt;
         ++_step;
