@@ -56,6 +56,32 @@ HeliosK maintains 2:1 balance, synchronizes coarse and fine fluxes, and
 transfers conserved states when the mesh changes. The
 [adaptive Sod case](../examples/sod_amr.yaml) uses three refinement levels.
 
+### CUDA Graph replay
+
+Set `cuda_graph: true` inside the `amr` mapping to replay ghost preparation
+on a single CUDA rank. This option defaults to `false`. It works with uniform
+blocks and adaptive meshes in the Euler and Navier–Stokes solvers.
+
+```yaml
+amr:
+  enable: true
+  max_level: 2
+  block_cells: [16, 16]
+  regrid_interval: 40
+  cuda_graph: true
+```
+
+The solver records halo exchange, physical boundaries and immersed-wall
+extrapolation separately for each Runge–Kutta field. A change in mesh layout
+invalidates both recordings. Time-step selection, fluxes, state checks, laser
+deposition and regridding run outside the graph. CPU runs, multi-rank runs and
+other models keep the ordinary exchange path.
+
+Graph creation costs time at the start of each `evolve` call and after mesh
+changes. Compare complete time steps with replay on and off for your case.
+The narrower mixing halos, cached wall geometry and boundary block lists
+work independently of this option.
+
 ## Source map
 
 [The executable](../src/main.cpp) starts MPI and Kokkos, then runs either

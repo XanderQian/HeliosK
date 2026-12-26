@@ -150,6 +150,7 @@ time:
   max_time: 0.1
 )" );
     REQUIRE_FALSE( def_cfg.amr.enabled );
+    REQUIRE_FALSE( def_cfg.amr.cuda_graph );
     using Order = Cabana::Grid::AdaptiveBlockOrder;
     REQUIRE( def_cfg.amr.order == Order::Morton );
     REQUIRE_THROWS_AS(
@@ -170,6 +171,7 @@ time:
 amr:
   enable: true
   order: hilbert
+  cuda_graph: true
   max_level: 2
   block_cells: [16, 1, 1]
   regrid_interval: 4
@@ -190,6 +192,7 @@ time:
 amr:
   enable: true
   order: hilbert
+  cuda_graph: true
   max_level: 2
   block_cells: [16, 1]
   regrid_interval: 4
@@ -199,6 +202,7 @@ amr:
 )";
     const auto amr_cfg = parseInputString( amr_yaml );
     REQUIRE( amr_cfg.amr.enabled );
+    REQUIRE( amr_cfg.amr.cuda_graph );
     REQUIRE( amr_cfg.amr.order == Order::Hilbert );
     REQUIRE( amr_cfg.amr.max_level == 2 );
     REQUIRE( amr_cfg.amr.block_cells[0] == 16 );

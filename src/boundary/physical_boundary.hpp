@@ -4,8 +4,8 @@
   \brief Ghost states on physical faces of the Cartesian domain.
 
   Halo exchange supplies inter-block and periodic ghosts. Each physical face
-  uses the same block masks and refinement levels as the mesh. Applying faces
-  in coordinate order propagates states into edges and corners.
+  visits the blocks on that face at the requested refinement level. Applying
+  faces in coordinate order propagates states into edges and corners.
 */
 #ifndef HELIOSK_BOUNDARY_PHYSICAL_BOUNDARY_HPP
 #define HELIOSK_BOUNDARY_PHYSICAL_BOUNDARY_HPP
@@ -121,9 +121,10 @@ struct DomainBoundary
     }
 
     template <class MeshType, class FieldType>
-    void fillPhysicalBoundaries( const MeshType& mesh, FieldType& field,
-                                 const typename ModelType::Params& params,
-                                 const int target_level = -1 ) const
+    void fillPhysicalBoundaries(
+        const MeshType& mesh, FieldType& field,
+        const typename ModelType::Params& params, const int target_level = -1,
+        const typename FieldType::ExecutionSpace& exec = {} ) const
     {
         static_assert( FieldType::num_components == ncons );
         static_assert( FieldType::num_space_dim == NumDim );
@@ -131,114 +132,149 @@ struct DomainBoundary
             return;
 
         using MemorySpace = typename FieldType::FieldMemory;
-        using BoundaryRange =
-            Kokkos::MDRangePolicy<typename FieldType::ExecutionSpace,
-                                  Kokkos::Rank<NumDim + 1>,
-                                  Kokkos::IndexType<long>>;
+        using BoundaryRange = Kokkos::MDRangePolicy<
+            typename FieldType::ExecutionSpace, Kokkos::Rank<NumDim + 1>,
+            Kokkos::IndexType<long>,
+            Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
         using P = typename ModelType::PrimitiveIndex;
-        const auto masks = mesh.template physicalBoundaryMasks<MemorySpace>();
-        const auto levels = mesh.template blockLevels<MemorySpace>();
         const auto state = field.view();
         const auto owned =
             field.indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
         const auto ghosted =
             field.indexSpace( Cabana::Grid::Ghost(), Cabana::Grid::Local() );
 
-        for ( int face = 0; face < num_faces; ++face )
+        for ( int dir = 0; dir < static_cast<int>( NumDim ); ++dir )
         {
-            const int dir = face / 2;
-            const int side = face % 2;
-            const auto condition = types[face];
-            if ( condition == Condition::Periodic ||
-                 !mesh.hasPhysicalBoundary( dir, side ) )
+            const int lo_face = faceIndex( dir, 0 );
+            const int hi_face = faceIndex( dir, 1 );
+            if ( types[lo_face] == Condition::Periodic &&
+                 types[hi_face] == Condition::Periodic )
                 continue;
+            const auto lo_blocks =
+                mesh.template physicalBoundaryBlocks<MemorySpace>(
+                    lo_face, target_level );
+            const auto hi_blocks =
+                mesh.template physicalBoundaryBlocks<MemorySpace>(
+                    hi_face, target_level );
+            const int first = owned.min( dir + 1 );
+            const int last = owned.max( dir + 1 ) - 1;
+            const int width = mesh.haloWidth();
 
             Kokkos::Array<long, NumDim + 1> low, high;
-            for ( std::size_t axis = 0; axis <= NumDim; ++axis )
+            for ( std::size_t axis = 1; axis <= NumDim; ++axis )
             {
                 low[axis] = ghosted.min( axis );
                 high[axis] = ghosted.max( axis );
             }
-            const int first = owned.min( dir + 1 );
-            const int last = owned.max( dir + 1 ) - 1;
-            if ( side == 0 )
-                high[dir + 1] = first;
-            else
-                low[dir + 1] = last + 1;
+            low[0] = 0;
+            low[dir + 1] = 0;
+            high[dir + 1] = width;
 
-            Kokkos::Array<Scalar, ncons> fixed;
-            Kokkos::Array<Scalar, NumDim> wall_velocity;
-            for ( int c = 0; c < ncons; ++c )
-                fixed[c] = fixed_states[face][c];
-            for ( std::size_t d = 0; d < NumDim; ++d )
-                wall_velocity[d] = wall_velocities[face][d];
-            const Scalar wall_temperature = wall_temperatures[face];
+            Kokkos::Array<Condition, 2> conditions;
+            Kokkos::Array<Kokkos::Array<Scalar, ncons>, 2> fixed;
+            Kokkos::Array<Kokkos::Array<Scalar, NumDim>, 2> wall_velocity;
+            Kokkos::Array<Scalar, 2> wall_temperature;
+            for ( int side = 0; side < 2; ++side )
+            {
+                const int face = faceIndex( dir, side );
+                conditions[side] = types[face];
+                for ( int c = 0; c < ncons; ++c )
+                    fixed[side][c] = fixed_states[face][c];
+                for ( std::size_t d = 0; d < NumDim; ++d )
+                    wall_velocity[side][d] = wall_velocities[face][d];
+                wall_temperature[side] = wall_temperatures[face];
+            }
 
-            Kokkos::parallel_for(
-                "physical_boundary", BoundaryRange( low, high ),
-                KOKKOS_LAMBDA( int b, int i, int j, int k = 0 ) {
-                    if ( !masks( b, face ) ||
-                         ( target_level >= 0 && levels( b ) != target_level ) )
-                        return;
-                    if ( condition == Condition::FixedValue )
-                    {
-                        for ( int c = 0; c < ncons; ++c )
-                            mesh::component( state, b, i, j, k, c ) = fixed[c];
-                        return;
-                    }
-
-                    int donor[3] = { i, j, k };
-                    if ( condition == Condition::ZeroGradient )
-                        donor[dir] = side == 0 ? first : last;
-                    else
-                        donor[dir] = side == 0 ? mirrorLow( donor[dir], first )
-                                               : mirrorHigh( donor[dir], last );
-
-                    Scalar ghost[ncons];
-                    for ( int c = 0; c < ncons; ++c )
-                        ghost[c] = mesh::component( state, b, donor[0],
-                                                    donor[1], donor[2], c );
-                    if ( condition == Condition::Wall ||
-                         condition == Condition::Symmetry )
-                    {
-                        // The sharp-interface model carries momentum for both
-                        // phases.
-                        if constexpr ( requires {
-                                           ModelType::isNormalMomentum( 0,
-                                                                        dir );
-                                       } )
+            // Opposite faces have disjoint donors except on a thin axis,
+            // where reflection can reach into the other ghost slab.
+            const int sides = last - first + 1 < width ? 1 : 2;
+            for ( int start = 0; start < 2; start += sides )
+            {
+                const int nlo =
+                    start == 0 && conditions[0] != Condition::Periodic
+                        ? lo_blocks.extent_int( 0 )
+                        : 0;
+                const int nhi =
+                    start + sides == 2 && conditions[1] != Condition::Periodic
+                        ? hi_blocks.extent_int( 0 )
+                        : 0;
+                high[0] = nlo + nhi;
+                if ( high[0] == 0 )
+                    continue;
+                Kokkos::parallel_for(
+                    "physical_boundary", BoundaryRange( exec, low, high ),
+                    KOKKOS_LAMBDA( int n, int x, int y, int z = 0 ) {
+                        const int side = n < nlo ? 0 : 1;
+                        const int b =
+                            side == 0 ? lo_blocks( n ) : hi_blocks( n - nlo );
+                        int cell[3] = { x, y, z };
+                        cell[dir] += side == 0 ? first - width : last + 1;
+                        const int i = cell[0], j = cell[1], k = cell[2];
+                        const auto condition = conditions[side];
+                        if ( condition == Condition::FixedValue )
                         {
                             for ( int c = 0; c < ncons; ++c )
-                                if ( ModelType::isNormalMomentum( c, dir ) )
-                                    ghost[c] = -ghost[c];
+                                mesh::component( state, b, i, j, k, c ) =
+                                    fixed[side][c];
+                            return;
                         }
+
+                        int donor[3] = { i, j, k };
+                        if ( condition == Condition::ZeroGradient )
+                            donor[dir] = side == 0 ? first : last;
                         else
-                            ghost[ModelType::ConservedIndex::rhou + dir] *= -1;
-                    }
-                    else if ( condition == Condition::NoSlipAdiabatic ||
-                              condition == Condition::NoSlipIsothermal )
-                    {
-                        // Mirror about the prescribed wall velocity and
-                        // temperature. The ideal-gas normalization uses p = rho
-                        // T.
-                        Scalar primitive[ModelType::nprim()];
-                        ModelType::consToPrim( ghost, primitive, params );
-                        for ( std::size_t d = 0; d < NumDim; ++d )
-                            primitive[P::u + d] =
-                                2 * wall_velocity[d] - primitive[P::u + d];
-                        if ( condition == Condition::NoSlipIsothermal )
+                            donor[dir] = side == 0
+                                             ? mirrorLow( donor[dir], first )
+                                             : mirrorHigh( donor[dir], last );
+
+                        Scalar ghost[ncons];
+                        for ( int c = 0; c < ncons; ++c )
+                            ghost[c] = mesh::component( state, b, donor[0],
+                                                        donor[1], donor[2], c );
+                        if ( condition == Condition::Wall ||
+                             condition == Condition::Symmetry )
                         {
-                            const Scalar temperature =
-                                primitive[P::p] / primitive[P::rho];
-                            primitive[P::p] =
-                                primitive[P::rho] *
-                                ( 2 * wall_temperature - temperature );
+                            // The sharp-interface model carries momentum for
+                            // both phases.
+                            if constexpr ( requires {
+                                               ModelType::isNormalMomentum(
+                                                   0, dir );
+                                           } )
+                            {
+                                for ( int c = 0; c < ncons; ++c )
+                                    if ( ModelType::isNormalMomentum( c, dir ) )
+                                        ghost[c] = -ghost[c];
+                            }
+                            else
+                                ghost[ModelType::ConservedIndex::rhou + dir] *=
+                                    -1;
                         }
-                        ModelType::primToCons( primitive, ghost, params );
-                    }
-                    for ( int c = 0; c < ncons; ++c )
-                        mesh::component( state, b, i, j, k, c ) = ghost[c];
-                } );
+                        else if ( condition == Condition::NoSlipAdiabatic ||
+                                  condition == Condition::NoSlipIsothermal )
+                        {
+                            // Mirror about the prescribed wall velocity and
+                            // temperature. The ideal-gas normalization uses p =
+                            // rho T.
+                            Scalar primitive[ModelType::nprim()];
+                            ModelType::consToPrim( ghost, primitive, params );
+                            for ( std::size_t d = 0; d < NumDim; ++d )
+                                primitive[P::u + d] =
+                                    2 * wall_velocity[side][d] -
+                                    primitive[P::u + d];
+                            if ( condition == Condition::NoSlipIsothermal )
+                            {
+                                const Scalar temperature =
+                                    primitive[P::p] / primitive[P::rho];
+                                primitive[P::p] = primitive[P::rho] *
+                                                  ( 2 * wall_temperature[side] -
+                                                    temperature );
+                            }
+                            ModelType::primToCons( primitive, ghost, params );
+                        }
+                        for ( int c = 0; c < ncons; ++c )
+                            mesh::component( state, b, i, j, k, c ) = ghost[c];
+                    } );
+            }
         }
     }
 };

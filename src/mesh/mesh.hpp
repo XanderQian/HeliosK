@@ -19,6 +19,7 @@
 #include <array>
 #include <cstddef>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -235,7 +236,30 @@ class Mesh
     //! side).
     bool hasPhysicalBoundary( const int dim, const int side ) const
     {
-        return _has_phys_bc[2 * dim + side];
+        const int start = ( 2 * dim + side ) * ( maxLevel() + 1 );
+        return _boundary_offsets[start] !=
+               _boundary_offsets[start + maxLevel() + 1];
+    }
+
+    //! Local blocks on one physical face, optionally restricted to a level.
+    template <class MemorySpace = DefaultMemory>
+    Kokkos::View<const int*, MemorySpace>
+    physicalBoundaryBlocks( const int face, const int level = -1 ) const
+    {
+        if ( level > maxLevel() )
+            return {};
+        const int start = face * ( maxLevel() + 1 );
+        const int first = _boundary_offsets[start + ( level < 0 ? 0 : level )];
+        const int last =
+            _boundary_offsets[start + ( level < 0 ? maxLevel() : level ) + 1];
+        if ( first == last )
+            return {};
+        const auto blocks =
+            Kokkos::subview( _boundary_blocks, std::pair{ first, last } );
+        if constexpr ( std::is_same_v<MemorySpace, DefaultMemory> )
+            return blocks;
+        else
+            return Kokkos::create_mirror_view_and_copy( MemorySpace(), blocks );
     }
 
     //-----------------------------------------------------------------------//
@@ -296,7 +320,8 @@ class Mesh
 
         auto h_levels = Kokkos::create_mirror_view( _block_levels );
         auto h_masks = Kokkos::create_mirror_view( _phys_bc_masks );
-        _has_phys_bc.fill( false );
+        const int levels = maxLevel() + 1;
+        _boundary_offsets.assign( 2 * NumDim * levels + 1, 0 );
 
         for ( int b = 0; b < nlocal; ++b )
         {
@@ -311,13 +336,27 @@ class Mesh
                         _global_grid->isPhysicalBoundary( blk, d, side );
                     h_masks( b, f ) = touches ? 1 : 0;
                     if ( touches )
-                        _has_phys_bc[f] = true;
+                        ++_boundary_offsets[f * levels + blk.level + 1];
                 }
             }
         }
 
         Kokkos::deep_copy( _block_levels, h_levels );
         Kokkos::deep_copy( _phys_bc_masks, h_masks );
+
+        // Keep all levels of each face contiguous for both uniform fills
+        // and the level-by-level coarse-to-fine halo exchange.
+        std::partial_sum( _boundary_offsets.begin(), _boundary_offsets.end(),
+                          _boundary_offsets.begin() );
+        _boundary_blocks = Kokkos::View<int*, DefaultMemory>(
+            "mesh_boundary_blocks", _boundary_offsets.back() );
+        auto h_blocks = Kokkos::create_mirror_view( _boundary_blocks );
+        auto next = _boundary_offsets;
+        for ( int b = 0; b < nlocal; ++b )
+            for ( int f = 0; f < static_cast<int>( 2 * NumDim ); ++f )
+                if ( h_masks( b, f ) )
+                    h_blocks( next[f * levels + h_levels( b )]++ ) = b;
+        Kokkos::deep_copy( _boundary_blocks, h_blocks );
     }
 
     std::shared_ptr<GlobalMesh> _global_mesh;
@@ -330,7 +369,8 @@ class Mesh
         _block_low_corner;
     Kokkos::View<int*, DefaultMemory> _block_levels;
     Kokkos::View<int**, Kokkos::LayoutRight, DefaultMemory> _phys_bc_masks;
-    std::array<bool, 2 * NumDim> _has_phys_bc{};
+    Kokkos::View<int*, DefaultMemory> _boundary_blocks;
+    std::vector<int> _boundary_offsets;
 };
 
 } // namespace mesh

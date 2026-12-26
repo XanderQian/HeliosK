@@ -178,7 +178,7 @@ TEST_CASE( "Fixed inflow and reflection fill only the requested AMR level",
     const auto& grid = *mesh.globalGrid();
     auto host = Kokkos::create_mirror_view( state.view() );
     constexpr Scalar untouched = -777;
-    for ( int level : { 0, 1 } )
+    for ( int level : { 0, 1, -1 } )
     {
         Kokkos::deep_copy( host, untouched );
         // Distinct donors distinguish reflection from a nearest-cell copy.
@@ -195,7 +195,7 @@ TEST_CASE( "Fixed inflow and reflection fill only the requested AMR level",
         for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
         {
             const auto& leaf = grid.localLeaf( b );
-            const bool active = leaf.level == level;
+            const bool active = level < 0 || leaf.level == level;
             const bool x_face = grid.isPhysicalBoundary( leaf, 0, 1 );
             const bool y_face = grid.isPhysicalBoundary( leaf, 1, 1 );
             fixed += active && x_face;
@@ -225,6 +225,67 @@ TEST_CASE( "Fixed inflow and reflection fill only the requested AMR level",
         REQUIRE( global[1] > 0 );
         if ( level == 1 )
             REQUIRE( global[2] > 0 );
+    }
+}
+
+TEST_CASE( "Opposite physical faces on a single block retain distinct corners",
+           "[boundary][amr]" )
+{
+    using C = Euler::ConservedIndex;
+    using heliosk::boundary::Condition;
+    std::array<Scalar, Dim> high;
+    std::array<int, Dim> cells, block;
+    high.fill( 1 );
+    block.fill( 8 );
+    cells = block;
+    cells[1] = 32;
+    Mesh<Scalar, Dim> mesh( MPI_COMM_WORLD, {}, high, cells, {}, 2, 0, block );
+    Field<Scalar, Dim, C::ncons> state( "conserved", mesh.localGrid() );
+    constexpr Scalar untouched = -777;
+    Kokkos::deep_copy( state.view(), untouched );
+
+    heliosk::boundary::DomainBoundary<Euler> bc;
+    std::array<std::array<Scalar, C::ncons>, 2> inflow{};
+    for ( int side = 0; side < 2; ++side )
+    {
+        inflow[side][C::rho] = 1 + side;
+        inflow[side][C::rhou + 1] = 3 - 5 * side;
+        inflow[side][C::E] = 12 + side;
+        bc.setFixedFace( 0, side, inflow[side] );
+    }
+    bc.setFace( 1, 0, Condition::Symmetry );
+    bc.setFace( 1, 1, Condition::ZeroGradient );
+    bc.fillPhysicalBoundaries( mesh, state, {}, -1,
+                               Kokkos::DefaultExecutionSpace() );
+
+    const auto host = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
+                                                           state.view() );
+    const auto own =
+        state.indexSpace( Cabana::Grid::Own(), Cabana::Grid::Local() );
+    const auto& grid = *mesh.globalGrid();
+    const int k = firstK( own );
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+    {
+        const bool reflect =
+            grid.isPhysicalBoundary( grid.localLeaf( b ), 1, 0 );
+        CHECK( component( host, b, own.min( 1 ), own.min( 2 ), k, C::rho ) ==
+               untouched );
+        for ( int side = 0; side < 2; ++side )
+            for ( int layer = 0; layer < mesh.haloWidth(); ++layer )
+                for ( int c = 0; c < C::ncons; ++c )
+                {
+                    CAPTURE( b, side, layer, c );
+                    const int i = side == 0 ? own.min( 1 ) - layer - 1
+                                            : own.max( 1 ) + layer;
+                    const Scalar value = inflow[side][c];
+                    CHECK( component( host, b, i, own.min( 2 ), k, c ) ==
+                           value );
+                    CHECK( component( host, b, i, own.min( 2 ) - 1 - layer, k,
+                                      c ) ==
+                           ( reflect && c == C::rhou + 1 ? -value : value ) );
+                    CHECK( component( host, b, i, own.max( 2 ) + layer, k,
+                                      c ) == value );
+                }
     }
 }
 

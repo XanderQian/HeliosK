@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <stdexcept>
 #include <vector>
 
 #include <catch2/catch_approx.hpp>
@@ -126,6 +127,48 @@ TEST_CASE( "AdaptiveMesh Halo reproduces smooth linear profiles across 3 "
                     }
         }
         Kokkos::deep_copy( field.view(), h );
+    }
+
+    // Changing stencil width must preserve the allocation offset. Compare
+    // faces, edges and corners to a full unconstrained exchange on all levels,
+    // including periodic seams. Leave unrequested outer layers untouched.
+    {
+        REQUIRE_THROWS_AS( field.fillGhosts( -1 ), std::invalid_argument );
+        REQUIRE_THROWS_AS( field.fillGhosts( ng + 1 ), std::invalid_argument );
+        auto initial = Kokkos::create_mirror( field.view() );
+        Kokkos::deep_copy( initial, field.view() );
+        field.fillGhosts();
+        auto full = Kokkos::create_mirror( field.view() );
+        Kokkos::deep_copy( full, field.view() );
+        for ( const int width : { 1, 0, 2, 1 } )
+        {
+            CAPTURE( width );
+            Kokkos::deep_copy( field.view(), initial );
+            field.fillGhosts( width );
+            const auto actual = Kokkos::create_mirror_view_and_copy(
+                Kokkos::HostSpace(), field.view() );
+            int bad = 0;
+            for ( long b = ghost.min( 0 ); b < ghost.max( 0 ); ++b )
+                for ( long k = firstK( ghost ); k < pastLastK( ghost ); ++k )
+                    for ( long j = ghost.min( 2 ); j < ghost.max( 2 ); ++j )
+                        for ( long i = ghost.min( 1 ); i < ghost.max( 1 ); ++i )
+                        {
+                            const bool active = i >= own.min( 1 ) - width &&
+                                                i < own.max( 1 ) + width &&
+                                                j >= own.min( 2 ) - width &&
+                                                j < own.max( 2 ) + width &&
+                                                k >= firstK( own ) - width &&
+                                                k < pastLastK( own ) + width;
+                            const auto& expected = active ? full : initial;
+                            for ( int m = 0; m < FieldT::num_components; ++m )
+                                bad += component( actual, b, i, j, k, m ) !=
+                                       component( expected, b, i, j, k, m );
+                        }
+            int global_bad = 0;
+            MPI_Allreduce( &bad, &global_bad, 1, MPI_INT, MPI_SUM,
+                           MPI_COMM_WORLD );
+            REQUIRE( global_bad == 0 );
+        }
     }
 
     field.fillGhosts( is_admissible, fill_level_bc );
