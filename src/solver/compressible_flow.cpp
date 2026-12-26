@@ -470,15 +470,22 @@ bool CompressibleFlow::regridWithFlags(
 }
 
 //---------------------------------------------------------------------------//
-std::string
-CompressibleFlow::writePlotFile( const io::SiloConfig& io_cfg ) const
+void CompressibleFlow::samplePlot( io::PlotFrame& frame ) const
 {
     if ( _laser )
         _laser->refresh( _state, _mesh, _params );
-    return io::writeSiloPlotfile<WritePolicy>(
-        _mesh, _state, _params, _step, _time, io_cfg, _cut_mesh.get(),
+    io::samplePlotFrame<WritePolicy>(
+        frame, _mesh, _state, _params, _step, _time, _cut_mesh.get(),
         _laser && _laser->config().write_silo_fields ? &_laser->diagnostics()
                                                      : nullptr );
+}
+
+std::string
+CompressibleFlow::writePlotFile( const io::SiloConfig& io_cfg ) const
+{
+    io::PlotFrame frame;
+    samplePlot( frame );
+    return io::writePlotFrame( frame, io_cfg, _mesh.globalGrid()->comm() );
 }
 
 //---------------------------------------------------------------------------//
@@ -496,8 +503,14 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
                      : 0;
     Scalar next_output =
         timed_output ? output_index * io_cfg.plot_time_interval : t_end;
+    io::PlotSeries plots( io_cfg, _mesh.globalGrid()->comm() );
+    const auto publish = [&]
+    {
+        samplePlot( plots.nextFrame() );
+        plots.publish();
+    };
     if ( output_enabled && _step == 0 )
-        writePlotFile( io_cfg );
+        publish();
 
     int last_written_step = ( output_enabled && _step == 0 ) ? 0 : -1;
     TimeStepProgress progress( _mesh.globalGrid()->commRank(), _time, t_end,
@@ -648,7 +661,7 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
             prepareGhosts( _state );
 #endif
-            writePlotFile( io_cfg );
+            publish();
             last_written_step = _step;
         }
         if ( output_due )
@@ -659,8 +672,9 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
     prepareStateForRhs( _state );
 
     if ( output_enabled && _step != last_written_step )
-        writePlotFile( io_cfg );
+        publish();
 
+    plots.finish();
     progress.finish( _step, _time, last_dt, _mesh.numGlobalBlocks() );
 }
 

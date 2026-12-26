@@ -100,6 +100,18 @@ output:
     REQUIRE( cfg.output.prefix == "kh" );
     REQUIRE( cfg.output.plot_interval == 25 );
     REQUIRE( cfg.output.num_groups == 2 );
+    CHECK( cfg.output.format == heliosk::io::PlotFormat::Silo );
+    CHECK_FALSE( cfg.output.asynchronous );
+    CHECK_FALSE( cfg.output.merge_blocks );
+    const auto output =
+        parseInputString(
+            yaml +
+            "  format: hdf5\n  asynchronous: true\n  merge_blocks: true\n" )
+            .output;
+    CHECK( output.format == heliosk::io::PlotFormat::Hdf5 );
+    CHECK( output.asynchronous );
+    CHECK( output.merge_blocks );
+    CHECK_THROWS( parseInputString( yaml + "  format: unknown\n" ) );
 }
 
 TEST_CASE( "YAML input parser rejects inconsistent or invalid configurations",

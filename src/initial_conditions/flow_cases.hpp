@@ -58,10 +58,17 @@ inline std::string normalizeCaseName( std::string_view raw )
 
 inline bool isKnownCase( std::string_view name )
 {
-    static constexpr auto cases = std::to_array<std::string_view>(
-        { "sod", "kh_instability", "riemann_2d", "mach3_flow",
-          "lid_driven_cavity", "taylor_green_vortex", "laser_linear_ramp",
-          "laser_ablation", "laser_droplet", "two_phase_droplet" } );
+    static constexpr std::array<std::string_view, 10> cases = {
+        "sod",
+        "kh_instability",
+        "riemann_2d",
+        "mach3_flow",
+        "lid_driven_cavity",
+        "taylor_green_vortex",
+        "laser_linear_ramp",
+        "laser_ablation",
+        "laser_droplet",
+        "two_phase_droplet" };
     return std::ranges::find( cases, normalizeCaseName( name ) ) != cases.end();
 }
 

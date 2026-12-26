@@ -11,7 +11,8 @@ using Solver = heliosk::solver::CompressibleFlow;
 
 int main( int argc, char** argv )
 {
-    MPI_Init( &argc, &argv );
+    int provided = MPI_THREAD_SINGLE;
+    MPI_Init_thread( &argc, &argv, MPI_THREAD_FUNNELED, &provided );
     Kokkos::initialize( argc, argv );
     {
         if ( argc > 1 )

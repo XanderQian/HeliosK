@@ -73,10 +73,21 @@ find_package(Silo REQUIRED CONFIG)
 find_package(yaml-cpp REQUIRED CONFIG)
 find_package(indicators REQUIRED CONFIG)
 find_package(MPI REQUIRED COMPONENTS CXX)
+find_package(Threads REQUIRED)
+option(HELIOSK_ENABLE_HDF5 "Write batched AMR fields with XDMF metadata" OFF)
 
 # Both solvers use the same incident light. Only the compressible solver
 # evolves total energy and can use the plasma deposition source.
-add_library(heliosk_core STATIC src/laser/laser_input.cpp src/laser/beam.cpp)
+add_library(heliosk_core STATIC src/laser/laser_input.cpp src/laser/beam.cpp
+  src/io/plot_frame.cpp src/io/plot_series.cpp src/io/silo_writer.cpp)
+target_link_libraries(heliosk_core PUBLIC Threads::Threads)
+if(HELIOSK_ENABLE_HDF5)
+  enable_language(C)
+  find_package(HDF5 REQUIRED COMPONENTS C)
+  target_sources(heliosk_core PRIVATE src/io/hdf5_writer.cpp)
+  target_compile_definitions(heliosk_core PUBLIC HELIOSK_ENABLE_HDF5)
+  target_link_libraries(heliosk_core PUBLIC HDF5::HDF5)
+endif()
 if(HELIOSK_MODEL STREQUAL "ins_vof")
   if(Kokkos_ENABLE_CUDA OR Kokkos_ENABLE_HIP OR Kokkos_ENABLE_SYCL)
     message(FATAL_ERROR "ins_vof requires a host Kokkos build")
@@ -158,7 +169,8 @@ else()
   list(REMOVE_ITEM heliosk_test_sources ${heliosk_vof_sources} test/solver/test_parallel_execution.cpp
     test/multiphase/test_ghost_fluid.cpp test/io/test_silo_time.cpp)
 endif()
-list(APPEND heliosk_test_sources test/math/test_vector.cpp test/math/test_slope_limiter.cpp)
+list(APPEND heliosk_test_sources test/math/test_vector.cpp test/math/test_slope_limiter.cpp
+  test/io/test_plot_frame.cpp test/io/test_plot_series.cpp test/io/test_hdf5_writer.cpp)
 if(NOT HELIOSK_MODEL STREQUAL "ins_vof")
   list(APPEND heliosk_test_sources test/model/eos/test_stiffened_gas.cpp)
 endif()

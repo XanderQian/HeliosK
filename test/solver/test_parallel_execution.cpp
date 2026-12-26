@@ -15,7 +15,8 @@ class ParallelExecution : public Catch::EventListenerBase
     {
         int argc = 0;
         char** argv = nullptr;
-        MPI_Init( &argc, &argv );
+        int provided = MPI_THREAD_SINGLE;
+        MPI_Init_thread( &argc, &argv, MPI_THREAD_FUNNELED, &provided );
         Kokkos::initialize();
     }
 

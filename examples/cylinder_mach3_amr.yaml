@@ -1,0 +1,53 @@
+case: mach3_flow
+
+mesh:
+  low: [-2.0, -2.0]
+  high: [6.0, 2.0]
+  ncells: [128, 64]
+  periodic: [false, false]
+
+eos:
+  gamma: 1.4
+
+boundary:
+  x_lo: fixed_value
+  x_lo_prim: [1.4, 3.0, 0.0, 1.0]
+  x_hi: zero_gradient
+  y_lo: zero_gradient
+  y_hi: zero_gradient
+
+amr:
+  enable: true
+  cuda_graph: true
+  max_level: 4
+  block_cells: [16, 16]
+  regrid_interval: 24
+  refine_threshold: 0.2
+  derefine_threshold: 0.05
+  lohner_eps: 0.01
+  safety_zone: 1
+
+ibm:
+  enable: true
+  mix_threshold: 0.5
+  extrapolation_order: linear
+  spheres:
+    - center: [0.0, 0.0]
+      radius: 0.5
+
+time:
+  cfl: 0.4
+  max_time: 6.0
+  max_steps: 250000
+
+output:
+  dir: output/cylinder_mach3_amr
+  prefix: cylinder
+  plot_interval: 0
+  plot_time_interval: 0.1
+  filename_by_time: true
+  time_digits: 3
+  num_groups: 1
+  format: silo
+  merge_blocks: true
+  asynchronous: true

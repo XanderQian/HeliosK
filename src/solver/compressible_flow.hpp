@@ -26,6 +26,7 @@
 #include "ibm/cut_cell_mesh.hpp"
 #include "ibm/ibm_config.hpp"
 #include "ibm/solid_geometry.hpp"
+#include "io/plot_frame.hpp"
 #include "io/plot_schedule.hpp"
 #include "io/simulation_input.hpp"
 #include "laser/energy_deposition.hpp"
@@ -129,6 +130,7 @@ class CompressibleFlow
                         Scalar dt = 0 ) const;
 
   private:
+    void samplePlot( io::PlotFrame& frame ) const;
     bool useIbm() const noexcept
     {
         return _ibm_cfg.enable && _ibm_scene && !_ibm_scene->empty();
