@@ -151,6 +151,61 @@ and [plot the exact solution](../tools/plot_sod.py) with NumPy and Matplotlib.
 
 If Open MPI buffers the progress display, add `--output :raw` to `mpiexec`.
 
+### Single-rank and MPI plotfiles
+
+Compressible solvers use synchronous Silo output by default, with one mesh
+per leaf. The writer puts the global index in the root file before its last
+close. In MPI runs the last writer of file group zero creates this index.
+
+To overlap output with time integration on one rank, keep your existing
+schedule and enable the options shown in the
+[2D Mach 3 AMR cylinder example](../examples/cylinder_mach3_amr.yaml).
+
+```yaml
+output:
+  dir: output/cylinder_mach3_amr
+  prefix: cylinder
+  plot_time_interval: 0.1
+  filename_by_time: true
+  time_digits: 3
+  format: silo
+  merge_blocks: true
+  asynchronous: true
+```
+
+- `merge_blocks` joins face-adjacent leaves of the same level and rank
+  into rectangular patches. Cell values and resolution are preserved.
+  Leave it off for tools that match each Silo block ID to a solver leaf.
+  This option also works with synchronous MPI output.
+- `asynchronous` requires one rank. The solver samples the device and
+  copies the owned fields and geometry to the host before resuming.
+  A background thread merges and writes the previous snapshot. At most
+  two snapshots are in flight. If the writer falls behind, the solver
+  waits at the next handoff. It waits for the last file and propagates
+  write failures before returning.
+- Choose enough `time_digits` to distinguish adjacent output times.
+  Each series index lists completed files in time order.
+
+### Batched HDF5 and XDMF
+
+To enable this optional single-rank format, install the serial HDF5 C
+library and headers, then configure with `-DHELIOSK_ENABLE_HDF5=ON`.
+Set `HDF5_ROOT` if the library is outside the compiler search path.
+Silo remains available in the same build.
+
+Set `output.format` to `hdf5` in the example above. Open the
+`<prefix>.xdmf.series` index in ParaView or an individual `.xdmf`
+file with an XDMF reader. Keep each descriptor with its matching `.h5`
+file. The descriptor uses byte offsets into contiguous datasets. Repacking
+or compressing the file invalidates those offsets.
+
+Each plotfile stores `time` and `cycle`, and one contiguous dataset per
+cell variable under `/fields`. For patch `i`, `offset[i]` is the first
+cell and `cells[i]` gives the cell counts in x, y, z order (x, y in 2D).
+The x index runs fastest. The patch arrays `low`, `spacing`, `level` and
+`index` record physical coordinates, resolution and the logical block
+index at the lower corner.
+
 ## Adaptive block ordering
 
 HeliosK assigns contiguous ranges of leaf blocks to MPI ranks. The default

@@ -599,6 +599,19 @@ SimulationInput parseNode( const YAML::Node& root )
         else if ( out["frequency"] )
             cfg.output.plot_interval = out["frequency"].as<int>();
 
+        if ( out["format"] )
+        {
+            const auto format = out["format"].as<std::string>();
+            if ( format == "hdf5" )
+                cfg.output.format = PlotFormat::Hdf5;
+            else if ( format != "silo" )
+                throw std::runtime_error(
+                    "output.format must be silo or hdf5" );
+        }
+        if ( out["merge_blocks"] )
+            cfg.output.merge_blocks = out["merge_blocks"].as<bool>();
+        if ( out["asynchronous"] )
+            cfg.output.asynchronous = out["asynchronous"].as<bool>();
         if ( out["num_groups"] )
             cfg.output.num_groups = out["num_groups"].as<int>();
         if ( out["plot_time_interval"] )
