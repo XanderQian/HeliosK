@@ -28,17 +28,17 @@ namespace vof
 {
 
 //---------------------------------------------------------------------------//
-//! Mesh-dependent projection and face fields, rebuilt after repartitioning.
+//! Mesh-dependent projection graph and storage, rebuilt after repartitioning.
 struct ProjectionFields
 {
-    explicit ProjectionFields( const Mesh& mesh )
+    ProjectionFields( const Mesh& mesh, linear::MultigridOptions options )
         : previous( "vof_previous", mesh.localGrid() )
         , pressure( "pressure", mesh.localGrid() )
         , kappa( "curvature", mesh.localGrid() )
         , patch( "surface_geometry", mesh.localGrid() )
         , velocity( mesh.localGrid() )
         , flux( mesh.localGrid() )
-        , projection( mesh )
+        , projection( mesh, options )
         , mixed_faces(
               Kokkos::ViewAllocateWithoutInitializing( "vof_mixed_faces" ),
               maxSweptFaces( mesh ) + 1 )
@@ -250,7 +250,8 @@ void IncompressibleVof::run()
                                        cfg.ablation, cfg.drop,
                                        cfg.properties.rho_liquid, mesh, state );
     }
-    auto fields = std::make_unique<vof::ProjectionFields>( mesh );
+    auto fields =
+        std::make_unique<vof::ProjectionFields>( mesh, cfg.multigrid );
     const Scalar startup = std::min( cfg.max_dt, cfg.end );
     if ( restarting )
     {
@@ -384,7 +385,8 @@ void IncompressibleVof::run()
                           instant.dt * cfg.interval ) )
         {
             fields.reset();
-            fields = std::make_unique<vof::ProjectionFields>( mesh );
+            fields =
+                std::make_unique<vof::ProjectionFields>( mesh, cfg.multigrid );
             fields->project( state, mesh, cfg, startup, false );
         }
         const Scalar dt =

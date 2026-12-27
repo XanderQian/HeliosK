@@ -18,7 +18,8 @@ namespace heliosk
 {
 namespace linear
 {
-class HypreSolver;
+class DistributedMultigrid;
+class OctreeMultigrid;
 } // namespace linear
 namespace vof
 {
@@ -97,7 +98,8 @@ class PressureProjection
         }
     };
 
-    explicit PressureProjection( const Mesh& mesh );
+    explicit PressureProjection( const Mesh& mesh,
+                                 linear::MultigridOptions options = {} );
     ~PressureProjection();
     //-----------------------------------------------------------------------//
     /*!
@@ -127,12 +129,14 @@ class PressureProjection
     //! Assemble shared faces from Cabana's replicated block topology only.
     void connectBlocks( Neighbors::host_mirror_type& neighbor,
                         std::vector<Scalar>& widths,
-                        std::vector<CoarseFace>& transitions,
-                        std::vector<long long>& remote_cells );
+                        std::vector<CoarseFace>& transitions );
 
     void exchange( const Values& x );
 
     Scalar sum( Scalar local ) const;
+
+    //! Preserve the symmetric block Gauss-Seidel preconditioner on the CPU.
+    Scalar gaussSeidel() const;
 
   public:
     //! Maximum dimensionless divergence of the projected face field.
@@ -165,16 +169,23 @@ class PressureProjection
     int solve( Scalar dt, Scalar tolerance, int max_iterations );
 
   private:
+#ifdef KOKKOS_ENABLE_CUDA
+    friend class PressureCycle;
+    std::unique_ptr<class PressureCycle> _cycle;
+#else
+    std::unique_ptr<linear::DistributedMultigrid> _distributed;
+#endif
+    std::unique_ptr<linear::OctreeMultigrid> _multigrid;
     std::shared_ptr<Mesh::GlobalGrid> _grid;
     MPI_Comm _comm;
     Index _n;
     int _size, _owned;
     Block _block;
-    Scalar _volume = 0, _min_volume = std::numeric_limits<Scalar>::max();
+    Scalar _volume = 0;
     Stencil _stencil;
     Mixture _mixture;
-    Values _h, _impulse, _rhs, _residual;
-    std::unique_ptr<linear::HypreSolver> _solver;
+    Values _h, _impulse, _rhs, _diagonal, _residual, _direction, _ap, _z;
+    Kokkos::View<Scalar> _energy{ "pressure_energy" };
     std::vector<int> _imports, _exports, _begin_import, _begin_export, _ghost,
         _source;
     std::vector<Scalar> _outgoing, _incoming;
