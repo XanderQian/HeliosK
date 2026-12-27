@@ -28,7 +28,7 @@ namespace vof
 {
 
 //---------------------------------------------------------------------------//
-//! Mesh-dependent projection graph and storage, rebuilt after repartitioning.
+//! Mesh-dependent projection and face fields, rebuilt after repartitioning.
 struct ProjectionFields
 {
     explicit ProjectionFields( const Mesh& mesh )

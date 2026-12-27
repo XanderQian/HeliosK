@@ -4,6 +4,8 @@
 
 ## 构建与运行记录
 
+本页的验收数据来自接入 HYPRE 之前的版本。当前 `ins_vof` 需要 HYPRE 3.2 或更高版本。已有 CPU 构建可用 `JOBS=2 ./scripts/build_extern_libs.sh hypre-cpu` 补装依赖，再重新配置 CMake。详见[构建指南](../guide.md#two-phase-flow)。
+
 以下是本次 macOS arm64 构建配置。使用 Apple Clang、Homebrew Open MPI 和 Kokkos Serial。每个进程在 CPU 上运行一个线程，8 个进程合计使用 8 个 CPU 核心。依赖已安装到仓库的 `extern_libs/install` 中。全新环境可参考[依赖构建步骤](cpu-mpi.md)，将编译并发度设为 8，关闭 Kokkos CUDA 和 OpenMP。
 
 ```bash
@@ -77,7 +79,7 @@ CTest 在 8 进程下顺序运行 `vof_mpi` 和 `tin_mpi`。前者执行 `helios
 | `droplet.length` | 正数表示沿 x 的有限液丝，长度只计中间圆柱段，两端各加半球。关闭冲量和周期波动。 |
 | `droplet.waves` | 正整数表示沿 x 周期液丝的波数，须开启 x 周期边界并关闭冲量和有限段长度。半径为 `R[1 + a cos(2π n (x−x₀)/Lx)]`，`a = modulation` 取值为 `[0,1)`。 |
 | `time` | `end` 为终止时刻，`max_dt` 为步长上限。`cfl` 不超过 0.5。实际步长还受最细格黏性和毛细时间限制。提前达到 `max_steps` 会报错。 |
-| `projection` | `tolerance` 控制最大绝对面散度乘步长。`max_iterations` 限制 PCG 次数。不收敛时终止，不接受该步。 |
+| `projection` | `tolerance` 控制最大绝对面散度乘步长。`max_iterations` 限制 PCG 次数。不收敛时终止，不接受该步。参见 [HYPRE 配置](../guide.md#pressure-projection-with-hypre)。 |
 | `output` | `directory` 相对于运行目录。`plot_interval` 为输出间隔，0 时关闭 Silo。`fragments` 开启连通体 CSV。初态与终态总会记录诊断。 |
 
 [界面几何](../../src/vof/plic.hpp)使用解析半空间体积、截距逆解和候选平面残差。[输运](../../src/vof/advection.hpp)轮换六种方向顺序，每个整步冻结压缩修正与投影面速度。单相区域可用受限线性速度重构，混合格及相邻界面模板使用供体速度，避免液相几乎排空时在轻相留下动量误差。显式黏性通量使用完整对称应力张量。
@@ -89,7 +91,7 @@ CTest 在 8 进程下顺序运行 `vof_mpi` 和 `tin_mpi`。前者执行 `helios
 3. 通过 MPI 交换原始结果。每个界面格仅使用一层邻格中法向点积至少 0.5 的可靠高度或拟合结果，按切割比例、法向一致性和距离加权。完整高度的相对权重设为 4，局部高度和拟合设为 1。这是数值选择。缺少局部估计时只延拓一次，仍然缺失才保留法向散度。延拓值不会继续向外传播。
 4. 毛细压力冲量取 $\Delta t\,\sigma\kappa_f(C_R-C_L)$，与压力项使用相同面系数和粗细面平均。有效混合格优先于微量残留，两侧均有效时取平均。零曲率有效。若界面恰好落在两个纯相格之间，取两侧单边估计的均值。几何判别不截断 C，也不修改输运通量。
 
-[压力投影](../../src/vof/pressure_projection.hpp)采用叶单元复合算子和块内对称 Gauss–Seidel 预条件 PCG，压力按体积加权去均值。2:1 交界以一个粗面耦合四个细面的平均压力。中心动量按两侧面速度改变量的平均值更新，散度约束作用于输运面。重网格后从迁移的动量重建面速度，再做一次无毛细载荷的投影。初态的投影压力不作为物理压力输出，首帧 `p` 置零。
+[压力投影](../../src/vof/pressure_projection.hpp)将叶单元上的复合算子交给 HYPRE PCG 求解，使用 BoomerAMG 预条件，压力按体积加权去均值。2:1 交界以一个粗面耦合四个细面的平均压力。中心动量按两侧面速度改变量的平均值更新，散度约束作用于输运面。重网格后从迁移的动量重建面速度，再做一次无毛细载荷的投影。初态的投影压力不作为物理压力输出，首帧 `p` 置零。
 
 [AMR 标记和迁移](../../src/vof/refinement.hpp)复用 Cabana 树、MPI 分区、幽灵格交换和面通量同步。保护带覆盖每块混合格、纯相跳跃及未来位移，在各自目标层扩展 `5 + ceil(cfl × regrid_interval)` 格。混合父格按 PLIC 切割，子格继承父格速度，限制时平均体积分数和动量。几何加密模式下，粗细交界处按父格 PLIC 切分细层虚拟供体，在子格内重构扫掠面，再用细面通量同步粗面。各层仍使用统一时间步。
 

@@ -29,6 +29,7 @@ when building for another CPU.
 | --- | --- | --- |
 | [Kokkos](https://github.com/kokkos/kokkos) | `develop` | Parallel kernels and memory spaces |
 | [Cabana](../extern_libs/src/Cabana/) | In-tree fork of `2e52143b6c06` | Block meshes, halo exchange and flux synchronization |
+| [HYPRE](https://github.com/hypre-space/hypre) | 3.2.0 | [Pressure projection](#pressure-projection-with-hypre) for `ins_vof` |
 | [Silo](https://github.com/LLNL/Silo) | 4.12.1 | Multiblock PDB output with PMPIO |
 | [yaml-cpp](https://github.com/jbeder/yaml-cpp) | 0.9.0 | Case input |
 | [indicators](https://github.com/p-ranav/indicators) | `master` | Terminal progress display |
@@ -359,7 +360,10 @@ diffuse-interface setup and the expected periods. The
 [sharp-interface case](../examples/oscillating_drop_sharp_2d.yaml) also
 supports one refinement level on top of its 128 × 128 mesh.
 
-The 3D incompressible model supports CPU MPI and single-rank CUDA. To run the
+The 3D incompressible model supports CPU MPI and single-rank CUDA. Only
+`ins_vof` requires HYPRE 3.2 or newer. The default dependency build includes
+CPU HYPRE. To add it to an existing CPU installation, run
+`JOBS=2 ./scripts/build_extern_libs.sh hypre-cpu`. To run the
 [static tin droplet](../examples/tin_static_3d.yaml) on eight ranks, use
 
 ```bash
@@ -372,16 +376,22 @@ OMP_NUM_THREADS=1 OMP_PROC_BIND=false mpiexec -np 8 \
 OMP_NUM_THREADS=1 mpiexec -np 8 ./build/ins-vof/heliosk examples/tin_static_3d.yaml
 ```
 
-For a single GPU, configure the same model with CUDA-enabled Kokkos and its
-matching compiler. Select one device with `CUDA_VISIBLE_DEVICES` and run
-`heliosk examples/tin_droplet_3d.yaml` directly. The pressure projection uses
-additive geometric multigrid on CUDA and block symmetric Gauss–Seidel on CPU.
-With CUDA 12.4 or newer and a driver that supports conditional graph nodes,
-the GPU controls the PCG loop. This works independently of the SSPRK3 option
-`amr.cuda_graph`. Builds with older CUDA toolkits check convergence on the
-host. Both backends recompute the pressure residual and check
-`max |dt div(u)|` against `projection.tolerance` before accepting the step.
-See the [single-GPU filament benchmark](ins_vof/README.md#单卡-v100-实测).
+For a single GPU, build HYPRE for the same CUDA architecture as Kokkos.
+For example, a Tesla V100 uses `CUDAARCHS=70`.
+
+```bash
+CUDAARCHS=70 JOBS=2 ./scripts/build_extern_libs.sh hypre-cuda
+```
+
+Configure the same model in a fresh build directory with CUDA-enabled Kokkos
+and its matching compiler. Select one device with `CUDA_VISIBLE_DEVICES` and
+run `heliosk examples/tin_droplet_3d.yaml` directly.
+
+CMake searches `extern_libs/install/hypre-cpu` or
+`extern_libs/install/hypre-cuda` according to the Kokkos backend. To use an
+external installation, set `HYPRE_DIR` to the directory containing
+`HYPREConfig.cmake`. Use the same MPI installation as HeliosK, real
+double precision and 32-bit local indices.
 
 VOF uses `output.directory` and `output.plot_interval` (steps). It accepts
 the same `format`, `merge_blocks` and `asynchronous` options as the
@@ -393,6 +403,38 @@ The [refinement example](../examples/tin_predictive_3d.yaml) tracks sheets,
 rims, ligaments and necks between regrids. See the
 [restart comparison](ins_vof/predictive.md) and [grid study](ins_vof/pbs_results.md)
 for the checkpoint format and resolution checks.
+
+### Pressure projection with HYPRE
+
+On both CPU and CUDA, [HYPRE](../src/linear_solver/hypre_solver.cpp)
+solves the variable-density pressure equation with preconditioned conjugate
+gradients (PCG) and the BoomerAMG algebraic multigrid preconditioner.
+The [periodic filament](../examples/tin_filament_amr_3d.yaml) uses these
+defaults.
+
+```yaml
+projection:
+  tolerance: 1.e-11
+  max_iterations: 1000
+  solver: hypre_pcg
+  preconditioner: boomeramg
+```
+
+You can omit `solver` and `preconditioner`. The aliases `pcg` and `default`
+select the same solver and preconditioner. Older inputs with
+`preconditioner: mlmg` trigger a warning and use BoomerAMG. Remove the entire
+`projection.mlmg` section before running those inputs. The parser rejects
+these tuning options. The pressure solve runs outside CUDA Graphs.
+
+The [projection](../src/vof/pressure_projection.cpp) solves for the pressure
+impulse `dt p`. At a 2:1 interface the pressure difference uses the mean
+of four fine neighbours. The transpose splits the integrated flux equally
+among them. HeliosK removes the volume-weighted pressure mean and recomputes
+the true residual. The run stops if the projection cannot achieve
+`max |dt div(u)| ≤ projection.tolerance` within `max_iterations` PCG steps.
+
+The [V100 filament timings](ins_vof/README.md#单卡-v100-实测) predate the
+switch to HYPRE.
 
 ## Laser coupling
 

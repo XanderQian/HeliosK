@@ -20,11 +20,11 @@
 
 ## 单卡 CUDA 与 AMR 输出
 
-三维 `ins_vof` 支持 CPU 多进程和单进程单 GPU。使用已启用 CUDA 的 Kokkos 和配套的编译器，按[构建指南](../guide.md)配置 `HELIOSK_DIM=3`、`HELIOSK_MODEL=ins_vof`。设置 `CUDA_VISIBLE_DEVICES` 选择一张卡后，直接运行 `heliosk examples/tin_droplet_3d.yaml`。
+三维 `ins_vof` 支持 CPU 多进程和单进程单 GPU，需要 HYPRE 3.2 或更高版本。默认依赖脚本安装 CPU 版 HYPRE。单卡计算时，HYPRE 和 Kokkos 都要启用 CUDA，并使用同一套 MPI。以 V100 为例，在仓库根目录执行 `CUDAARCHS=70 JOBS=2 ./scripts/build_extern_libs.sh hypre-cuda`，再按[构建指南](../guide.md#two-phase-flow)配置 `HELIOSK_DIM=3`、`HELIOSK_MODEL=ins_vof`。设置 `CUDA_VISIBLE_DEVICES` 选择一张卡后，直接运行 `heliosk examples/tin_droplet_3d.yaml`。
 
-[压力投影](../../src/vof/pressure_projection.cpp)在重网格后重建邻接。对于边长为 2 的幂的立方块，GPU 只存储六个边界面的邻居索引。CPU 使用块内对称 Gauss–Seidel 预条件，GPU 使用[加性几何多重网格](../../src/vof/pressure_multigrid.cpp)。每次投影都按当前密度更新粗网格系数，保留粗面与四个细面之间的耦合。
+[压力投影](../../src/vof/pressure_projection.cpp)在重网格后重建邻接，按当前密度更新变系数泊松方程，保留粗面与四个细面之间的耦合。CPU 和 GPU 均由 [HYPRE](../../src/linear_solver/hypre_solver.cpp) 执行预条件共轭梯度迭代（PCG），预条件器为代数多重网格 BoomerAMG。投影重新计算真实残差，按 `max |dt div(u)|` 检查散度容差。压力求解不使用 CUDA Graph。
 
-用 CUDA 12.4 及以上版本编译时，[PCG 迭代](../../src/vof/pressure_cycle.hpp)由 GPU 上的条件图节点控制，要求驱动支持该功能。旧版工具链编译的程序由主机判断收敛。两种路径都重新计算真实残差，检验 `max |dt div(u)|`。VOF 压力求解独立于 SSPRK3 的 `amr.cuda_graph` 设置。
+在[投影配置](../guide.md#pressure-projection-with-hypre)中可省略 `solver` 和 `preconditioner`。`solver` 接受 `hypre_pcg` 或 `pcg`，`preconditioner` 接受 `boomeramg` 或 `default`。旧输入中的 `preconditioner: mlmg` 会触发警告并使用 BoomerAMG。请删除整个 `projection.mlmg` 参数段，否则输入检查会报错。
 
 [曲率计算](../../src/vof/curvature.hpp)先用高度函数，仅对未解出的单元拟合抛物面。相邻拟合在同一块内共享本次投影的 PLIC 切面与几何矩。[输运](../../src/vof/advection.hpp)仅对有流量的混合相供体面做 PLIC 重构。黏性项、输运和高度函数分别使用 1、2 和 4 层幽灵单元。八叉树拓扑、液层拼接和碎片连通分析仍在主机上处理。
 
@@ -44,6 +44,8 @@ output:
 
 ### 单卡 V100 实测
 
+以下三组数据均来自接入 HYPRE 之前的版本。耗时、PCG 迭代数和加速比仅适用于当时的实现。
+
 [周期液丝](../../examples/tin_filament_amr_3d.yaml)在一张 Tesla V100 PCIe 32 GB 上计算到 2 µs。两个版本使用相同输入，均开启合块异步 Silo 和碎片统计，每 20 步及首末帧输出，共 249 步、14 帧。计时从求解器初始化开始，包含重网格、诊断和最后一帧写完，排除 MPI 与 Kokkos 启动时间。
 
 | 版本 | 5 次交错运行耗时（秒） | 中位数 | PCG 总迭代数 |
@@ -52,6 +54,17 @@ output:
 | 多重网格、条件图与界面优化 | 3.716、4.354、3.720、3.745、3.716 | 3.720 s | 16,515 |
 
 中位耗时降低 57.6%，加速 2.36 倍。两版时间步序列一致，14 帧的网格和 AMR 层级相同。首轮对照中，液相体积分数的体积加权相对 L1 差异最大为 3.85 × 10⁻⁸。优化版全程最大相对体积漂移为 1.31 × 10⁻¹³，最大 `|dt div(u)|` 为 9.96 × 10⁻¹²，低于容差 10⁻¹¹。
+
+### MLMG 与加性多重网格对照
+
+在一张 Tesla V100 PCIe 32 GB 上重新编译并运行两版程序。使用上面的周期液丝输入和输出设置，每版预热一次，再交错计时五次。对照版本为 `c41fc94`，新版为 `f6327e6`。输入只增加一行 `projection.preconditioner: mlmg`。两版均以 10⁻¹¹ 为散度容差，PCG 上限为 1000 次。
+
+| 预条件器 | 五次全程耗时（秒） | 中位数 | PCG 总迭代数 |
+|---|---|---:|---:|
+| 加性几何多重网格 | 3.72101、3.72855、3.71830、3.72304、3.71688 | 3.72101 s | 16,515 |
+| MLMG 对称 V 循环 | 3.10988、3.10219、3.09359、3.08943、3.09192 | 3.09359 s | 4,364 |
+
+全程耗时中位数降低 16.86%，加速 1.203 倍，PCG 迭代次数减少 73.58%。五组运行的时间步序列一致。每组均核对 14 帧的网格、AMR 层级和液相体积分数，网格与层级相同，体积加权相对 L1 差异最大为 3.90 × 10⁻⁸。MLMG 的最大相对体积漂移为 7.83 × 10⁻¹⁴，最大 `|dt div(u)|` 为 9.988 × 10⁻¹²。该算例全程为 328 个叶块，重网格频繁时应另计层级构建开销。
 
 ### 首版 CUDA 输出方式对照
 

@@ -5,10 +5,9 @@
 */
 #include "vof/pressure_projection.hpp"
 
-#ifdef KOKKOS_ENABLE_CUDA
-#include "vof/pressure_cycle.hpp"
-#endif
+#include "linear_solver/hypre_solver.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <numeric>
@@ -53,6 +52,7 @@ PressureProjection::PressureProjection( const Mesh& mesh )
     {
         const Scalar h = mesh.cellSize( _grid->localLeaf( lid ).level, 0 );
         _volume += _size * h * h * h;
+        _min_volume = std::min( _min_volume, h * h * h );
         const int stride[3] = { _n[1] * _n[2], _n[2], 1 };
         for ( int i = lid * _size; i < ( lid + 1 ) * _size; ++i )
         {
@@ -67,11 +67,11 @@ PressureProjection::PressureProjection( const Mesh& mesh )
         }
     }
     _volume = sum( _volume );
-    connectBlocks( neighbor, widths, transitions );
-#ifdef KOKKOS_ENABLE_CUDA
-    _cycle = std::make_unique<PressureCycle>();
-    _cycle->hierarchy.build( mesh, neighbor, transitions );
-#endif
+    if ( _grid->commSize() > 1 )
+        MPI_Allreduce( MPI_IN_PLACE, &_min_volume, 1, MPI_DOUBLE, MPI_MIN,
+                       _comm );
+    std::vector<long long> remote_cells;
+    connectBlocks( neighbor, widths, transitions, remote_cells );
     if ( bits )
     {
         auto planes = Kokkos::create_mirror_view( _stencil.neighbor );
@@ -113,12 +113,14 @@ PressureProjection::PressureProjection( const Mesh& mesh )
                    Values( "velocity_z", n ) } };
     _stencil.weight = Weights( "pressure_conductance", _owned );
     _impulse = Values( "pressure_impulse", n );
-    _direction = Values( "pressure_direction", n );
     _rhs = Values( "tentative_divergence", _owned );
-    _diagonal = Values( "pressure_diagonal", _owned );
     _residual = Values( "pressure_residual", _owned );
-    _ap = Values( "pressure_action", _owned );
-    _z = Values( "preconditioned_residual", _owned );
+    const long long first =
+        static_cast<long long>( _grid->rankOffsets()[_grid->commRank()] ) *
+        _size;
+    _solver = std::make_unique<linear::HypreSolver>(
+        _comm, first, static_cast<long long>( mesh.numGlobalBlocks() ) * _size,
+        neighbor, transitions, remote_cells, _residual );
 }
 
 //---------------------------------------------------------------------------//
@@ -184,7 +186,6 @@ void PressureProjection::projectFaces( MixtureState& state, Cells<1>& pressure,
     const auto h = _h;
     const auto stencil = _stencil;
     const auto rhs = _rhs;
-    const auto diagonal = _diagonal;
     const auto v = faceViews( velocity );
     const auto n = _n;
     // Each leaf gathers all six incident fluxes. The same predictor and
@@ -195,7 +196,7 @@ void PressureProjection::projectFaces( MixtureState& state, Cells<1>& pressure,
             const auto s = block.cellIndex( i );
             const int b = i / block.size;
             const Scalar area = h( i ) * h( i );
-            Scalar divergence = 0, diag = 0;
+            Scalar divergence = 0;
             for ( int d = 0; d < 3; ++d )
             {
                 Scalar correction = 0;
@@ -217,7 +218,6 @@ void PressureProjection::projectFaces( MixtureState& state, Cells<1>& pressure,
                         {
                             weight = 2 * h( i ) /
                                      ( phase.rho( i ) + phase.rho( j ) );
-                            diag += weight;
                         }
                     }
                     else if ( other < 0 )
@@ -239,7 +239,6 @@ void PressureProjection::projectFaces( MixtureState& state, Cells<1>& pressure,
                                 ( h( a ) * phase.rho( a ) +
                                   h( face.b[0] ) * face.mean( phase.rho ) );
                             weight = i == a ? g : -0.25 * g;
-                            diag += i == a ? g : 0.0625 * g;
                         }
                     }
                     if ( Correct )
@@ -271,7 +270,6 @@ void PressureProjection::projectFaces( MixtureState& state, Cells<1>& pressure,
             else
             {
                 rhs( i ) = -divergence;
-                diagonal( i ) = diag;
             }
         } );
 }
@@ -279,7 +277,8 @@ void PressureProjection::projectFaces( MixtureState& state, Cells<1>& pressure,
 //---------------------------------------------------------------------------//
 void PressureProjection::connectBlocks( Neighbors::host_mirror_type& neighbor,
                                         std::vector<Scalar>& widths,
-                                        std::vector<CoarseFace>& transitions )
+                                        std::vector<CoarseFace>& transitions,
+                                        std::vector<long long>& remote_cells )
 {
     using Kind = Cabana::Grid::AdaptiveNeighborKind;
     const auto& grid = *_grid;
@@ -293,8 +292,11 @@ void PressureProjection::connectBlocks( Neighbors::host_mirror_type& neighbor,
         auto [it, added] =
             remote.try_emplace( key, static_cast<int>( widths.size() ) );
         if ( added )
+        {
+            remote_cells.push_back( key );
             widths.push_back(
                 grid.cellSize( grid.globalLeaf( gid ).level, 0 ) );
+        }
         return it->second;
     };
 
@@ -416,35 +418,6 @@ Scalar PressureProjection::sum( Scalar local ) const
 }
 
 //---------------------------------------------------------------------------//
-Scalar PressureProjection::gaussSeidel() const
-{
-    const auto& n = _stencil.neighbor;
-    const auto& w = _stencil.weight;
-    Kokkos::deep_copy( _z, _residual );
-    for ( int i = 0; i < _owned; ++i )
-        for ( int f = 1; f < 6; f += 2 )
-        {
-            const int j = n( i, f ) - 1;
-            if ( j > i && j / _size == i / _size )
-                _z( j ) += w( i, f ) * ( _z( i ) / _diagonal( i ) );
-        }
-    for ( int i = 0; i < _owned; ++i )
-        _z( i ) /= _diagonal( i );
-    Scalar dot = 0;
-    for ( int i = _owned; i-- > 0; )
-    {
-        for ( int f = 5; f > 0; f -= 2 )
-        {
-            const int j = n( i, f ) - 1;
-            if ( j > i && j / _size == i / _size )
-                _z( i ) += w( i, f ) * _z( j ) / _diagonal( i );
-        }
-        dot += _residual( i ) * _z( i );
-    }
-    return sum( dot );
-}
-
-//---------------------------------------------------------------------------//
 void PressureProjection::globalMaximum( Defect& defect ) const
 {
     if ( _grid->commSize() != 1 )
@@ -490,78 +463,26 @@ int PressureProjection::solve( Scalar dt, Scalar tolerance, int max_iterations )
     auto error = residual( dt );
     if ( error.maximum <= tolerance )
         return 0;
-#ifdef KOKKOS_ENABLE_CUDA
-    _cycle->hierarchy.update( Kokkos::Cuda(), _diagonal, _stencil.weight );
-    int it = 0;
-    while ( it < max_iterations && std::isfinite( error.maximum ) )
+    int iterations = 0;
+    if ( max_iterations > 0 && std::isfinite( error.maximum ) )
     {
-        it += _cycle->advance( *this, dt, tolerance, max_iterations - it );
-        // Recompute the true residual before accepting the projected
-        // field. If roundoff has accumulated, restart PCG at this impulse.
+        // A bound on the integrated residual's two-norm implies the
+        // requested divergence bound even on the smallest leaf.
+        iterations = _solver->solve( _stencil, tolerance * _min_volume / dt,
+                                     max_iterations );
+        const auto impulse = _impulse;
+        const auto correction = _solver->correction();
+        Kokkos::parallel_for(
+            "pressure_correction", _owned,
+            KOKKOS_LAMBDA( int i ) { impulse( i ) += correction( i ); } );
         error = residual( dt );
         if ( error.maximum <= tolerance )
-            return it;
+            return iterations;
     }
-#else
-    const auto x = _impulse;
-    const auto r = _residual;
-    const auto z = _z;
-    const auto h = _h;
-    const auto stencil = _stencil;
-    const auto direction = _direction;
-    const auto ap = _ap;
-    const auto energy = _energy;
-    Scalar prev = 0;
-    for ( int it = 1; it <= max_iterations; ++it )
-    {
-        const Scalar rz = gaussSeidel();
-        const Scalar beta = prev > 0 ? rz / prev : 0;
-        Kokkos::parallel_for(
-            "vof_pressure_direction", _owned, KOKKOS_LAMBDA( int i ) {
-                const Scalar preconditioned = z( i );
-                direction( i ) = beta == 0
-                                     ? preconditioned
-                                     : preconditioned + beta * direction( i );
-            } );
-        exchange( direction );
-        Kokkos::parallel_reduce(
-            "vof_pressure_energy", _owned,
-            KOKKOS_LAMBDA( int i, Scalar& dot ) {
-                ap( i ) = stencil.apply( i, direction );
-                dot += direction( i ) * ap( i );
-            },
-            energy );
-        energy() = sum( energy() );
-        Kokkos::parallel_reduce(
-            "vof_pressure_update", _owned,
-            KOKKOS_LAMBDA( int i, Defect& defect ) {
-                const Scalar denom = energy();
-                const Scalar alpha =
-                    denom > 0 && Kokkos::isfinite( denom )
-                        ? rz / denom
-                        : std::numeric_limits<Scalar>::infinity();
-                x( i ) += alpha * direction( i );
-                r( i ) -= alpha * ap( i );
-                defect.add( r( i ), h( i ), dt );
-            },
-            error );
-        globalMaximum( error );
-        if ( !std::isfinite( error.maximum ) )
-            break;
-        prev = rz;
-        if ( error.maximum <= tolerance )
-        {
-            // Recurrence residuals can drift at a large density ratio.
-            error = residual( dt );
-            if ( error.maximum <= tolerance )
-                return it;
-            prev = 0;
-        }
-    }
-#endif
-    throw std::runtime_error(
-        "VOF projection failed to converge, max |dt div u| / tolerance = " +
-        std::to_string( error.maximum / tolerance ) );
+    throw std::runtime_error( "HYPRE projection failed after " +
+                              std::to_string( iterations ) +
+                              " PCG iterations, max |dt div u| / tolerance = " +
+                              std::to_string( error.maximum / tolerance ) );
 }
 
 } // namespace vof

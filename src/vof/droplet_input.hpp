@@ -10,6 +10,7 @@
 #include <array>
 #include <cmath>
 #include <initializer_list>
+#include <iostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -95,7 +96,9 @@ inline DropletInput readDropletInput( const YAML::Node& root )
     checkKeys( time, "time",
                { "end", "max_dt", "max_steps", "cfl", "segment_steps",
                  "segment_time", "segment_wall_time" } );
-    checkKeys( projection, "projection", { "tolerance", "max_iterations" } );
+    checkKeys(
+        projection, "projection",
+        { "tolerance", "max_iterations", "solver", "preconditioner", "mlmg" } );
     checkKeys( output, "output",
                { "directory", "plot_interval", "format", "merge_blocks",
                  "asynchronous", "fragments", "fragment_interval",
@@ -200,6 +203,22 @@ inline DropletInput readDropletInput( const YAML::Node& root )
     cfg.cfl = time["cfl"].as<Scalar>( 0.4 );
     cfg.tolerance = projection["tolerance"].as<Scalar>( 1.e-11 );
     cfg.iterations = projection["max_iterations"].as<int>( 1000 );
+    const auto solver = projection["solver"].as<std::string>( "hypre_pcg" );
+    if ( solver != "pcg" && solver != "hypre_pcg" )
+        throw std::invalid_argument(
+            "projection.solver must be hypre_pcg or pcg" );
+    if ( projection["mlmg"] )
+        throw std::invalid_argument(
+            "Remove projection.mlmg settings. HYPRE BoomerAMG replaces the "
+            "geometric V-cycle." );
+    const auto preconditioner =
+        projection["preconditioner"].as<std::string>( "boomeramg" );
+    if ( preconditioner == "mlmg" )
+        std::clog << "projection.preconditioner: mlmg is deprecated. "
+                     "Using HYPRE BoomerAMG. Set preconditioner: boomeramg.\n";
+    else if ( preconditioner != "default" && preconditioner != "boomeramg" )
+        throw std::invalid_argument(
+            "projection.preconditioner must be boomeramg or default" );
     cfg.output.output_dir = output["directory"].as<std::string>();
     cfg.output.plot_interval = output["plot_interval"].as<int>( 0 );
     const auto format = output["format"].as<std::string>( "silo" );

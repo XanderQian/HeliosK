@@ -11,10 +11,15 @@
 #include <memory>
 #include <vector>
 
+#include "linear_solver/elliptic_operator.hpp"
 #include "vof/mixture_fields.hpp"
 
 namespace heliosk
 {
+namespace linear
+{
+class HypreSolver;
+} // namespace linear
 namespace vof
 {
 
@@ -56,70 +61,15 @@ class PressureProjection
 {
   public:
     // CUDA extended lambdas require publicly accessible captured types.
-    using Values = Kokkos::View<Scalar*>;
+    using Values = linear::Values;
     using Index = std::array<int, 3>;
-    using Neighbors = Kokkos::View<int* [6]>;
-    using Weights = Kokkos::View<Scalar* [6]>;
+    using Neighbors = linear::Neighbors;
+    using Weights = linear::Weights;
+    using CoarseFace = linear::CoarseFace;
+    using Stencil = linear::EllipticOperator;
     static constexpr bool host =
         Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace,
                                    Kokkos::HostSpace>::accessible;
-
-    struct CoarseFace
-    {
-        int a, b[4];
-
-        KOKKOS_INLINE_FUNCTION Scalar mean( const Values& x ) const
-        {
-            return 0.25 * ( x( b[0] ) + x( b[1] ) + x( b[2] ) + x( b[3] ) );
-        }
-    };
-
-    //! Positive indices identify a same-level neighbour (one-based), zero
-    //! an impermeable wall, negative indices a shared coarse-fine face.
-    struct Stencil
-    {
-        Neighbors neighbor;
-        Weights weight;
-        Kokkos::View<CoarseFace*> transition;
-
-        // On cubic power-of-two blocks only the six boundary planes
-        // need explicit neighbour indices. Interior strides are implicit.
-        int axis_bits = 0;
-
-        KOKKOS_INLINE_FUNCTION int adjacent( int i, int f ) const
-        {
-            if ( !axis_bits )
-                return neighbor( i, f );
-            const int shift = ( 2 - f / 2 ) * axis_bits;
-            const int stride = 1 << shift;
-            const int edge = ( 1 << axis_bits ) - 1;
-            const int coord = ( i >> shift ) & edge;
-            if ( coord != ( ( f & 1 ) ? edge : 0 ) )
-                return i + 1 + ( ( f & 1 ) ? stride : -stride );
-            // Remove the normal coordinate from the packed cell index.
-            const int slot = ( ( i >> ( shift + axis_bits ) ) << shift ) |
-                             ( i & ( stride - 1 ) );
-            return neighbor( slot, f );
-        }
-
-        //! One row of B^T W B. A fine row receives -1/4 of the coarse flux.
-        KOKKOS_INLINE_FUNCTION Scalar apply( int i, const Values& x ) const
-        {
-            Scalar sum = 0;
-            for ( int f = 0; f < 6; ++f )
-            {
-                const int other = adjacent( i, f );
-                if ( other > 0 )
-                    sum += weight( i, f ) * ( x( i ) - x( other - 1 ) );
-                else if ( other < 0 )
-                {
-                    const auto& face = transition( -other - 1 );
-                    sum += weight( i, f ) * ( x( face.a ) - face.mean( x ) );
-                }
-            }
-            return sum;
-        }
-    };
 
     struct Block
     {
@@ -177,14 +127,12 @@ class PressureProjection
     //! Assemble shared faces from Cabana's replicated block topology only.
     void connectBlocks( Neighbors::host_mirror_type& neighbor,
                         std::vector<Scalar>& widths,
-                        std::vector<CoarseFace>& transitions );
+                        std::vector<CoarseFace>& transitions,
+                        std::vector<long long>& remote_cells );
 
     void exchange( const Values& x );
 
     Scalar sum( Scalar local ) const;
-
-    //! Preserve the symmetric block Gauss-Seidel preconditioner on the CPU.
-    Scalar gaussSeidel() const;
 
   public:
     //! Maximum dimensionless divergence of the projected face field.
@@ -217,20 +165,16 @@ class PressureProjection
     int solve( Scalar dt, Scalar tolerance, int max_iterations );
 
   private:
-#ifdef KOKKOS_ENABLE_CUDA
-    friend class PressureCycle;
-    std::unique_ptr<class PressureCycle> _cycle;
-#endif
     std::shared_ptr<Mesh::GlobalGrid> _grid;
     MPI_Comm _comm;
     Index _n;
     int _size, _owned;
     Block _block;
-    Scalar _volume = 0;
+    Scalar _volume = 0, _min_volume = std::numeric_limits<Scalar>::max();
     Stencil _stencil;
     Mixture _mixture;
-    Values _h, _impulse, _rhs, _diagonal, _residual, _direction, _ap, _z;
-    Kokkos::View<Scalar> _energy{ "pressure_energy" };
+    Values _h, _impulse, _rhs, _residual;
+    std::unique_ptr<linear::HypreSolver> _solver;
     std::vector<int> _imports, _exports, _begin_import, _begin_export, _ghost,
         _source;
     std::vector<Scalar> _outgoing, _incoming;
