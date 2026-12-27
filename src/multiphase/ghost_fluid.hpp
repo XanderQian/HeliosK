@@ -46,10 +46,8 @@ waveCurve( Scalar pressure, const Scalar* p,
     const Scalar shifted = initial_pressure + material.pressure_offset;
     if ( pressure > initial_pressure )
     {
-        const Scalar denominator =
-            pressure + ( ( gamma - 1.0 ) * initial_pressure +
-                         2.0 * gamma * material.pressure_offset ) /
-                           ( gamma + 1.0 );
+        const Scalar denominator = ( pressure + material.pressure_offset ) +
+                                   ( gamma - 1.0 ) / ( gamma + 1.0 ) * shifted;
         const Scalar factor =
             Kokkos::sqrt( 2.0 / ( ( gamma + 1.0 ) * rho * denominator ) );
         derivative = factor * ( 1.0 - 0.5 * ( pressure - initial_pressure ) /
@@ -71,6 +69,11 @@ solveInterface( const Scalar* liquid, const Scalar* gas,
                 const Kokkos::Array<Scalar, 2>& normal, Scalar pressure_jump,
                 const M::Params& params )
 {
+    if ( !( liquid[0] > hydro::density_min && gas[0] > hydro::density_min ) ||
+         !M::EOSType::admissiblePressures( liquid[3], gas[3], params,
+                                           hydro::pressure_min ) ||
+         !Kokkos::isfinite( pressure_jump ) )
+        return {};
     const Scalar ul = liquid[1] * normal[0] + liquid[2] * normal[1];
     const Scalar ug = gas[1] * normal[0] + gas[2] * normal[1];
     const Scalar zl =
@@ -78,7 +81,22 @@ solveInterface( const Scalar* liquid, const Scalar* gas,
                       ( liquid[3] + params.liquid.pressure_offset ) );
     const Scalar zg = Kokkos::sqrt( params.gas.gamma * gas[0] *
                                     ( gas[3] + params.gas.pressure_offset ) );
-    Scalar low = Kokkos::fmax( 1.0e-12, 1.0e-12 - pressure_jump );
+    // Solve for p_g*. Both p_g* and p_l* = p_g* + jump must lie
+    // strictly above their own acoustic limits. When p_inf is large,
+    // subtracting it can erase the pressure floor in floating point.
+    constexpr Scalar infinity = Kokkos::infinity_v<Scalar>;
+    Scalar liquid_low = hydro::pressure_min - params.liquid.pressure_offset;
+    if ( liquid_low + params.liquid.pressure_offset <= hydro::pressure_min )
+        liquid_low = Kokkos::nextafter( liquid_low, infinity );
+    Scalar low = Kokkos::max( hydro::pressure_min - params.gas.pressure_offset,
+                              liquid_low - pressure_jump );
+    // Advance only if translating the jump or the gas bound rounded down.
+    if ( low + pressure_jump < liquid_low ||
+         low + params.gas.pressure_offset <= hydro::pressure_min )
+        low = Kokkos::nextafter( low, infinity );
+    if ( !M::EOSType::admissiblePressures( low + pressure_jump, low, params,
+                                           hydro::pressure_min ) )
+        return {};
     Scalar high = Kokkos::fmax( low + 1.0, Kokkos::fmax( liquid[3], gas[3] ) +
                                                Kokkos::abs( pressure_jump ) );
     Scalar dl, dg;
@@ -92,24 +110,26 @@ solveInterface( const Scalar* liquid, const Scalar* gas,
                  waveCurve( high, gas, params.gas, dg ) + ug - ul;
         if ( f_high >= 0.0 )
             break;
-        high = 2.0 * high + 1.0;
+        // Expand the bracket upwards even when both endpoints are negative.
+        high += high - low + 1.0;
     }
-    if ( f_low > 0.0 || f_high < 0.0 )
+    if ( !Kokkos::isfinite( f_low ) || !Kokkos::isfinite( f_high ) ||
+         f_low > 0.0 || f_high < 0.0 )
         return { 0.0, 0.0, 0.0, false };
     Scalar pressure = ( zg * liquid[3] + zl * gas[3] + zl * zg * ( ul - ug ) -
                         zg * pressure_jump ) /
                       ( zl + zg );
     pressure = Kokkos::fmax( low, Kokkos::fmin( high, pressure ) );
-    for ( int iteration = 0; iteration < 40; ++iteration )
+    Scalar fl, fg;
+    for ( int iteration = 0;; ++iteration )
     {
-        const Scalar fl =
-            waveCurve( pressure + pressure_jump, liquid, params.liquid, dl );
-        const Scalar fg = waveCurve( pressure, gas, params.gas, dg );
+        fl = waveCurve( pressure + pressure_jump, liquid, params.liquid, dl );
+        fg = waveCurve( pressure, gas, params.gas, dg );
         const Scalar f = fl + fg + ug - ul;
-        if ( Kokkos::abs( f ) <
-             1.0e-12 * ( 1.0 + Kokkos::abs( ul ) + Kokkos::abs( ug ) ) )
-            return { pressure + pressure_jump, pressure,
-                     0.5 * ( ul + ug + fg - fl ), true };
+        if ( iteration == 40 ||
+             Kokkos::abs( f ) <
+                 1.0e-12 * ( 1.0 + Kokkos::abs( ul ) + Kokkos::abs( ug ) ) )
+            break;
         if ( f > 0.0 )
             high = pressure;
         else
@@ -117,11 +137,12 @@ solveInterface( const Scalar* liquid, const Scalar* gas,
         const Scalar trial = pressure - f / ( dl + dg );
         pressure = trial > low && trial < high ? trial : 0.5 * ( low + high );
     }
-    const Scalar fl =
-        waveCurve( pressure + pressure_jump, liquid, params.liquid, dl );
-    const Scalar fg = waveCurve( pressure, gas, params.gas, dg );
-    return { pressure + pressure_jump, pressure, 0.5 * ( ul + ug + fg - fl ),
-             true };
+    const Scalar velocity = 0.5 * ( ul + ug + fg - fl );
+    return { pressure + pressure_jump, pressure, velocity,
+             Kokkos::isfinite( velocity ) &&
+                 M::EOSType::admissiblePressures( pressure + pressure_jump,
+                                                  pressure, params,
+                                                  hydro::pressure_min ) };
 }
 
 KOKKOS_INLINE_FUNCTION Scalar starDensity(
@@ -300,6 +321,8 @@ extendGhostPhase( const View& u, int b, int i, int j, Scalar phi, Scalar dx,
     extrapolated[3] = pressure;
     Scalar q[4];
     Phase::primToCons( extrapolated, q, material );
+    if ( !hydro::isAdmissibleState<Phase>( q, material ) )
+        return false;
     for ( int c = 0; c < 4; ++c )
         u( b, i, j, inactive * 4 + c ) = q[c];
     return true;
@@ -325,9 +348,9 @@ struct PhaseExtension
     int* phase_error;
     Kokkos::View<const int*, typename Field::FieldMemory> radial;
 
-    KOKKOS_INLINE_FUNCTION void operator()( int b, int i, int j,
-                                            int& bad ) const
+    KOKKOS_INLINE_FUNCTION void operator()( int b, int i, int j ) const
     {
+        int bad = 0;
         const Scalar dx = spacing( b, 0 ), dy = spacing( b, 1 );
         const Scalar phi = u( b, i, j, M::ConservedIndex::phi );
         const Scalar gx = ( u( b, i + 1, j, M::ConservedIndex::phi ) -
@@ -355,23 +378,17 @@ struct PhaseExtension
             if ( !hydro::isAdmissibleState<M>( q, params ) )
                 bad |= invalid_material;
         }
-    }
-
-    //! During replay only failing cells publish error bits on the device.
-    KOKKOS_INLINE_FUNCTION void operator()( int b, int i, int j ) const
-    {
-        int bad = 0;
-        ( *this )( b, i, j, bad );
         if ( bad )
             Kokkos::atomic_fetch_or( phase_error, bad );
     }
 };
 
-//! Ordinary execution reduces the same bits for the MPI exchange.
+//! Use the same arithmetic for ordinary and captured ghost extensions.
+//! Only failing cells publish bits to the caller's zeroed error flag.
 template <class Reconstruction, class Field, class Mesh>
-int extendPhaseStates( Field& state, const Mesh& mesh, const M::Params& params,
-                       const typename Field::ExecutionSpace& exec = {},
-                       int* phase_error = nullptr )
+void extendPhaseStates( Field& state, const Mesh& mesh, const M::Params& params,
+                        const typename Field::ExecutionSpace& exec,
+                        int* phase_error )
 {
     const auto u = state.view();
     const auto spacing =
@@ -390,15 +407,7 @@ int extendPhaseStates( Field& state, const Mesh& mesh, const M::Params& params,
                         { mesh.numLocalBlocks(), ni - margin, nj - margin } );
     const PhaseExtension<Field> extend{
         u, spacing, params, ng, width, phase_error, mesh.radialIndices() };
-    if ( phase_error )
-    {
-        Kokkos::parallel_for( "sharp_ghost_states", cells, extend );
-        return 0;
-    }
-    int invalid = 0;
-    Kokkos::parallel_reduce( "sharp_ghost_states", cells, extend,
-                             Kokkos::BOr<int>( invalid ) );
-    return invalid;
+    Kokkos::parallel_for( "sharp_ghost_states", cells, extend );
 }
 
 //! Reconstruct each material on its own Euler stencil, including the

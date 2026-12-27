@@ -118,6 +118,69 @@ TEST_CASE( "A failed Euler trial suppresses the remaining graph stages",
     }
 }
 
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+TEST_CASE( "SSPRK3 and CUDA replay propagate a negative liquid pressure pulse",
+           "[solver][sharp_interface][cuda_graph][positivity]" )
+{
+    using namespace heliosk;
+    int ranks = 0;
+    MPI_Comm_size( MPI_COMM_WORLD, &ranks );
+    if ( ranks != 1 )
+        SKIP( "Conditional SSPRK3 replay is single-rank" );
+
+    io::SimulationInput input;
+    input.case_name = "two_phase_droplet";
+    input.two_phase.radius = 4;
+    input.num_cells.fill( 16 );
+    input.amr.block_cells.fill( 16 );
+    input.boundaries.types.fill( boundary::Condition::ZeroGradient );
+    input.eos_params.liquid.gamma = 4.4;
+    input.eos_params.liquid.pressure_offset = 6;
+    Scalar reference = 0;
+    for ( bool replay : { false, true } )
+    {
+        CAPTURE( replay );
+        input.amr.cuda_graph = replay;
+        solver::CompressibleFlow flow( MPI_COMM_WORLD, input );
+        // The liquid fills the domain at rest. Change only its energy so
+        // the inactive gas retains the positive ambient pressure.
+        const auto energy = Kokkos::subview(
+            flow.state().view(), Kokkos::ALL, Kokkos::ALL, Kokkos::ALL,
+            static_cast<int>( ModelType::ConservedIndex::E ) );
+        const int center = flow.mesh().haloWidth() + input.num_cells[0] / 2;
+        const auto& liquid = flow.params().liquid;
+        const Scalar rho = input.two_phase.liquid_density;
+        using Gas = model::eos::StiffenedGas;
+        Kokkos::deep_copy( energy, Gas::internalEnergy( rho, -1, liquid ) );
+        Kokkos::deep_copy( Kokkos::subview( energy, 0, center, center ),
+                           Gas::internalEnergy( rho, -1.25, liquid ) );
+
+        // Warm up the ordinary step, capture, then replay a clipped step.
+        constexpr Scalar cfl = 0.15;
+        const Scalar stop = 2.5 * flow.computeDt( cfl );
+        flow.evolve( stop, cfl, {}, 3 );
+        REQUIRE( flow.stepCount() == 3 );
+        REQUIRE( flow.time() == stop );
+
+        const auto u = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace{}, flow.state().view() );
+        Scalar q[ModelType::ncons()], p[ModelType::nprim()];
+        for ( int c = 0; c < ModelType::ncons(); ++c )
+            q[c] = u( 0, center, center, c );
+        ModelType::consToPrim( q, p, flow.params() );
+        using P = ModelType::PrimitiveIndex;
+        CHECK( p[P::gas + P::p] == Catch::Approx( input.two_phase.pressure ) );
+        CHECK( p[P::p] > -1.25 );
+        CHECK( p[P::p] < 0 );
+        CHECK( p[P::p] + liquid.pressure_offset > 0 );
+        if ( replay )
+            CHECK( p[P::p] == Catch::Approx( reference ).epsilon( 1.e-12 ) );
+        else
+            reference = p[P::p];
+    }
+}
+#endif // end HELIOSK_MODEL_SHARP_INTERFACE
+
 #if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
     defined( HELIOSK_MODEL_SHARP_INTERFACE )
 #if HELIOSK_DIM == 2

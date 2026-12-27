@@ -161,6 +161,9 @@ class CompressibleFlow
     ConservedField _rhs;
     ConservedField _tentative_state;
     FaceFluxes _face_flux;
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+    Kokkos::View<int, MemorySpace> _phase_error{ "sharp_phase_error" };
+#endif
     Scalar _cfl = 0.4;
     Scalar _max_time = 0.0;
     int _max_steps = 1000000;

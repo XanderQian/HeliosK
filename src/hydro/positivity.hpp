@@ -7,6 +7,7 @@
 
 #include "hydro/acoustics/adiabatic.hpp"
 #include "math/precision.hpp"
+#include "model/eos/stiffened_gas.hpp"
 #include <Kokkos_Core.hpp>
 #include <stdexcept>
 
@@ -65,11 +66,22 @@ stateError( const Scalar* u, const typename M::Params& params ) noexcept
                                               pressure_min ) )
             return StateError::Pressure;
     }
+    else if constexpr ( model::SharpInterface<M> )
+    {
+        using P = typename M::PrimitiveIndex;
+        if ( !M::EOSType::admissiblePressures(
+                 p[P::liquid + P::p], p[P::gas + P::p], params, pressure_min ) )
+            return StateError::Pressure;
+    }
+    else if constexpr ( std::same_as<typename M::Params,
+                                     model::StiffenedMaterial> )
+    {
+        if ( !M::EOSType::admissiblePressure( p[M::PrimitiveIndex::p], params,
+                                              pressure_min ) )
+            return StateError::Pressure;
+    }
     else if ( p[M::PrimitiveIndex::p] <= pressure_min )
         return StateError::Pressure;
-    if constexpr ( requires { M::validPhaseStates( p ); } )
-        if ( !M::validPhaseStates( p ) )
-            return StateError::Phase;
     return StateError::None;
 }
 
@@ -89,6 +101,11 @@ KOKKOS_INLINE_FUNCTION Scalar limitFaceState( const Scalar* center,
                                               const typename M::Params& params )
 {
     using P = typename M::PrimitiveIndex;
+    constexpr bool stiffened =
+        std::same_as<typename M::Params, model::StiffenedMaterial>;
+    Scalar pressure_offset = 0;
+    if constexpr ( stiffened )
+        pressure_offset = params.pressure_offset;
     Scalar theta = 1;
     for ( int c = 0; c < M::nprim(); ++c )
     {
@@ -127,11 +144,15 @@ KOKKOS_INLINE_FUNCTION Scalar limitFaceState( const Scalar* center,
         {
             const Scalar bound =
                 c == M::PrimitiveIndex::rho ? density_min : pressure_min;
-            if ( face[c] <= bound )
-                theta = Kokkos::min( theta, center[c] > bound
-                                                ? ( center[c] - bound ) /
-                                                      ( center[c] - face[c] )
-                                                : Scalar( 0 ) );
+            // Shift only for the pressure test. A constant p_inf cancels
+            // in the slope and the face keeps its physical pressure.
+            const Scalar offset = c == P::p ? pressure_offset : 0;
+            if ( face[c] + offset <= bound )
+                theta =
+                    Kokkos::min( theta, center[c] + offset > bound
+                                            ? ( center[c] + offset - bound ) /
+                                                  ( center[c] - face[c] )
+                                            : Scalar( 0 ) );
         }
     }
     if constexpr ( model::ConservativeLevelSet<M> )
@@ -166,11 +187,23 @@ KOKKOS_INLINE_FUNCTION Scalar limitFaceState( const Scalar* center,
                 theta = 0;
         }
     }
-    else if ( theta == 1 && face[P::rho] > density_min &&
-              face[P::p] > pressure_min )
-        return theta;
     else
+    {
+        if ( theta == 1 && face[P::rho] > density_min &&
+             face[P::p] + pressure_offset > pressure_min &&
+             Kokkos::isfinite( face[P::p] + pressure_offset ) )
+            return theta;
         theta *= 1.0 - 1.0e-6;
+        if constexpr ( stiffened )
+        {
+            // Rounding can put a contracted trace exactly on -p_inf.
+            const Scalar pressure =
+                ( 1 - theta ) * center[P::p] + theta * face[P::p];
+            if ( !M::EOSType::admissiblePressure( pressure, params,
+                                                  pressure_min ) )
+                theta = 0;
+        }
+    }
     for ( int c = 0; c < M::nprim(); ++c )
         face[c] = theta == 0 ? center[c]
                              : ( 1 - theta ) * center[c] + theta * face[c];

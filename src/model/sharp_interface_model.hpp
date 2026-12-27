@@ -35,6 +35,16 @@ struct SharpInterfaceEOS
         Scalar reinitialization_cfl = 0.3;
     };
 
+    //! Each phase has its own acoustic pressure, even on the ghost side.
+    KOKKOS_INLINE_FUNCTION static bool
+    admissiblePressures( Scalar liquid, Scalar gas, const Params& p,
+                         Scalar minimum ) noexcept
+    {
+        return eos::StiffenedGas::admissiblePressure( liquid, p.liquid,
+                                                      minimum ) &&
+               eos::StiffenedGas::admissiblePressure( gas, p.gas, minimum );
+    }
+
     static bool valid( const Params& p )
     {
         return Dim == 2 && eos::StiffenedGas::valid( p.liquid ) &&
@@ -175,17 +185,6 @@ class SharpInterfaceModel
                Kokkos::isfinite( u[ConservedIndex::alpha] ) &&
                u[ConservedIndex::alpha] >= -1.0e-12 &&
                u[ConservedIndex::alpha] <= 1.0 + 1.0e-12;
-    }
-    //! Both phase extensions must remain thermodynamically admissible during
-    //! AMR interpolation, including the phase not selected at the cell center.
-    KOKKOS_INLINE_FUNCTION static bool validPhaseStates( const Scalar* p )
-    {
-        for ( int offset : { PrimitiveIndex::liquid, PrimitiveIndex::gas } )
-            if ( !Kokkos::isfinite( p[offset] ) || p[offset] <= 1.0e-13 ||
-                 !Kokkos::isfinite( p[offset + Dim + 1] ) ||
-                 p[offset + Dim + 1] <= 1.0e-13 )
-                return false;
-        return true;
     }
     static std::vector<std::string> primitiveVarNames()
     {

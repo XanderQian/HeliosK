@@ -364,7 +364,13 @@ void CompressibleFlow::validateState( const ConservedField& state,
             Scalar p[ModelType::nprim()];
             ModelType::consToPrim( host.data(), p, params );
             out << " pressure=" << p[ModelType::PrimitiveIndex::p];
-#ifdef HELIOSK_MODEL_TWO_PHASE
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+            using P = ModelType::PrimitiveIndex;
+            out << " liquid_shifted_pressure="
+                << p[P::liquid + P::p] + params.liquid.pressure_offset
+                << " gas_shifted_pressure="
+                << p[P::gas + P::p] + params.gas.pressure_offset;
+#elif defined( HELIOSK_MODEL_TWO_PHASE )
             if ( !params.compressible_volume_fraction )
                 out << " shifted_pressure="
                     << p[ModelType::PrimitiveIndex::p] +
@@ -408,8 +414,12 @@ void CompressibleFlow::prepareGhosts(
 {
     exchangeGhosts( u, interior, exec );
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
-    const int bad = multiphase::sharp::extendPhaseStates<ReconstructorType>(
-        u, _mesh, _params, exec );
+    Kokkos::deep_copy( exec, _phase_error, 0 );
+    multiphase::sharp::extendPhaseStates<ReconstructorType>(
+        u, _mesh, _params, exec, _phase_error.data() );
+    int bad = 0;
+    Kokkos::deep_copy( exec, bad, _phase_error );
+    exec.fence( "sharp phase admissibility before MPI" );
     int global_bad = bad;
     if ( _mesh.globalGrid()->commSize() > 1 )
         MPI_Allreduce( &bad, &global_bad, 1, MPI_INT, MPI_BOR,
