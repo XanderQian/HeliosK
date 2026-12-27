@@ -364,7 +364,13 @@ void CompressibleFlow::validateState( const ConservedField& state,
             Scalar p[ModelType::nprim()];
             ModelType::consToPrim( host.data(), p, params );
             out << " pressure=" << p[ModelType::PrimitiveIndex::p];
-#ifdef HELIOSK_MODEL_TWO_PHASE
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+            using P = ModelType::PrimitiveIndex;
+            out << " liquid_shifted_pressure="
+                << p[P::liquid + P::p] + params.liquid.pressure_offset
+                << " gas_shifted_pressure="
+                << p[P::gas + P::p] + params.gas.pressure_offset;
+#elif defined( HELIOSK_MODEL_TWO_PHASE )
             if ( !params.compressible_volume_fraction )
                 out << " shifted_pressure="
                     << p[ModelType::PrimitiveIndex::p] +

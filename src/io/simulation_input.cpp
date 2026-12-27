@@ -473,11 +473,23 @@ SimulationInput parseNode( const YAML::Node& root )
     cfg.two_phase.gas_density = drop["gas_density"].as<Scalar>();
     cfg.two_phase.pressure = drop["pressure"].as<Scalar>();
     for ( Scalar value : { cfg.two_phase.radius, cfg.two_phase.liquid_density,
-                           cfg.two_phase.gas_density, cfg.two_phase.pressure } )
+                           cfg.two_phase.gas_density } )
         if ( !std::isfinite( value ) || value <= 0.0 )
             throw std::runtime_error(
                 "multiphase droplet scalars must be finite and positive" );
-#ifdef HELIOSK_MODEL_TWO_PHASE
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+    const Scalar jump = ( cfg.axisymmetric ? 2 : 1 ) *
+                        cfg.eos_params.surface_tension / cfg.two_phase.radius;
+    if ( !EOSType::admissiblePressures( cfg.two_phase.pressure + jump,
+                                        cfg.two_phase.pressure, cfg.eos_params,
+                                        hydro::pressure_min ) )
+        throw std::runtime_error(
+            "sharp_interface requires positive p + p_inf in each phase" );
+#else
+    if ( !std::isfinite( cfg.two_phase.pressure ) ||
+         cfg.two_phase.pressure <= 0 )
+        throw std::runtime_error(
+            "multiphase droplet scalars must be finite and positive" );
     if ( cfg.eos_params.interface_width >= cfg.two_phase.radius )
         throw std::runtime_error(
             "multiphase.interface_width must be smaller than droplet radius" );

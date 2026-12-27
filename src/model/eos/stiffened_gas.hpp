@@ -61,15 +61,26 @@ struct StiffenedGas
                  ( m.atomic_number >= 1 && m.atomic_number <= 118 ) );
     }
 
+    //! Strictly positive acoustic pressure permits liquid tension.
+    KOKKOS_INLINE_FUNCTION static bool
+    admissiblePressure( Scalar p, const Params& m, Scalar minimum ) noexcept
+    {
+        const Scalar shifted = p + m.pressure_offset;
+        return Kokkos::isfinite( shifted ) && shifted > minimum;
+    }
+
+    //! Keep rho e = p_inf exactly at the zero-sound-speed boundary.
     KOKKOS_INLINE_FUNCTION static Scalar
     internalEnergy( Scalar, Scalar p, const Params& m ) noexcept
     {
-        return ( p + m.gamma * m.pressure_offset ) / ( m.gamma - 1.0 );
+        return m.pressure_offset +
+               ( p + m.pressure_offset ) / ( m.gamma - 1.0 );
     }
     KOKKOS_INLINE_FUNCTION static Scalar pressure( Scalar, Scalar rhoe,
                                                    const Params& m ) noexcept
     {
-        return ( m.gamma - 1.0 ) * rhoe - m.gamma * m.pressure_offset;
+        return ( m.gamma - 1.0 ) * ( rhoe - m.pressure_offset ) -
+               m.pressure_offset;
     }
     KOKKOS_INLINE_FUNCTION static Scalar
     soundSpeedSquared( Scalar rho, Scalar p, const Params& m ) noexcept

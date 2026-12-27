@@ -2,8 +2,10 @@
 /*! \file test_sharp_reconstruction.cpp
     \brief Hydro stencils and two-material ghost states across a block face.
 */
+#include "hydro/positivity.hpp"
 #include "multiphase/ghost_fluid.hpp"
 #include "solver/compressible_flow.hpp"
+#include <array>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -13,6 +15,79 @@ namespace heliosk
 {
 namespace test
 {
+//---------------------------------------------------------------------------//
+TEST_CASE( "Sharp face traces contract only at the material pressure bound",
+           "[sharp_interface][reconstruction][positivity]" )
+{
+    using Phase = model::SharpPhaseModel;
+    using P = Phase::PrimitiveIndex;
+    for ( const Scalar offset : { 8., 0. } )
+    {
+        CAPTURE( offset );
+        const Phase::Params material{ 2, offset };
+        const Scalar center[] = { 2, 0, 0, 1 - offset };
+        const std::array<Scalar, 4> trace{ 3, 0.25, -0.5, 0.25 - offset };
+        auto face = trace;
+        CHECK( hydro::limitFaceState<Phase>( center, face.data(), material ) ==
+               1 );
+        CHECK( face == trace );
+
+        face[P::p] = -1 - offset;
+        const Scalar theta =
+            hydro::limitFaceState<Phase>( center, face.data(), material );
+        CHECK( theta > 0.49 );
+        CHECK( theta < 0.5 );
+        CHECK( face[P::p] + offset > hydro::pressure_min );
+        CHECK( face[P::p] ==
+               Catch::Approx( 1 - offset - 2 * theta ).margin( 1.e-13 ) );
+        CHECK( face[P::rho] == Catch::Approx( 2 + theta ) );
+        CHECK( face[P::u] == Catch::Approx( 0.25 * theta ) );
+        CHECK( face[P::u + 1] == Catch::Approx( -0.5 * theta ) );
+    }
+
+    // The contracted pressure can round back to the acoustic boundary.
+    const Phase::Params water{ 4.4, 6.0e8 };
+    const Scalar center[] = { 1, 0, 0, std::nextafter( -6.0e8, 0.0 ) };
+    Scalar face[] = { 1, 0, 0, -6.0e8 };
+    hydro::limitFaceState<Phase>( center, face, water );
+    CHECK( face[P::p] + water.pressure_offset > hydro::pressure_min );
+}
+
+//---------------------------------------------------------------------------//
+TEST_CASE( "Sharp flux limiting checks shifted pressure on both sides",
+           "[sharp_interface][flux][positivity]" )
+{
+    using Phase = model::SharpPhaseModel;
+    constexpr Scalar beta = 0.25;
+    const Scalar p[] = { 1, 0, 0, 1 };
+    for ( const Scalar offset : { 8., 0. } )
+    {
+        const Phase::Params material{ 2, offset };
+        Scalar u[4];
+        Phase::primToCons( p, u, material );
+        // With gamma = 2 these energy transfers drive the left pressure
+        // to -1 or the right pressure to -11 before limiting.
+        for ( const Scalar energy_flux : { 8., -48. } )
+        {
+            CAPTURE( offset, energy_flux );
+            Scalar flux[] = { 0, 1, 0, energy_flux }, velocity = 0;
+            const Scalar theta = hydro::limitFlux<Phase>( u, u, flux, velocity,
+                                                          0, beta, material );
+            const Scalar drop = beta * std::abs( energy_flux );
+            if ( drop < 1 + offset )
+                CHECK( theta == 1 );
+            else
+                CHECK(
+                    theta ==
+                    Catch::Approx( ( 1 + offset ) / drop ).epsilon( 1.e-8 ) );
+            const Scalar limited = flux[Phase::ConservedIndex::E];
+            CHECK( limited == Catch::Approx( theta * energy_flux ) );
+            CHECK( 1 + offset - beta * std::abs( limited ) >
+                   hydro::pressure_min );
+        }
+    }
+}
+
 //---------------------------------------------------------------------------//
 TEMPLATE_TEST_CASE(
     "Sharp phases reconstruct their own stencil up to a shared block face",

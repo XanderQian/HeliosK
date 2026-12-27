@@ -9,6 +9,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
+#include <cmath>
 #include <filesystem>
 #include <yaml-cpp/yaml.h>
 
@@ -147,6 +148,95 @@ TEST_CASE( "Two-material sharp Riemann solver preserves Laplace pressure and "
     CHECK( ul_star == Catch::Approx( ug_star ).margin( 1.0e-10 ) );
     CHECK( collision.liquid_pressure - collision.gas_pressure ==
            Catch::Approx( 500.0 ) );
+}
+
+TEST_CASE( "Sharp cells and AMR prolongation check each material on both sides",
+           "[sharp_interface][positivity][amr]" )
+{
+    using C = ModelType::ConservedIndex;
+    ModelType::Params params;
+    params.liquid = { 4.4, 6.0e8 };
+    const amr::AdmissibleProlongation<ModelType> admissible{ params };
+    // Liquid tension observed during the Mach 2 shock-drop interaction.
+    const Scalar liquid[4] = { 999.96153, 0, 0, -235.41374111175537 };
+    const Scalar gas[4] = { 1.225, 0, 0, 101325 };
+    for ( const Scalar phi : { -1.0, 1.0 } )
+    {
+        CAPTURE( phi );
+        Scalar q[ModelType::ncons()]{};
+        q[C::phi] = phi;
+        q[C::alpha] = phi > 0 ? 1 : 0;
+        model::SharpPhaseModel::primToCons( liquid, q + C::liquid,
+                                            params.liquid );
+        model::SharpPhaseModel::primToCons( gas, q + C::gas, params.gas );
+        CHECK( admissible( q ) );
+        const Scalar gas_energy = q[C::gas + C::E];
+        q[C::gas + C::E] = 0;
+        CHECK_FALSE( admissible( q ) );
+        q[C::gas + C::E] = gas_energy;
+        for ( const Scalar energy : { 6.0e8, 6.0e8 - 1.0 } )
+        {
+            q[C::liquid + C::E] = energy;
+            CHECK_FALSE( admissible( q ) );
+            CHECK( hydro::stateError<ModelType>( q, params ) ==
+                   hydro::StateError::Pressure );
+        }
+    }
+}
+
+TEST_CASE( "Sharp Riemann pressures can be negative on either side of a jump",
+           "[sharp_interface][riemann][positivity]" )
+{
+    ModelType::Params params;
+    params.liquid = { 2, 8 };
+    Scalar liquid[4] = { 1, 0, 0, -2 };
+    Scalar gas[4] = { 1, 0, 0, 1 };
+    const auto rest =
+        multiphase::sharp::solveInterface( liquid, gas, { 1, 0 }, -3, params );
+    REQUIRE( rest.valid );
+    CHECK( rest.liquid_pressure == Catch::Approx( -2.0 ) );
+    CHECK( rest.gas_pressure == Catch::Approx( 1.0 ) );
+    CHECK( rest.normal_velocity == Catch::Approx( 0.0 ).margin( 1.0e-12 ) );
+    gas[3] = 0;
+    CHECK_FALSE(
+        multiphase::sharp::solveInterface( liquid, gas, { 1, 0 }, -3, params )
+            .valid );
+
+    // Compression raises the star pressure above both negative initial values.
+    params.liquid = params.gas = { 1.4, 100 };
+    liquid[3] = gas[3] = -90;
+    liquid[1] = 1;
+    gas[1] = -1;
+    const auto shock =
+        multiphase::sharp::solveInterface( liquid, gas, { 1, 0 }, 0, params );
+    REQUIRE( shock.valid );
+    CHECK( shock.gas_pressure > -90 );
+    CHECK( shock.gas_pressure < 0 );
+    CHECK( shock.liquid_pressure == shock.gas_pressure );
+    Scalar derivative;
+    CHECK( multiphase::sharp::waveCurve( shock.liquid_pressure, liquid,
+                                         params.liquid, derivative ) ==
+           Catch::Approx( 1.0 ).margin( 1.0e-10 ) );
+    gas[3] = -100;
+    CHECK_FALSE(
+        multiphase::sharp::solveInterface( liquid, gas, { 1, 0 }, 0, params )
+            .valid );
+}
+
+TEST_CASE(
+    "Sharp equilibrium accepts the first pressure above zero sound speed",
+    "[sharp_interface][riemann][positivity]" )
+{
+    ModelType::Params params;
+    params.liquid = params.gas = { 2, 6.0e8 };
+    const Scalar pressure = std::nextafter( -6.0e8, 0.0 );
+    const Scalar phase[4] = { 1, 0, 0, pressure };
+    const auto rest =
+        multiphase::sharp::solveInterface( phase, phase, { 1, 0 }, 0, params );
+    REQUIRE( rest.valid );
+    CHECK( rest.liquid_pressure == pressure );
+    CHECK( rest.gas_pressure == pressure );
+    CHECK( rest.normal_velocity == 0 );
 }
 
 TEST_CASE( "Sharp ghost extension reports a bad inactive phase on every rank",
@@ -480,6 +570,18 @@ TEST_CASE(
         node["amr"]["block_cells"] = std::array<int, 2>{ 32, 32 };
     CHECK( parse().amr.effectiveMaxLevel() == 1 );
 
+    node["multiphase"]["droplet"]["pressure"] = -1.0;
+    CHECK_THROWS_WITH(
+        parse(), Catch::Matchers::ContainsSubstring( "positive p + p_inf" ) );
+    node["multiphase"]["gas"]["pressure_offset"] = 2.0;
+    node["multiphase"]["liquid"]["pressure_offset"] = 0.0;
+    CHECK( parse().two_phase.pressure ==
+           -1.0 ); // Positive liquid Laplace jump.
+    node["multiphase"]["surface_tension"] = 0.0;
+    CHECK_THROWS_WITH(
+        parse(), Catch::Matchers::ContainsSubstring( "positive p + p_inf" ) );
+    node = YAML::LoadFile( path.string() );
+
     node["multiphase"]["interface_width"] = 0.01;
     CHECK_THROWS( parse() );
     node["multiphase"].remove( "interface_width" );
@@ -552,6 +654,24 @@ TEST_CASE( "Stationary sharp contact retains pure densities during evolution",
     CHECK( after.area == Catch::Approx( before.area ).epsilon( 1.0e-12 ) );
     CHECK( after.liquid_mass ==
            Catch::Approx( before.liquid_mass ).epsilon( 1.0e-12 ) );
+}
+
+TEST_CASE( "Sharp AMR preserves a stationary contact under tension",
+           "[sharp_interface][mpi][amr][positivity]" )
+{
+    auto cfg = test::sharp::input( 64, 1 );
+    cfg.two_phase.pressure = -1;
+    cfg.eos_params.liquid = { 2, 8 };
+    cfg.eos_params.gas = { 2, 2 };
+    cfg.eos_params.surface_tension = 0;
+    cfg.amr.regrid_interval = 2;
+    solver::CompressibleFlow flow( MPI_COMM_WORLD, cfg );
+    const Scalar stop = 2.5 * flow.computeDt( 0.2 );
+    flow.evolve( stop, 0.2, {}, 4 );
+    const auto after = test::sharp::measure( flow, cfg );
+    CHECK( flow.time() == Catch::Approx( stop ) );
+    CHECK( after.invalid == 0 );
+    CHECK( after.max_speed < 1.0e-10 );
 }
 
 TEST_CASE( "Sharp ghost extensions give matching serial and distributed "

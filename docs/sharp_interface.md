@@ -10,9 +10,16 @@ center. They are never interpolated with a smoothed material indicator.
 
 * Each material has its own density, momentum, total energy and stiffened-gas
   EOS. Nonphysical-side states are ghost-fluid extensions, not mixed material.
+* Each phase requires finite density and finite acoustic pressure
+  `p + p_inf`, both strictly above `1e-13` in solver units. Liquid tension
+  (`p < 0`) is admissible within that bound. An ideal gas has `p_inf = 0`
+  and requires positive pressure. These checks cover both physical and ghost
+  states, AMR prolongation, reconstructed faces and trial flux updates.
+  An inadmissible SSPRK3 stage terminates the run without a time-step retry.
 * An iterative two-material Riemann problem is solved along the outward liquid
   normal with `p_liquid - p_gas = sigma * curvature` and a common interface
-  normal velocity. Shock and rarefaction wave curves use each material's EOS.
+  normal velocity. The pressure bracket enforces both acoustic bounds after
+  applying the jump. Shock and rarefaction wave curves use each material's EOS.
 * Riemann ghost states provide the boundary data for each phase. The default
   scheme uses HLLC with MC-limited MUSCL reconstruction. Each phase present
   at the face is limited for positivity before coarse/fine flux synchronization.
