@@ -6,6 +6,9 @@
 #ifndef HELIOSK_LINEAR_SOLVER_ELLIPTIC_OPERATOR_HPP
 #define HELIOSK_LINEAR_SOLVER_ELLIPTIC_OPERATOR_HPP
 
+#include <cmath>
+#include <numbers>
+
 #include <Kokkos_Core.hpp>
 
 #include "math/precision.hpp"
@@ -18,6 +21,39 @@ using heliosk::Scalar;
 using Values = Kokkos::View<Scalar*>;
 using Neighbors = Kokkos::View<int* [6]>;
 using Weights = Kokkos::View<Scalar* [6]>;
+
+//---------------------------------------------------------------------------//
+enum class Relaxation
+{
+    Jacobi,
+    Chebyshev
+};
+
+enum class Prolongation
+{
+    Constant,
+    Smoothed
+};
+
+//! Symmetric V-cycle parameters. Each post-sweep retraces a pre-sweep.
+struct MultigridOptions
+{
+    bool enabled = false;
+    bool cuda_graph = true;
+    int sweeps = 1;
+    Relaxation smoother = Relaxation::Jacobi;
+    Prolongation prolongation = Prolongation::Smoothed;
+
+    //! Reciprocal Chebyshev roots over the upper spectrum [1/2,2] of
+    //! D^(-1) A. Step zero has the smallest relaxation coefficient.
+    Scalar damping( int step ) const
+    {
+        if ( smoother == Relaxation::Jacobi )
+            return 0.8;
+        return 1 / ( 1.25 + 0.75 * std::cos( std::numbers::pi * ( step + 0.5 ) /
+                                             sweeps ) );
+    }
+};
 
 //---------------------------------------------------------------------------//
 //! The four fine cells share a coarse face with cell a.

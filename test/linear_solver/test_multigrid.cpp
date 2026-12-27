@@ -1,0 +1,121 @@
+//---------------------------------------------------------------------------//
+/*!
+  \file test_multigrid.cpp
+  \brief Smoothed aggregate rank and the constant null space on periodic rings.
+*/
+#include <cmath>
+#include <vector>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include "linear_solver/multigrid.hpp"
+
+namespace heliosk
+{
+namespace linear
+{
+//---------------------------------------------------------------------------//
+TEST_CASE( "Smoothed prolongation preserves periodic aggregate modes",
+           "[linear][mlmg]" )
+{
+    // Pair adjacent cells. The coarse grid is small enough for the direct
+    // solve. An eigenmode in the range of P must be recovered in one cycle.
+    constexpr int n = 32;
+    std::vector<Multigrid::Edge> edges;
+    for ( int i = 0; i < n; ++i )
+        edges.push_back( { i, ( i + 1 ) % n } );
+    Multigrid mg;
+    mg.build( { n, 1, 1 }, { { 0, 0, 0, 0 } }, edges, {} );
+    Values w( "conductance", n ), shift( "reaction", n ), rhs( "source", n ),
+        z( "correction", n ), r( "first_load", n ), s( "second_load", n ),
+        u( "first_response", n ), v( "second_response", n );
+    auto conductance = Kokkos::create_mirror_view( w );
+    auto b = Kokkos::create_mirror_view( rhs );
+    auto first = Kokkos::create_mirror_view( r );
+    auto second = Kokkos::create_mirror_view( s );
+    for ( int i = 0; i < n; ++i )
+    {
+        first( i ) = ( 7 * i + 4 ) % n - 15.5;
+        second( i ) = ( 5 * i + 9 ) % n - 15.5;
+    }
+    Kokkos::deep_copy( r, first );
+    Kokkos::deep_copy( s, second );
+
+    // Both modes have scaled eigenvalue 50/33. A transfer damped by 0.66
+    // would annihilate them, making the Galerkin system rank deficient.
+    for ( const bool anchored : { false, true } )
+    {
+        const auto mode = [=]( int i )
+        { return anchored || i % 4 < 2 ? 1. : -1.; };
+        for ( int i = 0; i < n; ++i )
+        {
+            conductance( i ) = anchored ? 1 : ( i % 2 ? 25 : 8 );
+            b( i ) = ( anchored ? 12.5 : 50 ) * mode( i );
+        }
+        Kokkos::deep_copy( w, conductance );
+        Kokkos::deep_copy( rhs, b );
+        Kokkos::deep_copy( shift, Scalar( 12.5 ) );
+        mg.update( w, anchored ? shift : Values{} );
+        mg.apply( rhs, z );
+        const auto x =
+            Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{}, z );
+        for ( int i = 0; i < n; ++i )
+            REQUIRE( std::abs( x( i ) - mode( i ) ) < 1.e-10 );
+
+        // PCG also requires symmetry and positivity for general loads.
+        mg.apply( r, u );
+        mg.apply( s, v );
+        const auto y =
+            Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{}, u );
+        const auto t =
+            Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{}, v );
+        Scalar ru = 0, sv = 0, skew = 0;
+        for ( int i = 0; i < n; ++i )
+        {
+            ru += first( i ) * y( i );
+            sv += second( i ) * t( i );
+            skew += first( i ) * t( i ) - second( i ) * y( i );
+        }
+        REQUIRE( ru > 0 );
+        REQUIRE( sv > 0 );
+        REQUIRE( std::abs( skew ) < 1.e-10 * std::sqrt( ru * sv ) );
+    }
+}
+
+//---------------------------------------------------------------------------//
+TEST_CASE( "A zero reaction restores the periodic bottom null space",
+           "[linear][mlmg]" )
+{
+    constexpr int n = 8;
+    std::vector<Multigrid::Edge> edges;
+    for ( int i = 0; i < n; ++i )
+        edges.push_back( { i, ( i + 1 ) % n } );
+    Multigrid mg;
+    mg.build( { n, 1, 1 }, { { 0, 0, 0, 0 } }, edges, {} );
+    Values w( "conductance", n ), shift( "reaction", n ), rhs( "source", n ),
+        z( "correction", n );
+    Kokkos::deep_copy( w, Scalar( 1 ) );
+    auto b = Kokkos::create_mirror_view( rhs );
+    for ( int i = 0; i < n; ++i )
+        b( i ) = 3 + ( i % 2 ? -4 : 4 );
+    Kokkos::deep_copy( rhs, b );
+    for ( Scalar reaction : { 2., 0. } )
+    {
+        Kokkos::deep_copy( shift, reaction );
+        mg.update( w, shift );
+        mg.apply( rhs, z );
+        const auto x =
+            Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{}, z );
+        // The alternating mode has eigenvalue 4. The constant source
+        // contributes only when the reaction anchors the solution.
+        for ( int i = 0; i < n; ++i )
+        {
+            const Scalar expected = ( reaction ? 3 / reaction : 0 ) +
+                                    ( i % 2 ? -4 : 4 ) / ( 4 + reaction );
+            REQUIRE( std::abs( x( i ) - expected ) < 1.e-12 );
+        }
+    }
+}
+
+} // namespace linear
+} // namespace heliosk

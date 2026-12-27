@@ -29,7 +29,6 @@ when building for another CPU.
 | --- | --- | --- |
 | [Kokkos](https://github.com/kokkos/kokkos) | `develop` | Parallel kernels and memory spaces |
 | [Cabana](../extern_libs/src/Cabana/) | In-tree fork of `2e52143b6c06` | Block meshes, halo exchange and flux synchronization |
-| [HYPRE](https://github.com/hypre-space/hypre) | 3.2.0 | [Pressure projection](#pressure-projection-with-hypre) for `ins_vof` |
 | [Silo](https://github.com/LLNL/Silo) | 4.12.1 | Multiblock PDB output with PMPIO |
 | [yaml-cpp](https://github.com/jbeder/yaml-cpp) | 0.9.0 | Case input |
 | [indicators](https://github.com/p-ranav/indicators) | `master` | Terminal progress display |
@@ -360,10 +359,7 @@ diffuse-interface setup and the expected periods. The
 [sharp-interface case](../examples/oscillating_drop_sharp_2d.yaml) also
 supports one refinement level on top of its 128 × 128 mesh.
 
-The 3D incompressible model supports CPU MPI and single-rank CUDA. Only
-`ins_vof` requires HYPRE 3.2 or newer. The default dependency build includes
-CPU HYPRE. To add it to an existing CPU installation, run
-`JOBS=2 ./scripts/build_extern_libs.sh hypre-cpu`. To run the
+The 3D incompressible model supports CPU MPI and single-rank CUDA. To run the
 [static tin droplet](../examples/tin_static_3d.yaml) on eight ranks, use
 
 ```bash
@@ -376,22 +372,16 @@ OMP_NUM_THREADS=1 OMP_PROC_BIND=false mpiexec -np 8 \
 OMP_NUM_THREADS=1 mpiexec -np 8 ./build/ins-vof/heliosk examples/tin_static_3d.yaml
 ```
 
-For a single GPU, build HYPRE for the same CUDA architecture as Kokkos.
-For example, a Tesla V100 uses `CUDAARCHS=70`.
-
-```bash
-CUDAARCHS=70 JOBS=2 ./scripts/build_extern_libs.sh hypre-cuda
-```
-
-Configure the same model in a fresh build directory with CUDA-enabled Kokkos
-and its matching compiler. Select one device with `CUDA_VISIBLE_DEVICES` and
-run `heliosk examples/tin_droplet_3d.yaml` directly.
-
-CMake searches `extern_libs/install/hypre-cpu` or
-`extern_libs/install/hypre-cuda` according to the Kokkos backend. To use an
-external installation, set `HYPRE_DIR` to the directory containing
-`HYPREConfig.cmake`. Use the same MPI installation as HeliosK, real
-double precision and 32-bit local indices.
+For a single GPU, configure the same model with CUDA-enabled Kokkos and its
+matching compiler. Select one device with `CUDA_VISIBLE_DEVICES` and run
+`heliosk examples/tin_droplet_3d.yaml` directly. By default, the pressure projection uses
+additive geometric multigrid on CUDA and block symmetric Gauss–Seidel on CPU.
+With CUDA 12.4 or newer and a driver that supports conditional graph nodes,
+the GPU controls the PCG loop. This works independently of the SSPRK3 option
+`amr.cuda_graph`. Builds with older CUDA toolkits check convergence on the
+host. Both backends recompute the pressure residual and check
+`max |dt div(u)|` against `projection.tolerance` before accepting the step.
+See the [single-GPU filament benchmark](ins_vof/README.md#单卡-v100-实测).
 
 VOF uses `output.directory` and `output.plot_interval` (steps). It accepts
 the same `format`, `merge_blocks` and `asynchronous` options as the
@@ -404,37 +394,62 @@ rims, ligaments and necks between regrids. See the
 [restart comparison](ins_vof/predictive.md) and [grid study](ins_vof/pbs_results.md)
 for the checkpoint format and resolution checks.
 
-### Pressure projection with HYPRE
+### Multilevel pressure projection
 
-On both CPU and CUDA, [HYPRE](../src/linear_solver/hypre_solver.cpp)
-solves the variable-density pressure equation with preconditioned conjugate
-gradients (PCG) and the BoomerAMG algebraic multigrid preconditioner.
-The [periodic filament](../examples/tin_filament_amr_3d.yaml) uses these
-defaults.
+Set `projection.preconditioner: mlmg` to use a symmetric multigrid V-cycle
+inside PCG. The same option works on CPU, on CPU with MPI, and on one CUDA
+GPU. For the [periodic filament](../examples/tin_filament_amr_3d.yaml), keep
+the existing tolerance and iteration limit. The settings under `mlmg` below
+are optional and show the defaults.
 
 ```yaml
 projection:
   tolerance: 1.e-11
   max_iterations: 1000
-  solver: hypre_pcg
-  preconditioner: boomeramg
+  solver: pcg
+  preconditioner: mlmg
+  mlmg:
+    cycle: V
+    pre_smooth: 1
+    post_smooth: 1
+    smoother: weighted_jacobi
+    prolongation: smoothed
+    bottom_solver: direct
+    cuda_graph: true
 ```
 
-You can omit `solver` and `preconditioner`. The aliases `pcg` and `default`
-select the same solver and preconditioner. Older inputs with
-`preconditioner: mlmg` trigger a warning and use BoomerAMG. Remove the entire
-`projection.mlmg` section before running those inputs. The parser rejects
-these tuning options. The pressure solve runs outside CUDA Graphs.
+Use even block dimensions. Choose equal positive smoothing counts so that
+the post-sweeps reverse the pre-sweeps. With `smoother: chebyshev`, use at
+least two sweeps on each pass to vary the damping. Choose
+`prolongation: constant` to reduce coarse matrix storage. For CUDA debugging,
+`cuda_graph: false` runs the same V-cycle with host convergence checks.
+Omit `preconditioner` or use `default` to select the original CPU or GPU
+preconditioner.
 
-The [projection](../src/vof/pressure_projection.cpp) solves for the pressure
-impulse `dt p`. At a 2:1 interface the pressure difference uses the mean
-of four fine neighbours. The transpose splits the integrated flux equally
-among them. HeliosK removes the volume-weighted pressure mean and recomputes
-the true residual. The run stops if the projection cannot achieve
-`max |dt div(u)| ≤ projection.tolerance` within `max_iterations` PCG steps.
+The [cell operator](../src/linear_solver/elliptic_operator.hpp) acts on the
+pressure impulse `dt p`. At a 2:1 interface the pressure difference uses
+the mean of four fine neighbours. The transpose splits the integrated flux
+equally among them. The projection removes the volume-weighted pressure
+mean and checks the true residual before correcting face velocities.
 
-The [V100 filament timings](ins_vof/README.md#单卡-v100-实测) predate the
-switch to HYPRE.
+The [first restriction](../src/linear_solver/octree_multigrid.cpp) sums the
+integrated residual over each group of eight siblings. The
+[remaining levels](../src/linear_solver/multigrid.cpp) combine cells within
+each block, merge sibling leaves, then coarsen the base grid. Interpolation
+uses coefficient-dependent smoothing on coarse levels with at most 32
+stored entries per row on average. Wider stencils use constant interpolation
+to control fill. Restriction is the transpose of interpolation and the
+coarse equation uses `Pᵀ A P`. The direct solve has at most 16 unknowns and
+projects out the constant mode for periodic or pure Neumann diffusion.
+Regridding rebuilds the hierarchy. Changes in density update numerical
+coefficients in place.
+
+The [MPI implementation](../src/linear_solver/distributed_multigrid.cpp)
+overlaps fine-grid interior rows with neighbour exchange. After the first
+restriction, rank 0 solves the coarse problem and scatters corrections.
+Allow enough memory on rank 0 for the coarse operators and their sparse
+products. CUDA uses one MPI rank and captures the entire V-cycle within the
+conditional PCG graph.
 
 ## Laser coupling
 

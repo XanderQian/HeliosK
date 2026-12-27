@@ -103,34 +103,12 @@ if(HELIOSK_MODEL STREQUAL "ins_vof")
   if(Kokkos_ENABLE_HIP OR Kokkos_ENABLE_SYCL)
     message(FATAL_ERROR "ins_vof supports host and CUDA Kokkos builds")
   endif()
-  if(Kokkos_ENABLE_CUDA)
-    set(heliosk_hypre hypre-cuda)
-  else()
-    set(heliosk_hypre hypre-cpu)
-  endif()
-  list(PREPEND CMAKE_PREFIX_PATH "${CMAKE_CURRENT_SOURCE_DIR}/extern_libs/install/${heliosk_hypre}")
-  find_package(HYPRE 3.2 REQUIRED CONFIG)
-  if((Kokkos_ENABLE_CUDA AND NOT HYPRE_ENABLE_CUDA) OR
-     (HYPRE_ENABLE_CUDA AND NOT Kokkos_ENABLE_CUDA) OR
-     HYPRE_ENABLE_HIP OR HYPRE_ENABLE_SYCL)
-    message(FATAL_ERROR "HYPRE and Kokkos must use the same backend. "
-      "Build scripts/build_extern_libs.sh ${heliosk_hypre} and set HYPRE_DIR accordingly.")
-  endif()
-  if(NOT HYPRE_ENABLE_MPI OR HYPRE_ENABLE_BIGINT OR HYPRE_ENABLE_SINGLE OR
-     HYPRE_ENABLE_LONG_DOUBLE OR HYPRE_ENABLE_COMPLEX OR HYPRE_ENABLE_MIXED_PRECISION)
-    message(FATAL_ERROR "ins_vof requires HYPRE with MPI, real double precision and 32-bit local indices")
-  endif()
-  # Conda prepends its own RPATH to the link command. CPU and CUDA builds
-  # share the same SONAME, so resolve the selected library there first.
-  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND DEFINED ENV{CONDA_PREFIX} AND
-     EXISTS "$ENV{CONDA_PREFIX}/lib/libHYPRE.so")
-    get_target_property(heliosk_hypre_library HYPRE::HYPRE LOCATION)
-    get_filename_component(heliosk_hypre_libdir "${heliosk_hypre_library}" DIRECTORY)
-    string(PREPEND CMAKE_EXE_LINKER_FLAGS "-Wl,-rpath,${heliosk_hypre_libdir} ")
-  endif()
-  target_link_libraries(heliosk_core PUBLIC HYPRE::HYPRE)
   target_sources(heliosk_core PRIVATE src/solver/incompressible_vof.cpp
-    src/vof/pressure_projection.cpp src/linear_solver/hypre_solver.cpp)
+    src/vof/pressure_projection.cpp src/vof/pressure_multigrid.cpp
+    src/linear_solver/multigrid.cpp src/linear_solver/octree_multigrid.cpp)
+  if(NOT Kokkos_ENABLE_CUDA)
+    target_sources(heliosk_core PRIVATE src/linear_solver/distributed_multigrid.cpp)
+  endif()
   add_executable(extract_vof_slice tools/extract_vof_slice.cpp)
   target_include_directories(extract_vof_slice SYSTEM PRIVATE "${SILO_INCLUDE_DIR}")
   target_link_libraries(extract_vof_slice PRIVATE silo)
