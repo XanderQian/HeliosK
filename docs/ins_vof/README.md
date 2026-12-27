@@ -20,13 +20,11 @@
 
 ## 单卡 CUDA 与 AMR 输出
 
-三维 `ins_vof` 支持 CPU 多进程和单进程单 GPU。使用已启用 CUDA 的 Kokkos 和配套的编译器，按[构建指南](../guide.md)配置 `HELIOSK_DIM=3`、`HELIOSK_MODEL=ins_vof`。设置 `CUDA_VISIBLE_DEVICES` 选择一张卡后，直接运行 `heliosk examples/tin_droplet_3d.yaml`。
+三维 `ins_vof` 支持 CPU 多进程和单进程单 GPU，需要 HYPRE 3.2 或更高版本。默认依赖脚本安装 CPU 版 HYPRE。单卡计算时，HYPRE 和 Kokkos 都要启用 CUDA，并使用同一套 MPI。以 V100 为例，在仓库根目录执行 `CUDAARCHS=70 JOBS=2 ./scripts/build_extern_libs.sh hypre-cuda`，再按[构建指南](../guide.md#two-phase-flow)配置 `HELIOSK_DIM=3`、`HELIOSK_MODEL=ins_vof`。设置 `CUDA_VISIBLE_DEVICES` 选择一张卡后，直接运行 `heliosk examples/tin_droplet_3d.yaml`。
 
-[压力投影](../../src/vof/pressure_projection.cpp)在重网格后重建邻接。对于边长为 2 的幂的立方块，GPU 只存储六个边界面的邻居索引。默认情况下，CPU 使用块内对称 Gauss–Seidel 预条件，GPU 使用[加性几何多重网格](../../src/vof/pressure_multigrid.cpp)。每次投影都按当前密度更新粗网格系数，保留粗面与四个细面之间的耦合。
+[压力投影](../../src/vof/pressure_projection.cpp)在重网格后重建邻接，按当前密度更新变系数泊松方程，保留粗面与四个细面之间的耦合。CPU 和 GPU 均由 [HYPRE](../../src/linear_solver/hypre_solver.cpp) 执行预条件共轭梯度迭代（PCG），预条件器为代数多重网格 BoomerAMG。投影重新计算真实残差，按 `max |dt div(u)|` 检查散度容差。压力求解不使用 CUDA Graph。
 
-将 `projection.preconditioner` 设为 `mlmg` 可在 CPU、CPU 多进程和单卡 CUDA 上使用[多层几何多重网格](../guide.md#multilevel-pressure-projection)。该选项保持原有压力方程和真实散度判据。V 循环跨越叶块和基础网格，支持加权 Jacobi 和 Chebyshev 平滑。多进程版本在首次限制后将粗网格集中到 rank 0，使用较大网格时应为该进程预留粗算子内存。
-
-用 CUDA 12.4 及以上版本编译时，[PCG 迭代](../../src/vof/pressure_cycle.hpp)由 GPU 上的条件图节点控制，要求驱动支持该功能。旧版工具链编译的程序由主机判断收敛。两种路径都重新计算真实残差，检验 `max |dt div(u)|`。VOF 压力求解独立于 SSPRK3 的 `amr.cuda_graph` 设置。
+在[投影配置](../guide.md#pressure-projection-with-hypre)中可省略 `solver` 和 `preconditioner`。`solver` 接受 `hypre_pcg` 或 `pcg`，`preconditioner` 接受 `boomeramg` 或 `default`。旧输入中的 `preconditioner: mlmg` 会触发警告并使用 BoomerAMG。请删除整个 `projection.mlmg` 参数段，否则输入检查会报错。
 
 [曲率计算](../../src/vof/curvature.hpp)先用高度函数，仅对未解出的单元拟合抛物面。相邻拟合在同一块内共享本次投影的 PLIC 切面与几何矩。[输运](../../src/vof/advection.hpp)仅对有流量的混合相供体面做 PLIC 重构。黏性项、输运和高度函数分别使用 1、2 和 4 层幽灵单元。八叉树拓扑、液层拼接和碎片连通分析仍在主机上处理。
 
@@ -45,6 +43,8 @@ output:
 [HDF5 和 XDMF](../guide.md#batched-hdf5-and-xdmf)需要配置 `HELIOSK_ENABLE_HDF5=ON` 并设置 `format: hdf5`。默认仍同步写逐块 Silo，检查点保持原有格式。
 
 ### 单卡 V100 实测
+
+以下三组数据均来自接入 HYPRE 之前的版本。耗时、PCG 迭代数和加速比仅适用于当时的实现。
 
 [周期液丝](../../examples/tin_filament_amr_3d.yaml)在一张 Tesla V100 PCIe 32 GB 上计算到 2 µs。两个版本使用相同输入，均开启合块异步 Silo 和碎片统计，每 20 步及首末帧输出，共 249 步、14 帧。计时从求解器初始化开始，包含重网格、诊断和最后一帧写完，排除 MPI 与 Kokkos 启动时间。
 

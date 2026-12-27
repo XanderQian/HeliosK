@@ -1,13 +1,11 @@
 //---------------------------------------------------------------------------//
 /*!
   \file test_elliptic_operator.cpp
-  \brief Composite flux energy and cell-integrated Helmholtz solves.
+  \brief Composite flux energy and mixed-boundary Helmholtz stencils.
 */
-#include <cmath>
-
 #include <catch2/catch_test_macros.hpp>
 
-#include "linear_solver/conjugate_gradient.hpp"
+#include "linear_solver/elliptic_operator.hpp"
 
 namespace heliosk
 {
@@ -47,8 +45,8 @@ TEST_CASE( "A coarse face has a single normal pressure jump",
 }
 
 //---------------------------------------------------------------------------//
-TEST_CASE( "PCG recovers a linear solution with mixed boundary conditions",
-           "[linear][elliptic][pcg]" )
+TEST_CASE( "The Helmholtz stencil reproduces mixed boundary fluxes",
+           "[linear][elliptic]" )
 {
     // Unit cells, u(x)=1+2x, u(0)=1, u'(4)=2, reaction a_i=i+1.
     constexpr int n = 4;
@@ -56,8 +54,7 @@ TEST_CASE( "PCG recovers a linear solution with mixed boundary conditions",
     op.neighbor = Neighbors( "neighbors", n );
     op.weight = Weights( "conductance", n );
     op.reaction = Values( "reaction", n );
-    Values x( "solution", n ), rhs( "source", n ), r( "residual", n ),
-        z( "correction", n ), p( "direction", n ), ap( "image", n );
+    Values x( "solution", n ), source( "source", n );
     Kokkos::parallel_for(
         "helmholtz_cells", n, KOKKOS_LAMBDA( int i ) {
             op.reaction( i ) = i + 1;
@@ -68,68 +65,18 @@ TEST_CASE( "PCG recovers a linear solution with mixed boundary conditions",
                 op.neighbor( i, 1 ) = i + 2;
                 op.weight( i, 1 ) = 1;
             }
-            rhs( i ) = ( 2 * i + 2 ) * op.reaction( i );
-            if ( i == 0 || i == n - 1 )
-                rhs( i ) += 2;
+            x( i ) = 2 * i + 2;
         } );
-
-    const auto residual = KOKKOS_LAMBDA( int i, Scalar& peak )
-    {
-        r( i ) = rhs( i ) - op.apply( i, x );
-        peak = Kokkos::max( peak, Kokkos::abs( r( i ) ) );
-    };
-    const auto jacobi = KOKKOS_LAMBDA( int i, Scalar& sum )
-    {
-        z( i ) = r( i ) /
-                 ( op.reaction( i ) + op.weight( i, 0 ) + op.weight( i, 1 ) );
-        sum += r( i ) * z( i );
-    };
-    const auto energy = KOKKOS_LAMBDA( int i, Scalar& sum )
-    {
-        ap( i ) = op.apply( i, p );
-        sum += p( i ) * ap( i );
-    };
-    const auto measure = KOKKOS_LAMBDA( int, Scalar value )
-    {
-        return Kokkos::abs( value );
-    };
-    int evaluations = 0;
-    const auto refresh = [&]()
-    {
-        ++evaluations;
-        Scalar peak;
-        Kokkos::parallel_reduce( "helmholtz_residual", n, residual,
-                                 Kokkos::Max<Scalar>( peak ) );
-        return peak;
-    };
-    Scalar error = refresh();
-    const auto solve = [&]( int limit )
-    {
-        return conjugateGradient(
-            n, x, r, z, p, ap, 1.e-12, limit, error,
-            [&]()
-            {
-                Scalar rz;
-                Kokkos::parallel_reduce( "helmholtz_jacobi", n, jacobi, rz );
-                return rz;
-            },
-            [&]()
-            {
-                Scalar pap;
-                Kokkos::parallel_reduce( "helmholtz_energy", n, energy, pap );
-                return pap;
-            },
-            measure, []( Scalar local ) { return local; }, refresh );
-    };
-    REQUIRE( solve( 0 ) == -1 );
-    REQUIRE( solve( n ) == n );
-    REQUIRE( evaluations == 2 );
-    REQUIRE( error <= 1.e-12 );
-    REQUIRE( solve( 0 ) == 0 );
-    const auto solution =
-        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{}, x );
+    Kokkos::parallel_for(
+        "integrated_flux", n,
+        KOKKOS_LAMBDA( int i ) { source( i ) = op.apply( i, x ); } );
+    const auto rhs =
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{}, source );
     for ( int i = 0; i < n; ++i )
-        REQUIRE( std::abs( solution( i ) - 2 * i - 2 ) < 1.e-12 );
+    {
+        const Scalar boundary = i == 0 || i == n - 1 ? 2 : 0;
+        REQUIRE( rhs( i ) == ( 2 * i + 2 ) * ( i + 1 ) + boundary );
+    }
 }
 
 } // namespace linear

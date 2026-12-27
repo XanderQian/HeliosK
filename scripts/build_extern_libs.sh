@@ -30,6 +30,12 @@ SILO_URL="https://github.com/LLNL/Silo/releases/download/${SILO_VERSION}/${SILO_
 SILO_SHA256="9fdf81303b8dc7fab941e365f4156fe48d0bb036cdfdcb59a7c2d218771576b6"
 SILO_SOURCE="${SOURCE_DIR}/Silo-${SILO_VERSION}"
 
+HYPRE_VERSION="3.2.0"
+HYPRE_ARCHIVE="hypre-${HYPRE_VERSION}.tar.gz"
+HYPRE_URL="https://github.com/hypre-space/hypre/archive/refs/tags/v${HYPRE_VERSION}.tar.gz"
+HYPRE_SHA256="5273205a310fb6aa3ae506ce216760fb67b30e02024874f3cdb8b811e4801de7"
+HYPRE_SOURCE="${SOURCE_DIR}/hypre-${HYPRE_VERSION}"
+
 BUILD_TYPE="${BUILD_TYPE:-Release}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)}"
 KOKKOS_ARCH="${KOKKOS_ARCH:-NATIVE}"
@@ -100,18 +106,59 @@ extract_if_missing() {
   fi
 }
 
+# HYPRE has separate host and device builds. For Volta, use
+# CUDAARCHS=70 ./scripts/build_extern_libs.sh hypre-cuda
+build_hypre() {
+  local variant="$1" cuda=OFF
+  local -a cuda_options=()
+  if [[ "${variant}" == "hypre-cuda" ]]; then
+    cuda=ON
+    if [[ -n "${CUDAARCHS:-}" ]]; then
+      cuda_options+=("-DCMAKE_CUDA_ARCHITECTURES=${CUDAARCHS}")
+    fi
+  fi
+  need_command mpicc
+  download_if_missing "${HYPRE_URL}" "${DOWNLOAD_DIR}/${HYPRE_ARCHIVE}"
+  verify_sha256 "${DOWNLOAD_DIR}/${HYPRE_ARCHIVE}" "${HYPRE_SHA256}"
+  extract_if_missing "${DOWNLOAD_DIR}/${HYPRE_ARCHIVE}" "${HYPRE_SOURCE}"
+
+  echo "==> configuring HYPRE ${HYPRE_VERSION} (MPI, CUDA=${cuda})"
+  cmake -S "${HYPRE_SOURCE}/src" -B "${BUILD_DIR}/${variant}" -G "${GENERATOR}" \
+    -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
+    -DCMAKE_INSTALL_PREFIX="${INSTALL_DIR}/${variant}" \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DBUILD_SHARED_LIBS=ON \
+    -DMPI_C_COMPILER="$(command -v mpicc)" \
+    -DHYPRE_ENABLE_MPI=ON \
+    -DHYPRE_ENABLE_CUDA="${cuda}" \
+    -DHYPRE_ENABLE_UMPIRE=OFF \
+    -DHYPRE_ENABLE_OPENMP=OFF \
+    -DHYPRE_ENABLE_FORTRAN=OFF \
+    -DHYPRE_BUILD_EXAMPLES=OFF \
+    -DHYPRE_BUILD_TESTS=OFF \
+    "${cuda_options[@]}"
+  echo "==> building and installing ${variant}"
+  cmake --build "${BUILD_DIR}/${variant}" --parallel "${JOBS}"
+  cmake --install "${BUILD_DIR}/${variant}"
+}
+
 need_command cmake
 if [[ "${GENERATOR}" == "Ninja" ]]; then
   need_command ninja
 fi
 need_command curl
-need_command git
 need_command sha256sum
+if [[ "${1:-}" == "hypre-cpu" || "${1:-}" == "hypre-cuda" ]]; then
+  build_hypre "$1"
+  exit 0
+fi
+need_command git
 
 if [[ "${1:-}" == "clean" ]]; then
   echo "==> removing external-library build trees"
   rm -rf "${BUILD_DIR}/kokkos" "${BUILD_DIR}/yaml-cpp" "${BUILD_DIR}/silo" "${BUILD_DIR}/cabana" "${BUILD_DIR}/indicators" \
-         "${INSTALL_DIR}/kokkos" "${INSTALL_DIR}/yaml-cpp" "${INSTALL_DIR}/silo" "${INSTALL_DIR}/cabana" "${INSTALL_DIR}/indicators"
+         "${INSTALL_DIR}/kokkos" "${INSTALL_DIR}/yaml-cpp" "${INSTALL_DIR}/silo" "${INSTALL_DIR}/cabana" "${INSTALL_DIR}/indicators" \
+         "${BUILD_DIR}/hypre-cpu" "${INSTALL_DIR}/hypre-cpu"
 fi
 
 clone_or_update "${KOKKOS_REPO}" "${KOKKOS_BRANCH}" "${KOKKOS_SOURCE}"
@@ -188,6 +235,8 @@ echo "==> building and installing Silo"
 cmake --build "${BUILD_DIR}/silo" --parallel "${JOBS}"
 cmake --install "${BUILD_DIR}/silo"
 
+# HeliosK selects HYPRE per solver backend. Cabana's optional discovery
+# would otherwise bind every model to the first installation it finds.
 echo "==> configuring vendored Cabana"
 cmake -S "${CABANA_SOURCE}" -B "${BUILD_DIR}/cabana" -G "${GENERATOR}" \
   -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
@@ -198,6 +247,7 @@ cmake -S "${CABANA_SOURCE}" -B "${BUILD_DIR}/cabana" -G "${GENERATOR}" \
   -DCabana_REQUIRE_MPI=ON \
   -DCabana_REQUIRE_ALL=OFF \
   -DCabana_REQUIRE_HYPRE=OFF \
+  -DCMAKE_DISABLE_FIND_PACKAGE_HYPRE=ON \
   -DCabana_REQUIRE_HEFFTE=OFF \
   -DCabana_REQUIRE_SILO=OFF \
   -DCabana_REQUIRE_HDF5=OFF \
@@ -209,6 +259,8 @@ cmake -S "${CABANA_SOURCE}" -B "${BUILD_DIR}/cabana" -G "${GENERATOR}" \
 echo "==> building and installing Cabana"
 cmake --build "${BUILD_DIR}/cabana" --parallel "${JOBS}"
 cmake --install "${BUILD_DIR}/cabana"
+
+build_hypre hypre-cpu
 
 echo "==> configuring indicators ${INDICATORS_BRANCH}"
 cmake -S "${INDICATORS_SOURCE}" -B "${BUILD_DIR}/indicators" -G "${GENERATOR}" \
@@ -228,4 +280,5 @@ echo "    Kokkos:     ${INSTALL_DIR}/kokkos ($(git -C "${KOKKOS_SOURCE}" rev-par
 echo "    yaml-cpp:   ${INSTALL_DIR}/yaml-cpp"
 echo "    Silo:       ${INSTALL_DIR}/silo (${SILO_VERSION})"
 echo "    Cabana:     ${INSTALL_DIR}/cabana (vendored in-tree)"
+echo "    HYPRE:      ${INSTALL_DIR}/hypre-cpu (${HYPRE_VERSION})"
 echo "    indicators: ${INSTALL_DIR}/indicators ($(git -C "${INDICATORS_SOURCE}" rev-parse --short=12 HEAD))"
