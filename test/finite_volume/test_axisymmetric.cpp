@@ -187,11 +187,13 @@ TEST_CASE( "Both principal curvatures enter the spherical pressure jump",
     cfg.boundaries.types.fill( boundary::Condition::ZeroGradient );
     cfg.boundaries.setFace( 1, 0, boundary::Condition::Symmetry );
     cfg.num_cells.fill( 32 );
-    cfg.amr.block_cells.fill( 8 );
     cfg.two_phase.center = { 0.5, 0 };
     cfg.two_phase.radius = 0.2;
     cfg.eos_params.surface_tension = 0.01;
-#ifndef HELIOSK_MODEL_SHARP_INTERFACE
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+    cfg.amr.block_cells.fill( sharp_halo_width > 8 ? 16 : 8 );
+#else
+    cfg.amr.block_cells.fill( 8 );
     cfg.eos_params.interface_width = 0.02;
 #endif
     const auto& p = cfg.eos_params;

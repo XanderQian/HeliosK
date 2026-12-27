@@ -133,8 +133,8 @@ void computeFluxBalance(
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
     if constexpr ( model::SharpInterface<ModelType> )
     {
-        multiphase::sharp::computeRhs( rhs, state, face_flux, mesh, params, dt,
-                                       exec );
+        multiphase::sharp::computeRhs<ReconstructorType>(
+            rhs, state, face_flux, mesh, params, dt, exec );
     }
     else
     {

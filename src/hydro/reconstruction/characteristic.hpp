@@ -1,13 +1,15 @@
 //---------------------------------------------------------------------------//
 /*! \file characteristic.hpp
-    \brief Acoustic, entropy and shear waves of a calorically perfect gas.
+    \brief Acoustic, entropy and shear waves of ideal and stiffened gases.
 */
 #ifndef HELIOSK_HYDRO_RECONSTRUCTION_CHARACTERISTIC_HPP
 #define HELIOSK_HYDRO_RECONSTRUCTION_CHARACTERISTIC_HPP
 
+#include "hydro/acoustics/adiabatic.hpp"
 #include "hydro/reconstruction/weno3.hpp"
 #include "hydro/reconstruction/weno5.hpp"
 #include "model/eos/ideal_gas.hpp"
+#include "model/eos/stiffened_gas.hpp"
 
 namespace heliosk
 {
@@ -23,7 +25,9 @@ reconstructCharacteristics( const Scalar ( *p )[M::nprim()],
                             const typename M::Params& params, Scalar* left,
                             Scalar* right )
 {
-    static_assert( std::same_as<typename M::EOSType, model::eos::IdealGas> );
+    static_assert(
+        std::same_as<typename M::EOSType, model::eos::IdealGas> ||
+        std::same_as<typename M::EOSType, model::eos::StiffenedGas> );
     using P = typename M::PrimitiveIndex;
     constexpr int n = M::nprim();
     constexpr int width = Reconstruction::requiredNumGhost();
@@ -32,7 +36,11 @@ reconstructCharacteristics( const Scalar ( *p )[M::nprim()],
     for ( int c = 0; c < n; ++c )
         mean[c] = 0.5 * ( p[width - 1][c] + p[width][c] );
 
-    const Scalar bulk = params.gamma * mean[P::p];
+    // The offset enters the bulk modulus but cancels in pressure differences.
+    Scalar pressure = mean[P::p];
+    if constexpr ( std::same_as<typename M::EOSType, model::eos::StiffenedGas> )
+        pressure += params.pressure_offset;
+    const Scalar bulk = params.gamma * pressure;
     const Scalar sound = Kokkos::sqrt( bulk / mean[P::rho] );
     Scalar waves[2 * width][n];
     for ( int s = 0; s < 2 * width; ++s )
@@ -87,15 +95,19 @@ struct HybridCentralWeno : FaceStencil<5>
         Scalar roughness = 0;
         for ( int s = 1; s < 5; ++s )
         {
-            const Scalar sound =
-                Kokkos::sqrt( params.gamma * p[s][P::p] / p[s][P::rho] );
+            const Scalar sound = Adiabatic<M>::evaluate( p[s], params );
             for ( int c = 0; c < M::nprim(); ++c )
             {
                 const Scalar dl = p[s][c] - p[s - 1][c];
                 const Scalar dr = p[s + 1][c] - p[s][c];
+                Scalar offset = 0;
+                if constexpr ( std::same_as<typename M::EOSType,
+                                            model::eos::StiffenedGas> )
+                    offset = c == P::p ? params.pressure_offset : 0;
                 const Scalar scale =
                     c == P::rho || c == P::p
-                        ? p[s - 1][c] + 2 * p[s][c] + p[s + 1][c]
+                        ? ( p[s - 1][c] + offset ) + 2 * ( p[s][c] + offset ) +
+                              ( p[s + 1][c] + offset )
                         : 4 * sound + Kokkos::abs( dl ) + Kokkos::abs( dr );
                 roughness =
                     Kokkos::max( roughness, Kokkos::abs( dr - dl ) / scale );

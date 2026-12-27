@@ -338,7 +338,7 @@ class SSPRK3Graph
             const auto extend = [&]( ConservedField& field )
             {
                 flow.exchangeGhosts( field, {}, _capture );
-                multiphase::sharp::extendPhaseStates(
+                multiphase::sharp::extendPhaseStates<ReconstructorType>(
                     field, flow.mesh(), flow.params(), _capture,
                     &_device.data()->phase_error );
             };

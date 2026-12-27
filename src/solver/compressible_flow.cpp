@@ -64,9 +64,9 @@ CompressibleFlow::CompressibleFlow(
         throw std::invalid_argument( "axisymmetric flow requires symmetry at "
                                      "y_lo and no Cartesian cut cells" );
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
-    if ( _mesh.haloWidth() < 4 )
+    if ( _mesh.haloWidth() < sharp_halo_width )
         throw std::invalid_argument(
-            "sharp_interface requires four ghost layers" );
+            "sharp_interface halo is too narrow for the phase donor stencil" );
 #endif
 #if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
     defined( HELIOSK_MODEL_SHARP_INTERFACE )
@@ -103,7 +103,7 @@ CompressibleFlow::CompressibleFlow( MPI_Comm comm,
     , _mesh( comm, input.low_corner, input.high_corner, input.num_cells,
              input.periodic,
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
-             4, // MUSCL's two ghost cells plus the ghost-extension radius.
+             sharp_halo_width,
 #elif defined( HELIOSK_MODEL_TWO_PHASE )
              two_phase_halo_width,
 #else
@@ -408,8 +408,8 @@ void CompressibleFlow::prepareGhosts(
 {
     exchangeGhosts( u, interior, exec );
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
-    const int bad =
-        multiphase::sharp::extendPhaseStates( u, _mesh, _params, exec );
+    const int bad = multiphase::sharp::extendPhaseStates<ReconstructorType>(
+        u, _mesh, _params, exec );
     int global_bad = bad;
     if ( _mesh.globalGrid()->commSize() > 1 )
         MPI_Allreduce( &bad, &global_bad, 1, MPI_INT, MPI_BOR,

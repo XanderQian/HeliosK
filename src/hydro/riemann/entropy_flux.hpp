@@ -1,6 +1,6 @@
 //---------------------------------------------------------------------------//
 /*! \file entropy_flux.hpp
-    \brief Kinetic-energy-preserving ideal gas flux and entropy dissipation.
+    \brief Kinetic-energy-preserving flux for ideal and stiffened gases.
 */
 #ifndef HELIOSK_HYDRO_RIEMANN_ENTROPY_FLUX_HPP
 #define HELIOSK_HYDRO_RIEMANN_ENTROPY_FLUX_HPP
@@ -8,6 +8,7 @@
 #include "hydro/acoustics/adiabatic.hpp"
 #include "math/logarithmic_mean.hpp"
 #include "model/eos/ideal_gas.hpp"
+#include "model/eos/stiffened_gas.hpp"
 
 namespace heliosk
 {
@@ -17,7 +18,8 @@ namespace riemann
 //! Symmetric Ranocha two-point flux. With scalar dissipation the entropy
 //! production is -lambda/2 times the dot product of entropy and state jumps.
 template <class M, bool Dissipative>
-    requires std::same_as<typename M::EOSType, model::eos::IdealGas>
+    requires std::same_as<typename M::EOSType, model::eos::IdealGas> ||
+             std::same_as<typename M::EOSType, model::eos::StiffenedGas>
 struct EntropyFlux
 {
     using ModelType = M;
@@ -44,8 +46,17 @@ struct EntropyFlux
         speed = 0.5 * ( ul + ur );
         const Scalar mass =
             math::logarithmicMean( l[P::rho], r[P::rho] ) * speed;
+        // E' = E - p_inf and p' = p + p_inf preserve E + p. Only the
+        // momentum flux needs the physical pressure instead of p'.
+        Scalar pl = l[P::p], pr = r[P::p];
+        if constexpr ( std::same_as<typename M::EOSType,
+                                    model::eos::StiffenedGas> )
+        {
+            pl += params.pressure_offset;
+            pr += params.pressure_offset;
+        }
         const Scalar beta =
-            math::logarithmicMean( l[P::rho] / l[P::p], r[P::rho] / r[P::p] );
+            math::logarithmicMean( l[P::rho] / pl, r[P::rho] / pr );
         flux[C::rho] = mass;
         Scalar kinetic = 0;
         for ( std::size_t d = 0; d < Dim; ++d )
@@ -55,7 +66,7 @@ struct EntropyFlux
         }
         flux[C::rhou + dir] += 0.5 * ( l[P::p] + r[P::p] );
         flux[C::E] = mass * ( 1 / ( ( params.gamma - 1 ) * beta ) + kinetic ) +
-                     0.5 * ( l[P::p] * ur + r[P::p] * ul );
+                     0.5 * ( pl * ur + pr * ul );
         if ( damping > 0 )
         {
             const Scalar lambda = Kokkos::max(

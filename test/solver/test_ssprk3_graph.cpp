@@ -32,7 +32,11 @@ TEST_CASE( "A failed Euler trial suppresses the remaining graph stages",
 #else
     input.case_name = "mach3_flow";
 #endif
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+    input.num_cells.fill( std::max( 8, sharp_halo_width ) );
+#else
     input.num_cells.fill( 8 );
+#endif
     input.periodic.fill( true );
     for ( int d = 0; d < static_cast<int>( Dim ); ++d )
         for ( int side = 0; side < 2; ++side )
@@ -163,10 +167,15 @@ TEST_CASE( "Two-material SSPRK3 replay follows an advancing interface across "
 
     io::SimulationInput input;
     input.case_name = "two_phase_droplet";
-    input.num_cells.fill( Dim == 2 ? 64 : 32 );
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+    constexpr int block_cells = std::max( 16, 2 * sharp_halo_width );
+#else
+    constexpr int block_cells = 16;
+#endif
+    input.num_cells.fill( ( Dim == 2 ? 4 : 2 ) * block_cells );
     input.boundaries.types.fill( boundary::Condition::ZeroGradient );
     input.amr.enabled = true;
-    input.amr.block_cells.fill( 16 );
+    input.amr.block_cells.fill( block_cells );
     input.amr.max_level = 1;
     input.amr.regrid_interval = 4;
     input.amr.refine_threshold = 0.05;
