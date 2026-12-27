@@ -67,8 +67,12 @@ TEST_CASE( "AMR restart preserves a complete step across MPI repartitioning",
     const auto dir = "flow_checkpoint_" + std::to_string( stamp );
     io::SimulationInput cfg;
     cfg.boundaries.types.fill( boundary::Condition::ZeroGradient );
-    constexpr int width =
-        std::max( 8, 2 * ReconstructorType::requiredNumGhost() );
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+    constexpr int halo = sharp_halo_width;
+#else
+    constexpr int halo = ReconstructorType::requiredNumGhost();
+#endif
+    constexpr int width = std::max( 8, 2 * halo );
     cfg.num_cells.fill( width );
     cfg.num_cells[0] = 2 * width;
     cfg.amr.block_cells.fill( width );

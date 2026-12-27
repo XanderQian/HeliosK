@@ -22,7 +22,7 @@ TEST_CASE( "Time-named Silo series retains cycles and prevents frame overwrite",
         ( repo / "examples/oscillating_drop_sharp_2d.yaml" ).string() );
     cfg.num_cells.fill( 32 );
     cfg.amr.enabled = false;
-    cfg.amr.block_cells.fill( 8 );
+    cfg.amr.block_cells.fill( sharp_halo_width > 8 ? 16 : 8 );
     cfg.output.output_dir =
         ( repo / "build/validation/silo_time_series" ).string();
     cfg.output.prefix = "phase";

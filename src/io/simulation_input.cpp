@@ -880,8 +880,10 @@ SimulationInput parseNode( const YAML::Node& root )
         }
 #ifdef HELIOSK_MODEL_TWO_PHASE
         constexpr int halo = two_phase_halo_width;
+#elif defined( HELIOSK_MODEL_SHARP_INTERFACE )
+        constexpr int halo = sharp_halo_width;
 #else
-        constexpr int halo = ReconstructorType::requiredNumGhost();
+            constexpr int halo = ReconstructorType::requiredNumGhost();
 #endif
         (void)Cabana::Grid::resolveAdaptiveBlockShape<Dim>(
             cfg.num_cells, halo, cfg.amr.max_level, cfg.amr.block_cells,

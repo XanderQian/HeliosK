@@ -20,7 +20,7 @@ namespace sharp
 {
 using M = model::SharpInterfaceModel;
 
-io::SimulationInput input( int resolution = 32 )
+io::SimulationInput input( int resolution = 32, int max_level = 0 )
 {
     const auto example = std::filesystem::path( __FILE__ )
                              .parent_path()
@@ -28,10 +28,22 @@ io::SimulationInput input( int resolution = 32 )
                              .parent_path() /
                          "examples/oscillating_drop_sharp_2d.yaml";
     auto result = io::loadInputFile( example.string() );
-    result.num_cells.fill( resolution );
-    result.amr.block_cells.fill( 8 );
-    result.amr.enabled = false;
-    result.amr.max_level = 0;
+    result.amr.enabled = max_level > 0;
+    result.amr.max_level = max_level;
+    if ( result.amr.enabled )
+    {
+        // Refinement needs two halo widths per block. Keep x = 0.5 on
+        // a block boundary for the half-domain flux conservation test.
+        constexpr int block = std::max( 8, 2 * sharp_halo_width );
+        constexpr int pair = 2 * block;
+        result.amr.block_cells.fill( block );
+        result.num_cells.fill( ( resolution + pair - 1 ) / pair * pair );
+    }
+    else
+    {
+        result.amr.block_cells.fill( sharp_halo_width > 8 ? 16 : 8 );
+        result.num_cells.fill( resolution );
+    }
     result.output.plot_interval = 0;
     result.output.plot_time_interval = 0.0;
     result.two_phase.strain_rate = 0.0;
@@ -161,14 +173,15 @@ TEST_CASE( "Sharp ghost extension reports a bad inactive phase on every rank",
                 "rank=0 block=0 cell=(2,1,0)" ) );
 }
 
-TEST_CASE( "Sharp MUSCL and HLLC match separate phase flux and limiter passes",
-           "[sharp_interface][flux][positivity]" )
+TEST_CASE(
+    "Sharp MUSCL-MC and HLLC match separate phase flux and limiter passes",
+    "[sharp_interface][flux][positivity]" )
 {
     using Phase = model::SharpPhaseModel;
     using Wave = riemann::RoeAverage<Phase, hydro::Adiabatic<Phase>>;
     using C = ModelType::ConservedIndex;
     namespace sharp = multiphase::sharp;
-    constexpr int n = 8, ng = 4;
+    constexpr int ng = sharp_halo_width, n = std::max( 8, ng );
     FlowMesh mesh( MPI_COMM_SELF, { 0, 0 }, { 1, 2 }, { n, n },
                    { false, false }, ng, 0, { n, n } );
     ConservedField state( "two_material_contact", mesh.localGrid() );
@@ -200,7 +213,8 @@ TEST_CASE( "Sharp MUSCL and HLLC match separate phase flux and limiter passes",
         }
     Kokkos::deep_copy( state.view(), u );
 
-    // Reference each trace to its own three-point stencil.
+    // Compare the MC flux with independent three-point traces even when
+    // the flow solver is built with a different reconstruction.
     const auto reference = [&]( int dir, auto flux )
     {
         const int di = dir == 0, dj = dir == 1;
@@ -254,8 +268,8 @@ TEST_CASE( "Sharp MUSCL and HLLC match separate phase flux and limiter passes",
                                                    dt );
         Kokkos::deep_copy( fused.flux<0>().view(), -999.0 );
         Kokkos::deep_copy( fused.flux<1>().view(), -999.0 );
-        sharp::computeFlux<0>( state, fused, mesh, params, dt );
-        sharp::computeFlux<1>( state, fused, mesh, params, dt );
+        sharp::computeFlux<0, hydro::MusclMC>( state, fused, mesh, params, dt );
+        sharp::computeFlux<1, hydro::MusclMC>( state, fused, mesh, params, dt );
         const auto compare = []( const auto& actual, const auto& expected )
         {
             const auto a = Kokkos::create_mirror_view_and_copy(
@@ -326,6 +340,7 @@ TEST_CASE(
                                                         solver.state().view() );
     const auto& mesh = solver.mesh();
     const int ng = mesh.haloWidth();
+    CHECK( ng == sharp_halo_width );
     int local_cut = 0, global_cut = 0;
     for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
         for ( int i = ng; i < ng + mesh.blockCells()[0]; ++i )
@@ -461,6 +476,8 @@ TEST_CASE(
     node["amr"]["enable"] = false;
     CHECK( parse().amr.effectiveMaxLevel() == 0 );
     node["amr"]["enable"] = true;
+    if constexpr ( 2 * sharp_halo_width > 16 )
+        node["amr"]["block_cells"] = std::array<int, 2>{ 32, 32 };
     CHECK( parse().amr.effectiveMaxLevel() == 1 );
 
     node["multiphase"]["interface_width"] = 0.01;
@@ -570,9 +587,7 @@ TEST_CASE(
     "Sharp AMR protects interface donors during refinement and coarsening",
     "[sharp_interface][amr][mpi]" )
 {
-    auto cfg = test::sharp::input( 64 );
-    cfg.amr.enabled = true;
-    cfg.amr.max_level = 1;
+    auto cfg = test::sharp::input( 64, 1 );
     cfg.amr.safety_zone = 0;
     cfg.amr.regrid_interval = 2;
     cfg.eos_params.surface_tension = 0.0;
@@ -597,7 +612,7 @@ TEST_CASE(
         for ( int i = ng; i < ng + solver.mesh().blockCells()[0]; ++i )
             for ( int j = ng; j < ng + solver.mesh().blockCells()[1]; ++j )
                 if ( std::abs( u( b, i, j, ModelType::ConservedIndex::phi ) ) <=
-                         4.0 * dx( b, 0 ) &&
+                         ng * dx( b, 0 ) &&
                      level != 1 )
                     ++bad;
     }
@@ -621,9 +636,7 @@ TEST_CASE(
 TEST_CASE( "Sharp adaptive oscillation agrees across MPI decompositions",
            "[sharp_interface][amr][mpi][decomposition]" )
 {
-    auto cfg = test::sharp::input( 64 );
-    cfg.amr.enabled = true;
-    cfg.amr.max_level = 1;
+    auto cfg = test::sharp::input( 64, 1 );
     cfg.amr.safety_zone = 0;
     cfg.amr.regrid_interval = 3;
     cfg.two_phase.strain_rate = 2.5;
@@ -648,9 +661,7 @@ TEST_CASE( "Sharp adaptive oscillation agrees across MPI decompositions",
 TEST_CASE( "Sharp pure-phase AMR synchronizes fluxes conservatively",
            "[sharp_interface][amr][mpi][conservation]" )
 {
-    auto cfg = test::sharp::input( 32 );
-    cfg.amr.enabled = true;
-    cfg.amr.max_level = 1;
+    auto cfg = test::sharp::input( 32, 1 );
     cfg.amr.safety_zone = 0;
     cfg.amr.regrid_interval = 0;
     cfg.two_phase.radius = 10.0;

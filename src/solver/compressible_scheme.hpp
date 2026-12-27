@@ -55,8 +55,9 @@ using RiemannType =
 #if defined( HELIOSK_MODEL_TWO_PHASE ) &&                                      \
     defined( HELIOSK_TWO_PHASE_RECONSTRUCTION )
 using ReconstructorType = hydro::HELIOSK_TWO_PHASE_RECONSTRUCTION;
-#elif defined( HELIOSK_MODEL_TWO_PHASE ) ||                                    \
-    defined( HELIOSK_MODEL_SHARP_INTERFACE )
+#elif defined( HELIOSK_MODEL_SHARP_INTERFACE )
+using ReconstructorType = hydro::HELIOSK_SHARP_RECONSTRUCTION;
+#elif defined( HELIOSK_MODEL_TWO_PHASE )
 using ReconstructorType = hydro::Weno1;
 #elif defined( HELIOSK_GAS_RECONSTRUCTION )
 using ReconstructorType = hydro::HELIOSK_GAS_RECONSTRUCTION;
@@ -67,6 +68,10 @@ using ReconstructorType = hydro::Weno7JS;
 //! Curvature at both cells adjacent to a face requires two ghost layers.
 inline constexpr int two_phase_halo_width =
     std::max( 2, ReconstructorType::requiredNumGhost() );
+#elif defined( HELIOSK_MODEL_SHARP_INTERFACE )
+//! The outermost ghost state on a face stencil needs its own donor stencil.
+inline constexpr int sharp_halo_width =
+    2 * std::max( 2, ReconstructorType::requiredNumGhost() );
 #endif
 
 //! Explicit ODE time integrator.

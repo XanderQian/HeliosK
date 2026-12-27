@@ -71,7 +71,7 @@ struct EulerFace
     }();
 
     static constexpr bool transverse_sensor =
-        requires { Riemann::pressureJump( Scalar{}, Scalar{} ); };
+        requires { Riemann::pressureJump( Scalar{}, Scalar{}, params ); };
 
     KOKKOS_INLINE_FUNCTION void inviscidFlux(
         const Scalar ( &primitive )[2 * Reconstruction::requiredNumGhost()]
@@ -104,7 +104,7 @@ struct EulerFace
             constexpr int p = Model::PrimitiveIndex::p;
             constexpr int dim = State::rank - 2;
             jump = Riemann::pressureJump( primitive[radius - 1][p],
-                                          primitive[radius][p] );
+                                          primitive[radius][p], params );
             for ( int side = 0; side < 2; ++side )
                 for ( int d = 0; d < dim; ++d )
                 {
@@ -120,7 +120,7 @@ struct EulerFace
                         jump = Kokkos::max( jump,
                                             Riemann::pressureJump(
                                                 primitive[radius - 1 + side][p],
-                                                neighbor[p] ) );
+                                                neighbor[p], params ) );
                     }
                 }
         }
@@ -182,7 +182,9 @@ struct EulerFace
             Riemann::solve( params, pl, pr, Dir, flux );
     }
 
-    KOKKOS_INLINE_FUNCTION void operator()( int b, int i, int j,
+    //! Return the flux limiter fraction so a material interface can count
+    //! a limited face only once even when both phases require limiting.
+    KOKKOS_INLINE_FUNCTION Scalar evaluate( int b, int i, int j,
                                             int k = 0 ) const
     {
         constexpr int ncons = Model::ncons();
@@ -211,6 +213,7 @@ struct EulerFace
         }
         Scalar flux[ncons];
         inviscidFlux( primitive, b, i, j, k, flux );
+        Scalar theta = 1;
         if constexpr ( total_flux )
         {
             constexpr std::size_t dim = State::rank - 2;
@@ -231,19 +234,26 @@ struct EulerFace
                 Scalar beta = 0, velocity = 0;
                 for ( std::size_t d = 0; d < dim; ++d )
                     beta += 2 * step * inv_dx( b, d );
-                const Scalar theta = hydro::limitFlux<Model>(
+                theta = hydro::limitFlux<Model>(
                     left, right, flux, velocity, Dir, beta, params,
                     primitive[radius - 1], primitive[radius] );
-                if ( theta != 1 && counts.data() )
-                {
-                    Kokkos::atomic_add( &counts( 1 ), 1ULL );
-                    if ( theta < 0 )
-                        Kokkos::atomic_add( &counts( 2 ), 1ULL );
-                }
             }
         }
         for ( int c = 0; c < ncons; ++c )
             mesh::component( f, b, i, j, k, c ) = flux[c];
+        return theta;
+    }
+
+    KOKKOS_INLINE_FUNCTION void operator()( int b, int i, int j,
+                                            int k = 0 ) const
+    {
+        const Scalar theta = evaluate( b, i, j, k );
+        if ( theta != 1 && counts.data() )
+        {
+            Kokkos::atomic_add( &counts( 1 ), 1ULL );
+            if ( theta < 0 )
+                Kokkos::atomic_add( &counts( 2 ), 1ULL );
+        }
     }
 };
 

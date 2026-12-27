@@ -10,6 +10,7 @@
 #include "hydro/riemann/hllc.hpp"
 #include "hydro/riemann/wave_speed/roe_average.hpp"
 #include "model/eos/ideal_gas.hpp"
+#include "model/eos/stiffened_gas.hpp"
 
 namespace heliosk
 {
@@ -20,7 +21,8 @@ namespace riemann
 //! add shear and contact dissipation on transverse faces as well, where the
 //! normal Mach number alone cannot distinguish a shock from smooth flow.
 template <class M>
-    requires std::same_as<typename M::EOSType, model::eos::IdealGas>
+    requires std::same_as<typename M::EOSType, model::eos::IdealGas> ||
+             std::same_as<typename M::EOSType, model::eos::StiffenedGas>
 struct AllSpeedHLLC
 {
     using ModelType = M;
@@ -32,6 +34,18 @@ struct AllSpeedHLLC
     KOKKOS_INLINE_FUNCTION static Scalar pressureJump( Scalar a, Scalar b )
     {
         return Kokkos::abs( a - b ) / ( a + b );
+    }
+
+    //! Measure a pressure difference against the acoustic pressure scale.
+    KOKKOS_INLINE_FUNCTION static Scalar pressureJump( Scalar a, Scalar b,
+                                                       const Params& params )
+    {
+        if constexpr ( std::same_as<typename M::EOSType,
+                                    model::eos::StiffenedGas> )
+            return Kokkos::abs( a - b ) / ( ( a + params.pressure_offset ) +
+                                            ( b + params.pressure_offset ) );
+        else
+            return pressureJump( a, b );
     }
 
     KOKKOS_INLINE_FUNCTION static void solve( const Params& params,
@@ -48,7 +62,7 @@ struct AllSpeedHLLC
     {
         constexpr int p = M::PrimitiveIndex::p;
         const Scalar jump =
-            Kokkos::max( nearby_jump, pressureJump( l[p], r[p] ) );
+            Kokkos::max( nearby_jump, pressureJump( l[p], r[p], params ) );
         if ( jump >= 0.25 )
         {
             Shock::solve( params, l, r, dir, flux, speed );

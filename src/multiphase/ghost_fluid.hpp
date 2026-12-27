@@ -13,6 +13,7 @@
 #include "finite_volume/euler_flux.hpp"
 #include "hydro/acoustics/adiabatic.hpp"
 #include "hydro/positivity.hpp"
+#include "hydro/riemann/all_speed_hllc.hpp"
 #include "hydro/riemann/hllc.hpp"
 #include "hydro/riemann/wave_speed/roe_average.hpp"
 #include "math/slope_limiter.hpp"
@@ -234,30 +235,45 @@ KOKKOS_INLINE_FUNCTION Scalar liquidAreaFraction( Scalar phi, Scalar gx,
 template <class View>
 KOKKOS_INLINE_FUNCTION bool
 extendGhostPhase( const View& u, int b, int i, int j, Scalar phi, Scalar dx,
-                  Scalar dy, const M::Params& params, Scalar radius = 0 )
+                  Scalar dy, const M::Params& params, Scalar radius, int width )
 {
-    const int ni = u.extent_int( 1 ), nj = u.extent_int( 2 );
     const int inactive = phi >= 0.0 ? 1 : 0;
+    const auto donor = [&]( int di, int dj )
+    {
+        return ( u( b, i + di, j + dj, M::ConservedIndex::phi ) >= 0 ) !=
+               ( phi >= 0 );
+    };
+    // Advection can stretch phi between reinitializations. Outside the
+    // nominal band, check the axial stencils and the four diagonal cells
+    // used by the transverse pressure sensor before skipping an extension.
+    if ( Kokkos::abs( phi ) > 4 * Kokkos::max( dx, dy ) )
+    {
+        bool crossing = donor( -1, -1 ) || donor( -1, 1 ) || donor( 1, -1 ) ||
+                        donor( 1, 1 );
+        for ( int d = 1; d <= width && !crossing; ++d )
+            crossing = donor( -d, 0 ) || donor( d, 0 ) || donor( 0, -d ) ||
+                       donor( 0, d );
+        if ( !crossing )
+            return true;
+    }
     Scalar extrapolated[4]{};
     Scalar weights = 0.0;
-    for ( int di = -2; di <= 2; ++di )
-        for ( int dj = -2; dj <= 2; ++dj )
-        {
-            const int ii = i + di, jj = j + dj;
-            if ( ii < 0 || ii >= ni || jj < 0 || jj >= nj ||
-                 ( di == 0 && dj == 0 ) )
-                continue;
-            if ( ( u( b, ii, jj, M::ConservedIndex::phi ) >= 0.0 ? 0 : 1 ) !=
-                 inactive )
-                continue;
-            Scalar p[4];
-            phasePrimitive( u, b, ii, jj, inactive, p, params );
-            const Scalar weight =
-                1.0 / ( di * di * dx * dx + dj * dj * dy * dy );
-            for ( int c = 0; c < 4; ++c )
-                extrapolated[c] += weight * p[c];
-            weights += weight;
-        }
+    // Preserve the original near-interface donors. Only reach farther
+    // when a wider face stencil needs a more distant ghost state.
+    for ( int reach = 2; reach <= width && weights == 0; ++reach )
+        for ( int di = -reach; di <= reach; ++di )
+            for ( int dj = -reach; dj <= reach; ++dj )
+            {
+                if ( !donor( di, dj ) )
+                    continue;
+                Scalar p[4];
+                phasePrimitive( u, b, i + di, j + dj, inactive, p, params );
+                const Scalar weight =
+                    1.0 / ( di * di * dx * dx + dj * dj * dy * dy );
+                for ( int c = 0; c < 4; ++c )
+                    extrapolated[c] += weight * p[c];
+                weights += weight;
+            }
     if ( weights == 0.0 )
         return true;
     for ( int c = 0; c < 4; ++c )
@@ -305,7 +321,7 @@ struct PhaseExtension
     Kokkos::View<Scalar**, Kokkos::LayoutRight, typename Field::FieldMemory>
         spacing;
     M::Params params;
-    int ng;
+    int ng, width;
     int* phase_error;
     Kokkos::View<const int*, typename Field::FieldMemory> radial;
 
@@ -324,8 +340,8 @@ struct PhaseExtension
             radial.data() ? ( radial( b ) + j + 0.5 ) * dy : 0;
         u( b, i, j, M::ConservedIndex::alpha ) =
             liquidAreaFraction( phi, gx, gy, dx, dy, radius );
-        if ( Kokkos::abs( phi ) <= 4.0 * Kokkos::fmax( dx, dy ) &&
-             !extendGhostPhase( u, b, i, j, phi, dx, dy, params, radius ) )
+        if ( !extendGhostPhase( u, b, i, j, phi, dx, dy, params, radius,
+                                width ) )
             bad |= invalid_extension;
 
         // Check both material states after the local extension. Neighbours
@@ -352,7 +368,7 @@ struct PhaseExtension
 };
 
 //! Ordinary execution reduces the same bits for the MPI exchange.
-template <class Field, class Mesh>
+template <class Reconstruction, class Field, class Mesh>
 int extendPhaseStates( Field& state, const Mesh& mesh, const M::Params& params,
                        const typename Field::ExecutionSpace& exec = {},
                        int* phase_error = nullptr )
@@ -365,10 +381,15 @@ int extendPhaseStates( Field& state, const Mesh& mesh, const M::Params& params,
     using Policy = Kokkos::MDRangePolicy<
         typename Field::ExecutionSpace, Kokkos::Rank<3>, Kokkos::IndexType<int>,
         Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
-    const Policy cells( exec, { 0, 1, 1 },
-                        { mesh.numLocalBlocks(), ni - 1, nj - 1 } );
-    const PhaseExtension<Field> extend{ u,  spacing,     params,
-                                        ng, phase_error, mesh.radialIndices() };
+    constexpr int width = std::max( 2, Reconstruction::requiredNumGhost() );
+    const int margin = ng - width;
+    if ( margin < width )
+        throw std::invalid_argument(
+            "Insufficient halo for sharp phase extension" );
+    const Policy cells( exec, { 0, margin, margin },
+                        { mesh.numLocalBlocks(), ni - margin, nj - margin } );
+    const PhaseExtension<Field> extend{
+        u, spacing, params, ng, width, phase_error, mesh.radialIndices() };
     if ( phase_error )
     {
         Kokkos::parallel_for( "sharp_ghost_states", cells, extend );
@@ -380,9 +401,9 @@ int extendPhaseStates( Field& state, const Mesh& mesh, const M::Params& params,
     return invalid;
 }
 
-//! The two MC reconstructions share their cell-centred states. Keep the
-//! conserved values for the positivity test on the same face.
-template <int Dir, class Field, class Faces, class Mesh>
+//! Reconstruct each material on its own Euler stencil, including the
+//! extended states. Only an interface face needs both numerical fluxes.
+template <int Dir, class Reconstruction, class Field, class Faces, class Mesh>
 void computeFlux( const Field& state, Faces& faces, const Mesh& mesh,
                   const M::Params& params, TimeStep dt,
                   const typename Field::ExecutionSpace& exec = {} )
@@ -393,6 +414,28 @@ void computeFlux( const Field& state, Faces& faces, const Mesh& mesh,
     const auto counts = faces.limitCounts();
     const auto inv_dx =
         mesh.template blockInvCellSizes<typename Field::FieldMemory>();
+    using Wave = riemann::RoeAverage<Phase, hydro::Adiabatic<Phase>>;
+    using Riemann = std::conditional_t<
+        std::same_as<Reconstruction, hydro::HybridCentralWeno>,
+        riemann::AllSpeedHLLC<Phase>, riemann::HLLC<Phase, Wave>>;
+    const auto physical =
+        mesh.template physicalBoundaryMasks<typename Field::FieldMemory>();
+    const auto phase_flux = [&]( int offset, const Phase::Params& material )
+    {
+        const Kokkos::pair<int, int> range{ offset,
+                                            offset + M::phase_components };
+        auto cells =
+            Kokkos::subview( u, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL, range );
+        auto flux =
+            Kokkos::subview( f, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL, range );
+        return finite_volume::EulerFace<Dir, Phase, Reconstruction, Riemann,
+                                        decltype( cells ), decltype( flux ),
+                                        decltype( counts ), decltype( inv_dx )>{
+            cells,  flux, material, counts,
+            inv_dx, dt,   physical, mesh.haloWidth() };
+    };
+    const auto liquid = phase_flux( 0, params.liquid );
+    const auto gas = phase_flux( M::phase_components, params.gas );
     using FacesPolicy = Kokkos::MDRangePolicy<
         typename Field::ExecutionSpace, Kokkos::Rank<3>,
         Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
@@ -405,9 +448,6 @@ void computeFlux( const Field& state, Faces& faces, const Mesh& mesh,
             const int il = i - di, jl = j - dj;
             const int left_phase = u( b, il, jl, phi ) >= 0.0 ? 0 : 1;
             const int right_phase = u( b, i, j, phi ) >= 0.0 ? 0 : 1;
-            const Scalar step = dt;
-            const Scalar beta =
-                2 * step * inv_dx( b, 0 ) + 2 * step * inv_dx( b, 1 );
             Scalar theta = 1;
             f( b, i, j, phi ) = 0;
             f( b, i, j, M::ConservedIndex::alpha ) = 0;
@@ -420,45 +460,8 @@ void computeFlux( const Field& state, Faces& faces, const Mesh& mesh,
                         f( b, i, j, offset + c ) = 0;
                     continue;
                 }
-                const auto material = phase == 0 ? params.liquid : params.gas;
-                Scalar ql[n], qr[n], pl[n], pr[n], minus[n], plus[n];
-                for ( int c = 0; c < n; ++c )
-                {
-                    ql[c] = u( b, il, jl, offset + c );
-                    qr[c] = u( b, i, j, offset + c );
-                }
-                Phase::consToPrim( ql, pl, material );
-                Phase::consToPrim( qr, pr, material );
-                phasePrimitive( u, b, il - di, jl - dj, phase, minus, params );
-                phasePrimitive( u, b, i + di, j + dj, phase, plus, params );
-                Scalar left[n], right[n], flux[n];
-                for ( int c = 0; c < n; ++c )
-                {
-                    const Scalar dl = pl[c] - minus[c];
-                    const Scalar dc = pr[c] - pl[c];
-                    const Scalar dr = plus[c] - pr[c];
-                    left[c] = pl[c] + 0.5 * math::minmod(
-                                                math::minmod( 2 * dl, 2 * dc ),
-                                                0.5 * ( dl + dc ) );
-                    right[c] = pr[c] - 0.5 * math::minmod(
-                                                 math::minmod( 2 * dc, 2 * dr ),
-                                                 0.5 * ( dc + dr ) );
-                }
-                hydro::limitFaceState<Phase>( pl, left, material );
-                hydro::limitFaceState<Phase>( pr, right, material );
-                using Wave =
-                    riemann::RoeAverage<Phase, hydro::Adiabatic<Phase>>;
-                riemann::HLLC<Phase, Wave>::solve( material, left, right, Dir,
-                                                   flux );
-                if ( step > 0 )
-                {
-                    Scalar velocity = 0;
-                    const Scalar limited = hydro::limitFlux<Phase>(
-                        ql, qr, flux, velocity, Dir, beta, material, pl, pr );
-                    theta = Kokkos::min( theta, limited );
-                }
-                for ( int c = 0; c < n; ++c )
-                    f( b, i, j, offset + c ) = flux[c];
+                const auto& phase_face = phase == 0 ? liquid : gas;
+                theta = Kokkos::min( theta, phase_face.evaluate( b, i, j ) );
             }
             // An interface can limit two phase fluxes on one physical face.
             if ( theta < 1 )
@@ -490,14 +493,14 @@ KOKKOS_INLINE_FUNCTION Scalar upwindDerivative( const View& u, int b, int i,
            h;
 }
 
-template <class Field, class FaceFlux, class Mesh>
+template <class Reconstruction, class Field, class FaceFlux, class Mesh>
 void computeRhs( Field& rhs, const Field& state, FaceFlux& faces,
                  const Mesh& mesh, const M::Params& params, TimeStep dt = 0,
                  const typename Field::ExecutionSpace& exec = {} )
 {
     // Both phases are limited before restricting fine fluxes to coarse faces.
-    computeFlux<0>( state, faces, mesh, params, dt, exec );
-    computeFlux<1>( state, faces, mesh, params, dt, exec );
+    computeFlux<0, Reconstruction>( state, faces, mesh, params, dt, exec );
+    computeFlux<1, Reconstruction>( state, faces, mesh, params, dt, exec );
     faces.synchronize( exec );
     const auto radial = mesh.radialIndices();
     const auto u = state.view(), r = rhs.view();

@@ -13,11 +13,11 @@ center. They are never interpolated with a smoothed material indicator.
 * An iterative two-material Riemann problem is solved along the outward liquid
   normal with `p_liquid - p_gas = sigma * curvature` and a common interface
   normal velocity. Shock and rarefaction wave curves use each material's EOS.
-* Riemann ghost states provide the boundary data for each phase. Phase fluxes
-  use HLLC with MC-limited MUSCL reconstruction. Both traces share a four-cell
-  stencil. Each phase present at the face is limited for positivity before
-  coarse/fine flux synchronization. Only a phase's physical cells receive its
-  Euler RHS. There is no CSF force or diffuse-mixture pressure law.
+* Riemann ghost states provide the boundary data for each phase. The default
+  scheme uses HLLC with MC-limited MUSCL reconstruction. Each phase present
+  at the face is limited for positivity before coarse/fine flux synchronization.
+  Only a phase's physical cells receive its Euler RHS. There is no CSF force
+  or diffuse-mixture pressure law.
 * The signed-distance field is advected using the interface normal velocity,
   second-order limited upwind derivatives, and the same SSPRK3 time integrator.
 * Narrow-band Godunov reinitialization is performed periodically. Cells adjacent
@@ -46,6 +46,51 @@ Phase change is outside this formulation. Laser deposition, IBM and viscous/ther
 explicitly rejected for this model. Existing diffuse-interface laser cases
 remain a separate `two_phase` build.
 
+## Face reconstruction
+
+Set `HELIOSK_SHARP_RECONSTRUCTION` at build time to select the reconstruction
+for both liquid and gas. The default `MusclMC` uses a monotonized central
+limiter. Each phase uses its own states and ghost extensions. The choice
+leaves the two-material Riemann solve, signed-distance advection and
+reinitialization unchanged.
+
+To run the [oscillating drop](../examples/oscillating_drop_sharp_2d.yaml)
+with WENO5-Z after [building the dependencies](guide.md#cpu-build), use
+
+```bash
+conda activate hpc
+cmake --preset release -B build/sharp-weno5z \
+  -DKokkos_DIR="$PWD/extern_libs/install/kokkos/lib/cmake/Kokkos" \
+  -DHELIOSK_MODEL=sharp_interface -DHELIOSK_DIM=2 \
+  -DHELIOSK_SHARP_RECONSTRUCTION=Weno5Z
+cmake --build build/sharp-weno5z --target heliosk --parallel 2
+OMP_NUM_THREADS=1 ./build/sharp-weno5z/heliosk examples/oscillating_drop_sharp_2d.yaml
+```
+
+`CharacteristicWeno5Z` reconstructs the acoustic, entropy and shear waves
+of each phase. `HybridCentralWeno` uses a central flux in smooth regions.
+Elsewhere the [hydro smoothness sensor](spatial_discretization.md#characteristics-and-shock-detection)
+selects characteristic WENO5-Z, characteristic WENO3-Z or first-order
+states for `AllSpeedHLLC`. For a stiffened gas the characteristic speeds
+and pressure sensor use the phase's shifted pressure `p + p_inf`.
+
+The halo width per side is `H = 2 * max(2, requiredNumGhost())`. It covers
+both the face stencil and the donor cells needed to extend the other phase.
+The extension first looks for physical donors within two cells. If it finds
+none, it expands the search one layer at a time up to the stencil radius.
+It also checks for sign changes beyond the usual distance band so that a
+stretched Level Set cannot leave a stale state on a wide stencil.
+
+On each refined axis, `amr.block_cells` must be even, divide the root cell
+count and span at least `2H` cells.
+
+| Ghost layers H | Minimum cells per refined axis | Supported values |
+| ---: | ---: | --- |
+| 4 | 8 | `MusclMC` (default), `Weno1`, `Linear`, `Upwind3`, `Weno3JS`, `Weno3Z`, `Weno3N`, `Weno3FP` |
+| 6 | 12 | `Upwind5`, `Weno5JS`, `Weno5Z`, `Weno6CU`, `Weno6CUM1`, `Weno6CUM2`, `Teno5`, `Teno5A`, `Teno6`, `Teno6A`, `CharacteristicWeno5Z`, `HybridCentralWeno` |
+| 8 | 16 | `Weno7JS`, `Weno7Z` |
+| 10 | 20 | `Weno9JS` |
+
 ## Oscillating-drop input
 
 `examples/oscillating_drop_sharp_2d.yaml` uses the ALPACA quarter-domain
@@ -66,13 +111,16 @@ and `reinitialization_cfl`. An interval of zero disables reinitialization.
 
 For single-rank runs on CUDA 12.4 or newer, set `amr.cuda_graph: true`
 to [replay the full SSPRK3 step](guide.md#cuda-graph-replay). Each replay
-includes ghost-fluid extension and checks both phase states before the
-MUSCL–HLLC fluxes. The distance sweeps run only on scheduled steps.
+includes ghost-fluid extension and checks both phase states before computing
+the phase fluxes. The distance sweeps run only on scheduled steps.
 After a mesh change, one ordinary step prepares the new halo maps.
 
 The example defaults to a uniform 128 by 128 grid with `amr.enable: false`.
-Set `amr.enable: true` to use the retained `max_level: 1` configuration (finest
-spacing 1/256), with 16 by 16 cells per block and regridding every 20 steps.
+Its 16 by 16 blocks fit every scheme on the uniform grid. Set `amr.enable: true`
+for one refinement level (finest spacing 1/256) and regridding every 20 steps.
+With `Weno9JS` and AMR, set `amr.block_cells: [32, 32]` to meet the 20-cell
+minimum while dividing the 128-cell root grid evenly.
+
 Signed-distance interface blocks and their ghost/curvature/reinitialization
 stencils stay at the finest level; pure-phase regions use the Lohner indicator.
 Euler flux restriction synchronizes coarse/fine faces. State transfer checks
@@ -157,10 +205,8 @@ processes. These cover nonlinear interface Riemann states and Laplace balance,
 exact planar cut areas, unmixed physical output, resting and translating drops,
 anchored reinitialization, curvature refinement, rejected unsupported input,
 and agreement between serial and distributed evolution of an interface crossing
-the MPI partition. Four ghost layers cover MUSCL's two-cell stencil plus the
-two-cell phase-extension radius. This build configures the Cabana halo capacity
-for ten stored components; the default component capacity of other models is
-unchanged.
+the MPI partition. These runs used the default `MusclMC` scheme with four
+ghost layers covering the two-cell stencil and the two-cell phase extension.
 
 The 128 by 128 configuration completed a short run to t=0.002 and wrote three
 readable snapshots. The following uniform-grid checks ran to t=1, writing 101

@@ -354,10 +354,17 @@ the full stage update with that flux.
 | `sharp_interface` | A signed-distance zero contour with separate liquid and gas states | [Ghost fluid method](sharp_interface.md) |
 | `ins_vof` | Piecewise linear interface reconstruction and a pressure projection | [Geometric VOF](ins_vof/README.md) |
 
+Choose face reconstruction at build time with
+[`HELIOSK_TWO_PHASE_RECONSTRUCTION`](two_phase.md#face-reconstruction)
+for the diffuse model (default `Weno1`) or
+[`HELIOSK_SHARP_RECONSTRUCTION`](sharp_interface.md#face-reconstruction)
+for the Ghost Fluid model (default `MusclMC`).
+
 The [oscillating drop comparison](oscillating_drop.md) documents the
 diffuse-interface setup and the expected periods. The
 [sharp-interface case](../examples/oscillating_drop_sharp_2d.yaml) also
-supports one refinement level on top of its 128 × 128 mesh.
+supports one refinement level on top of its 128 × 128 mesh. If you enable
+AMR with `Weno9JS` in that case, set `amr.block_cells: [32, 32]`.
 
 The 3D incompressible model supports CPU MPI and single-rank CUDA. To run the
 [static tin droplet](../examples/tin_static_3d.yaml) on eight ranks, use
