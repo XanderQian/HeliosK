@@ -141,7 +141,11 @@ TEMPLATE_TEST_CASE(
                 }
             }
     Kokkos::deep_copy( state.view(), u );
-    REQUIRE( sharp::extendPhaseStates<TestType>( state, mesh, params ) == 0 );
+    Kokkos::View<int, MemorySpace> phase_error( "phase_error" );
+    sharp::extendPhaseStates<TestType>( state, mesh, params, {},
+                                        phase_error.data() );
+    REQUIRE( Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{},
+                                                  phase_error )() == 0 );
     sharp::computeFlux<0, TestType>( state, faces, mesh, params, 1.e-5 );
     Kokkos::deep_copy( u, state.view() );
     const auto flux = Kokkos::create_mirror_view_and_copy(

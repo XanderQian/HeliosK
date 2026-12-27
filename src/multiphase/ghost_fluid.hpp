@@ -348,9 +348,9 @@ struct PhaseExtension
     int* phase_error;
     Kokkos::View<const int*, typename Field::FieldMemory> radial;
 
-    KOKKOS_INLINE_FUNCTION void operator()( int b, int i, int j,
-                                            int& bad ) const
+    KOKKOS_INLINE_FUNCTION void operator()( int b, int i, int j ) const
     {
+        int bad = 0;
         const Scalar dx = spacing( b, 0 ), dy = spacing( b, 1 );
         const Scalar phi = u( b, i, j, M::ConservedIndex::phi );
         const Scalar gx = ( u( b, i + 1, j, M::ConservedIndex::phi ) -
@@ -378,23 +378,17 @@ struct PhaseExtension
             if ( !hydro::isAdmissibleState<M>( q, params ) )
                 bad |= invalid_material;
         }
-    }
-
-    //! During replay only failing cells publish error bits on the device.
-    KOKKOS_INLINE_FUNCTION void operator()( int b, int i, int j ) const
-    {
-        int bad = 0;
-        ( *this )( b, i, j, bad );
         if ( bad )
             Kokkos::atomic_fetch_or( phase_error, bad );
     }
 };
 
-//! Ordinary execution reduces the same bits for the MPI exchange.
+//! Use the same arithmetic for ordinary and captured ghost extensions.
+//! Only failing cells publish bits to the caller's zeroed error flag.
 template <class Reconstruction, class Field, class Mesh>
-int extendPhaseStates( Field& state, const Mesh& mesh, const M::Params& params,
-                       const typename Field::ExecutionSpace& exec = {},
-                       int* phase_error = nullptr )
+void extendPhaseStates( Field& state, const Mesh& mesh, const M::Params& params,
+                        const typename Field::ExecutionSpace& exec,
+                        int* phase_error )
 {
     const auto u = state.view();
     const auto spacing =
@@ -413,15 +407,7 @@ int extendPhaseStates( Field& state, const Mesh& mesh, const M::Params& params,
                         { mesh.numLocalBlocks(), ni - margin, nj - margin } );
     const PhaseExtension<Field> extend{
         u, spacing, params, ng, width, phase_error, mesh.radialIndices() };
-    if ( phase_error )
-    {
-        Kokkos::parallel_for( "sharp_ghost_states", cells, extend );
-        return 0;
-    }
-    int invalid = 0;
-    Kokkos::parallel_reduce( "sharp_ghost_states", cells, extend,
-                             Kokkos::BOr<int>( invalid ) );
-    return invalid;
+    Kokkos::parallel_for( "sharp_ghost_states", cells, extend );
 }
 
 //! Reconstruct each material on its own Euler stencil, including the
