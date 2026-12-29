@@ -94,7 +94,12 @@ void readBoundaryFace( const YAML::Node& bc, SimulationInput& cfg, int d,
                            type == Condition::CharacteristicFarfield;
     const auto table = bc[tag + "_profile"];
     const auto sponge = bc[tag + "_sponge"];
-#if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
+#ifdef HELIOSK_MODEL_FEOS
+    if ( total || outlet || primitive || wall || table || sponge )
+        fail(
+            " requires an ideal gas or prescribed thermodynamic state. "
+            "FEOS supports zero_gradient, symmetry, wall and periodic faces" );
+#elif defined( HELIOSK_MODEL_TWO_PHASE ) ||                                    \
     defined( HELIOSK_MODEL_SHARP_INTERFACE )
     if ( total || outlet || type == Condition::CharacteristicFarfield ||
          type == Condition::SupersonicInlet || type == Condition::MovingWall ||
@@ -163,6 +168,7 @@ void readBoundaryFace( const YAML::Node& bc, SimulationInput& cfg, int d,
         {
             const auto state =
                 boundaryState( values, cfg.eos_params, key + "_prim" );
+#ifndef HELIOSK_MODEL_FEOS
             if ( type == Condition::SupersonicInlet )
             {
                 const Scalar inward = ( side == 0 ? 1 : -1 ) * values[P::u + d];
@@ -170,6 +176,7 @@ void readBoundaryFace( const YAML::Node& bc, SimulationInput& cfg, int d,
                                             values[P::p] / values[P::rho] ) ) )
                     fail( " requires supersonic inward normal velocity" );
             }
+#endif
             if ( !table && type != Condition::CharacteristicFarfield )
                 faces.fixed_states[f] = state;
         }
@@ -203,6 +210,7 @@ void readBoundaryFace( const YAML::Node& bc, SimulationInput& cfg, int d,
             for ( std::size_t k = 0; k < count; ++k )
                 values[k] = entry[k + 1] = row[k + 1].as<Scalar>();
             validate( values );
+#ifndef HELIOSK_MODEL_FEOS
             // Supersonic samples need not give a supersonic interpolation.
             // Check the interior minimum of rho*u_n^2 - gamma*p. Its
             // derivative in the interpolation fraction is a*s^2 + b*s + c.
@@ -229,6 +237,7 @@ void readBoundaryFace( const YAML::Node& bc, SimulationInput& cfg, int d,
                     values[k] = std::lerp( prev[k + 1], values[k], s );
                 validate( values );
             }
+#endif
         }
     }
     else
@@ -348,7 +357,24 @@ SimulationInput parseNode( const YAML::Node& root )
                                   "nonperiodic axis at r=0" );
 
     // 3. EOS thermodynamic parameters.
-#if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
+#ifndef HELIOSK_MODEL_FEOS
+    if ( root["radiation"] || ( root["eos"] && root["eos"]["table"] ) )
+        throw std::runtime_error(
+            "tabulated radiation hydrodynamics requires HELIOSK_MODEL=feos" );
+#endif
+#ifdef HELIOSK_MODEL_FEOS
+    const auto eos = root["eos"];
+    if ( !eos || !eos.IsMap() || !eos["table"] || eos["gamma"] ||
+         root["multiphase"] ||
+         initial_conditions::normalizeCaseName( cfg.case_name ) !=
+             "laser_droplet" )
+        throw std::runtime_error(
+            "FEOS requires case laser_droplet and eos.table, without gamma or "
+            "multiphase data" );
+    cfg.eos_table = eos["table"].as<std::string>();
+    cfg.eos_params = EOSType::load( cfg.eos_table );
+    cfg.radiation = radiation::parseInput( root );
+#elif defined( HELIOSK_MODEL_TWO_PHASE ) ||                                    \
     defined( HELIOSK_MODEL_SHARP_INTERFACE )
     if ( initial_conditions::normalizeCaseName( cfg.case_name ) !=
          "two_phase_droplet" )
@@ -1083,7 +1109,17 @@ SimulationInput parseNode( const YAML::Node& root )
     if ( cfg.boundaries.spongeRate() > 0 && cfg.ibm.hasGeometry() )
         throw std::runtime_error(
             "boundary sponge layers cannot overlap an IBM calculation" );
+#ifdef HELIOSK_MODEL_FEOS
+    cfg.laser = laser::parseLaserInput( root, 0 );
+    const auto& drop = cfg.laser.droplet;
+    for ( const auto t : { drop.temperature, drop.ambient_temperature } )
+        if ( t < EOSType::minimumTemperature( cfg.eos_params ) ||
+             t > EOSType::maximumTemperature( cfg.eos_params ) )
+            throw std::runtime_error(
+                "initial temperature outside FEOS table" );
+#else
     cfg.laser = laser::parseLaserInput( root, cfg.eos_params.gamma );
+#endif
     if ( cfg.axisymmetric && cfg.laser.enabled )
         for ( const auto& beam : cfg.laser.beams )
             if ( beam.lens_position[1] != 0 || beam.target_position[1] != 0 ||
@@ -1141,11 +1177,14 @@ SimulationInput parseNode( const YAML::Node& root )
     if ( initial_conditions::normalizeCaseName( cfg.case_name ) ==
          "laser_droplet" )
     {
-        if ( !cfg.laser.enabled || !cfg.laser.droplet.enabled ||
-             cfg.laser.plasma.ionization_Z <= 0.0 )
+        if ( !cfg.laser.enabled || !cfg.laser.droplet.enabled )
             throw std::runtime_error(
-                "laser_droplet requires droplet parameters, enabled laser "
-                "and positive ionization_Z" );
+                "laser_droplet requires droplet parameters and enabled laser" );
+#ifndef HELIOSK_MODEL_FEOS
+        if ( cfg.laser.plasma.ionization_Z <= 0 )
+            throw std::runtime_error(
+                "laser_droplet requires positive ionization_Z" );
+#endif
         const auto& drop = cfg.laser.droplet;
         for ( std::size_t d = 0; d < Dim; ++d )
             if ( ( cfg.axisymmetric && d == 1

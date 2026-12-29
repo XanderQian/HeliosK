@@ -13,14 +13,14 @@ if(NOT HELIOSK_DIM STREQUAL "2" AND NOT HELIOSK_DIM STREQUAL "3")
 endif()
 
 # Each executable has exactly one field layout and time integration scheme.
-set(heliosk_models euler navier_stokes two_phase sharp_interface ins_vof)
+set(heliosk_models euler feos navier_stokes two_phase sharp_interface ins_vof)
 set(HELIOSK_MODEL "euler" CACHE STRING "Physical model compiled into heliosk")
 set_property(CACHE HELIOSK_MODEL PROPERTY STRINGS ${heliosk_models})
 if(NOT HELIOSK_MODEL IN_LIST heliosk_models)
   message(FATAL_ERROR "Unknown HELIOSK_MODEL '${HELIOSK_MODEL}'. Choose from ${heliosk_models}")
 endif()
-if(HELIOSK_MODEL STREQUAL "sharp_interface" AND NOT HELIOSK_DIM STREQUAL "2")
-  message(FATAL_ERROR "sharp_interface requires HELIOSK_DIM=2")
+if(HELIOSK_MODEL MATCHES "^(feos|sharp_interface)$" AND NOT HELIOSK_DIM STREQUAL "2")
+  message(FATAL_ERROR "${HELIOSK_MODEL} requires HELIOSK_DIM=2")
 elseif(HELIOSK_MODEL STREQUAL "ins_vof" AND NOT HELIOSK_DIM STREQUAL "3")
   message(FATAL_ERROR "ins_vof requires HELIOSK_DIM=3")
 endif()
@@ -165,7 +165,12 @@ elseif(HELIOSK_GAS_SCHEME STREQUAL "KineticEnergyPreserving" OR HELIOSK_GAS_SCHE
   target_compile_definitions(heliosk_core PUBLIC HELIOSK_GAS_RECONSTRUCTION=Weno1
     HELIOSK_GAS_FLUX=${HELIOSK_GAS_SCHEME})
 endif()
-if(HELIOSK_MODEL STREQUAL "navier_stokes")
+if(HELIOSK_MODEL STREQUAL "feos")
+  target_sources(heliosk_core PRIVATE src/model/eos/feos.cpp
+    src/radiation/opacity.cpp src/radiation/transport.cpp
+    src/linear_solver/multigrid.cpp)
+  target_compile_definitions(heliosk_core PUBLIC HELIOSK_MODEL_FEOS=1)
+elseif(HELIOSK_MODEL STREQUAL "navier_stokes")
   target_compile_definitions(heliosk_core PUBLIC HELIOSK_MODEL_NAVIER_STOKES=1)
 elseif(HELIOSK_MODEL STREQUAL "two_phase")
   target_compile_definitions(heliosk_core PUBLIC HELIOSK_MODEL_TWO_PHASE=1
@@ -194,6 +199,8 @@ set(heliosk_multiphase_sources
   test/laser/test_laser_source.cpp)
 set(heliosk_sharp_sources test/multiphase/test_ghost_fluid.cpp
   test/multiphase/test_sharp_reconstruction.cpp test/io/test_silo_time.cpp)
+set(heliosk_feos_sources test/model/eos/test_feos.cpp test/radiation/test_transport.cpp
+  test/solver/test_tin_ablation.cpp)
 file(GLOB heliosk_vof_sources RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
   CONFIGURE_DEPENDS "test/vof/*.cpp" "test/linear_solver/*.cpp")
 list(APPEND heliosk_vof_sources test/io/test_vof_checkpoint.cpp
@@ -206,15 +213,17 @@ elseif(HELIOSK_MODEL STREQUAL "two_phase")
   set(heliosk_test_sources ${heliosk_multiphase_sources})
 elseif(HELIOSK_MODEL STREQUAL "sharp_interface")
   set(heliosk_test_sources ${heliosk_sharp_sources})
+elseif(HELIOSK_MODEL STREQUAL "feos")
+  set(heliosk_test_sources ${heliosk_feos_sources} test/laser/test_helmholtz.cpp)
 else()
   file(GLOB_RECURSE heliosk_test_sources RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
     CONFIGURE_DEPENDS "test/*.cpp")
   list(REMOVE_ITEM heliosk_test_sources ${heliosk_vof_sources} ${heliosk_sharp_sources}
-    test/solver/test_parallel_execution.cpp)
+    ${heliosk_feos_sources} test/solver/test_parallel_execution.cpp)
 endif()
 list(APPEND heliosk_test_sources test/math/test_vector.cpp test/math/test_slope_limiter.cpp
   test/io/test_plot_frame.cpp test/io/test_plot_series.cpp test/io/test_hdf5_writer.cpp)
-if(NOT HELIOSK_MODEL STREQUAL "ins_vof")
+if(NOT HELIOSK_MODEL MATCHES "^(ins_vof|feos)$")
   list(APPEND heliosk_test_sources test/model/eos/test_stiffened_gas.cpp
     test/solver/test_ssprk3_graph.cpp
     test/io/test_compressible_checkpoint.cpp
@@ -224,6 +233,11 @@ list(REMOVE_DUPLICATES heliosk_test_sources)
 add_executable(heliosk_tests test/solver/test_parallel_execution.cpp ${heliosk_test_sources})
 target_link_libraries(heliosk_tests PRIVATE heliosk_core Catch2::Catch2WithMain)
 include(Catch)
+if(HELIOSK_MODEL STREQUAL "feos")
+  target_compile_definitions(heliosk_tests PRIVATE HELIOSK_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+  catch_discover_tests(heliosk_tests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  return()
+endif()
 if(HELIOSK_MODEL STREQUAL "ins_vof")
   if(Kokkos_ENABLE_CUDA)
     add_test(NAME vof_cuda COMMAND heliosk_tests --order decl)

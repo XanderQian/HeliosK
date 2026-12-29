@@ -89,6 +89,16 @@ void initializeCaseByName( std::string_view name, const MeshType& mesh,
             TwoPhaseDroplet<M>{ two_phase_cfg, mesh.axisymmetric() } );
         return;
     }
+    else if constexpr ( model::eos::Tabulated<typename M::EOSType> )
+    {
+        if ( key != "laser_droplet" || !laser_cfg.droplet.enabled )
+            throw std::invalid_argument(
+                "FEOS requires a laser_droplet target" );
+        initializeCase(
+            mesh, state, params,
+            LaserDroplet<M>{ laser_cfg.plasma, laser_cfg.droplet } );
+        return;
+    }
     else if constexpr ( model::EulerFluxModel<M> )
     {
         if ( key == "laser_droplet" )

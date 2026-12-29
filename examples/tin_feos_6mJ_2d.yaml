@@ -1,0 +1,75 @@
+# Min et al., Comput. Phys. Commun. 302 (2024) 109242, Sec. 5.2.
+# Run from the repository root with HELIOSK_MODEL=feos, HELIOSK_DIM=2.
+# Axial and radial coordinates in m. The incident beam travels along +z.
+case: laser_droplet
+units:
+  system: SI
+mesh:
+  coordinates: axisymmetric
+  low: [0.0, 0.0]
+  high: [5.0e-4, 1.6e-4]
+  ncells: [400, 128]
+  periodic: [false, false]
+boundary:
+  lo: [zero_gradient, symmetry]
+  hi: [zero_gradient, zero_gradient]
+eos:
+  table: data/feos/sn_pte.bin
+droplet:
+  center: [2.5e-4, 0.0]
+  radius: 2.5e-5
+  interface_width: 0.0   # cell-center initialization only
+  density: 6900.0
+  temperature: 505.0
+  ambient_density: 1.0e-5  # tenuous Sn background in this single-material model
+  ambient_temperature: 2000.0
+time:
+  cfl: 0.3
+  max_time: 3.0e-8
+  max_steps: 20000
+output:
+  dir: output/tin_feos_6mJ
+  prefix: tin
+  plot_time_interval: 1.0e-9
+  merge_blocks: true
+plasma:
+  model: feos
+  atomic_mass_A: 118.69
+  T_floor: 320.0
+laser:
+  enabled: true
+  scheme: hybrid_helmholtz
+  critical_fraction: 0.9
+  p_fraction: 0.5   # unpolarized
+  Kds: 1.0
+  coupling: lie
+  dt_heating_cfl: 0.25
+  pulses:
+    - id: 0
+      type: gaussian
+      energy: 6.0e-3   # J, normalized over +/- 3 sigma
+      fwhm: 1.0e-8
+      peak_time: 1.5e-8
+  beams:
+    - id: 0
+      pulse_id: 0
+      wavelength: 1.064e-6
+      num_rays: 8192
+      grid_type: uniform_1d
+      profile: gaussian
+      lens_position: [-1.0e-5, 0.0]
+      target_position: [2.5e-4, 0.0]
+      lens_semi_axes: [1.0e-4]
+      target_semi_axes: [1.0e-4]
+      # I(r) proportional to exp(-2 r^2 / w^2), 100 um diameter at 1/e^2.
+      decay_radii: [3.535533905932738e-5]
+  diagnostics:
+    write_silo_fields: true
+    summary_csv: output/tin_feos_6mJ/laser_summary.csv
+radiation:
+  enabled: true
+  groups: 20
+  opacity_table: data/opacity/sn20.bin
+  vacuum_density: 1.0e-4
+  conduction: true
+  flux_limit: 0.1

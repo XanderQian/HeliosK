@@ -23,6 +23,9 @@
 #include "io/plot_schedule.hpp"
 #include "laser/laser_config.hpp"
 #include "model/compressible_state.hpp"
+#ifdef HELIOSK_MODEL_FEOS
+#include "radiation/transport.hpp"
+#endif
 
 namespace heliosk
 {
@@ -45,6 +48,10 @@ struct SimulationInput : CheckpointSchedule
     std::array<bool, Dim> decompose{};
 
     EOSParams eos_params{};
+#ifdef HELIOSK_MODEL_FEOS
+    std::string eos_table;
+    radiation::Config radiation{};
+#endif
     boundary::DomainBoundary<ModelType, Dim> boundaries{};
 
     Scalar cfl = 0.4;

@@ -34,6 +34,7 @@ enum class StateError
     Density,
     Composition,
     Pressure,
+    ThermalEnergy,
     Phase
 };
 
@@ -54,6 +55,19 @@ stateError( const Scalar* u, const typename M::Params& params ) noexcept
     if constexpr ( requires { M::validComposition( u ); } )
         if ( !M::validComposition( u ) )
             return StateError::Composition;
+    if constexpr ( model::eos::Tabulated<typename M::EOSType> )
+    {
+        // Cold Maxwell pressures can be far below the ideal-gas tolerance.
+        // The table guarantees positive pressure throughout this domain.
+        using C = typename M::ConservedIndex;
+        const Scalar rho = u[C::rho];
+        Scalar internal = u[C::E];
+        for ( std::size_t d = 0; d < Dim; ++d )
+            internal -= 0.5 * u[C::rhou + d] * u[C::rhou + d] / rho;
+        return M::EOSType::inRange( rho, internal, params )
+                   ? StateError::None
+                   : StateError::ThermalEnergy;
+    }
     Scalar p[M::nprim()];
     M::consToPrim( u, p, params );
     for ( int c = 0; c < M::nprim(); ++c )
@@ -101,6 +115,8 @@ KOKKOS_INLINE_FUNCTION Scalar limitFaceState( const Scalar* center,
                                               const typename M::Params& params )
 {
     using P = typename M::PrimitiveIndex;
+    constexpr Scalar min_p =
+        model::eos::Tabulated<typename M::EOSType> ? 0 : pressure_min;
     constexpr bool stiffened =
         std::same_as<typename M::Params, model::StiffenedMaterial>;
     Scalar pressure_offset = 0;
@@ -143,7 +159,7 @@ KOKKOS_INLINE_FUNCTION Scalar limitFaceState( const Scalar* center,
         if ( c == M::PrimitiveIndex::rho || c == M::PrimitiveIndex::p )
         {
             const Scalar bound =
-                c == M::PrimitiveIndex::rho ? density_min : pressure_min;
+                c == M::PrimitiveIndex::rho ? density_min : min_p;
             // Shift only for the pressure test. A constant p_inf cancels
             // in the slope and the face keeps its physical pressure.
             const Scalar offset = c == P::p ? pressure_offset : 0;
@@ -190,7 +206,7 @@ KOKKOS_INLINE_FUNCTION Scalar limitFaceState( const Scalar* center,
     else
     {
         if ( theta == 1 && face[P::rho] > density_min &&
-             face[P::p] + pressure_offset > pressure_min &&
+             face[P::p] + pressure_offset > min_p &&
              Kokkos::isfinite( face[P::p] + pressure_offset ) )
             return theta;
         theta *= 1.0 - 1.0e-6;

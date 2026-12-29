@@ -252,6 +252,47 @@ struct Primitive
 };
 
 //---------------------------------------------------------------------------//
+//! Single-fluid equilibrium diagnostics. The vapor fraction is a result of
+//! the Maxwell construction, never a transported volume fraction.
+template <model::PhysicalModel M>
+    requires model::eos::Tabulated<typename M::EOSType>
+struct Equilibrium
+{
+    using ModelType = M;
+    using Params = typename M::Params;
+    using EOS = typename M::EOSType;
+
+    KOKKOS_INLINE_FUNCTION static constexpr int ncomp() noexcept
+    {
+        return M::nprim() + 3;
+    }
+
+    static std::vector<std::string> names()
+    {
+        auto names = M::primitiveVarNames();
+        names.insert( names.end(),
+                      { "rho_e", "sound_speed", "vapor_mass_fraction" } );
+        return names;
+    }
+
+    KOKKOS_INLINE_FUNCTION static void evaluate( const Scalar* U, Scalar* out,
+                                                 const Params& params ) noexcept
+    {
+        M::consToPrim( U, out, params );
+        using C = typename M::ConservedIndex;
+        const Scalar rho = U[C::rho];
+        Scalar internal = U[C::E];
+        for ( std::size_t d = 0; d < Dim; ++d )
+            internal -= 0.5 * U[C::rhou + d] * out[M::PrimitiveIndex::u + d];
+        const Scalar t = EOS::temperature( rho, internal, params );
+        out[M::nprim()] = internal;
+        out[M::nprim() + 1] = Kokkos::sqrt(
+            EOS::soundSpeedSquaredAtTemperature( rho, t, params ) );
+        out[M::nprim() + 2] = EOS::vaporFraction( rho, t, params );
+    }
+};
+
+//---------------------------------------------------------------------------//
 //! Preset diagnostic bundle: density, pressure, sound speed, and Mach number.
 template <model::PhysicalModel M, class S>
     requires hydro::SoundSpeedClosure<S, M>

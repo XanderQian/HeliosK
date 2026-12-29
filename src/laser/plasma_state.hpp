@@ -140,10 +140,37 @@ PlasmaField<typename State::FieldMemory> buildPlasmaField(
             }
             auto s = plasmaState( rho, pressure, material );
             if constexpr ( requires {
-                               Model::electronState(
-                                   conserved, prim, eos, s.electron_density,
-                                   s.electron_temperature, s.effective_charge );
+                               Model::EOSType::meanCharge( rho, pressure, eos );
                            } )
+            {
+                // Pressure is nearly constant across a coexistence isotherm.
+                // Evaluate the FEOS charge and temperature from energy
+                // directly.
+                if ( rho > 0 )
+                {
+                    Scalar thermal = conserved[Model::ConservedIndex::E];
+                    for ( std::size_t d = 0; d < Dim; ++d )
+                    {
+                        const Scalar m =
+                            conserved[Model::ConservedIndex::rhou + d];
+                        thermal -= 0.5 * m * m / rho;
+                    }
+                    const Scalar t = Kokkos::fmax(
+                        Model::EOSType::temperature( rho, thermal, eos ),
+                        material.temperature_floor );
+                    const Scalar z = Model::EOSType::meanCharge( rho, t, eos );
+                    s = { z * rho /
+                              ( material.atomic_mass_A * physics::atomic_mass ),
+                          t, z };
+                }
+            }
+            else if constexpr ( requires {
+                                    Model::electronState(
+                                        conserved, prim, eos,
+                                        s.electron_density,
+                                        s.electron_temperature,
+                                        s.effective_charge );
+                                } )
             {
                 Model::electronState( conserved, prim, eos, s.electron_density,
                                       s.electron_temperature,

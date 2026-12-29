@@ -1,0 +1,16 @@
+% FEOS 16.7 Sn (2160), calibrated to the HeliosK liquid reference.
+% Tref = 504.999959 K, giving ~100 Pa at 505 K, rho = 6900 kg/m^3.
+% K_T = 40 GPa. Composition and soft-sphere inputs from FEOS 2160.
+Material-2160:
+
+[2160]_SESAME-Number = 2160
+[2160]_Treference = 0.04351752944072651
+[2160]_Rhoreference = 6.9
+[2160]_Bulk-Modulus = 4.0e11
+[2160]_Number-of-Elements = 1
+[2160]_A[1] = 118.69
+[2160]_Z[1] = 50.0
+[2160]_X[1] = 1.0
+[2160]_Ecohesive = 2.552e10
+[2160]_Soft-Sphere-m = 0.5
+[2160]_Soft-Sphere-n = 2.0

@@ -84,6 +84,18 @@ class CompressibleFlow
     {
         return _laser ? _laser->depositedEnergy() : 0;
     }
+#ifdef HELIOSK_MODEL_FEOS
+    //! Global integrals with the same volume measure as the flow equations.
+    struct Ablation
+    {
+        Scalar mass, energy, vapor_mass;
+        //! Hot, dilute tin beyond the original sphere and its mass mean Z.
+        Scalar plume_mass, plume_charge;
+        Scalar exterior_mass, peak_temperature;
+        Scalar outflow, radiation, escaped;
+    };
+    Ablation ablation() const;
+#endif
 
     struct PositivityCounts
     {
@@ -133,12 +145,19 @@ class CompressibleFlow
                         int stage = 0, const ConservedField* rhs = nullptr,
                         Scalar dt = 0 ) const;
 
+    // NVCC requires public enclosing methods for extended device lambdas.
+    //! Sample all owned plot variables, including any radiation groups.
+    void samplePlot( io::PlotFrame& frame ) const;
+#ifdef HELIOSK_MODEL_FEOS
+    //! Local outward energy flux integrated over the physical boundary.
+    Scalar boundaryPower() const;
+#endif
+
   private:
     friend class SSPRK3Graph;
     void exchangeGhosts( ConservedField& u,
                          const std::function<void()>& interior,
                          const ConservedField::ExecutionSpace& exec ) const;
-    void samplePlot( io::PlotFrame& frame ) const;
     bool useIbm() const noexcept
     {
         return _ibm_cfg.enable && _ibm_scene && !_ibm_scene->empty();
@@ -171,6 +190,10 @@ class CompressibleFlow
     io::CheckpointSchedule _checkpoints{};
     std::uint64_t _checkpoint_identity = 0;
     std::unique_ptr<laser::EnergyDeposition> _laser;
+#ifdef HELIOSK_MODEL_FEOS
+    std::unique_ptr<radiation::Transport> _transport;
+    Scalar _outflow_energy = 0;
+#endif
     Scalar _time = 0.0;
     int _step = 0;
 };

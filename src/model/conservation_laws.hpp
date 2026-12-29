@@ -34,6 +34,16 @@ concept EquationOfState = std::is_trivially_copyable_v<typename Gas::Params> &&
                                   Gas::soundSpeedSquared( rho, p, params )
                               } -> std::same_as<Scalar>;
                           };
+//! Equilibrium tables are indexed by density and temperature. Their
+//! admissible range is checked in the conserved variables.
+template <class Gas>
+concept Tabulated =
+    EquationOfState<Gas> && requires( Scalar rho, Scalar rho_e, Scalar t,
+                                      const typename Gas::Params& params ) {
+        { Gas::inRange( rho, rho_e, params ) } -> std::same_as<bool>;
+        { Gas::temperature( rho, rho_e, params ) } -> std::same_as<Scalar>;
+        { Gas::specificEnergy( rho, t, params ) } -> std::same_as<Scalar>;
+    };
 } // namespace eos
 
 //---------------------------------------------------------------------------//

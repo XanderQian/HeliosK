@@ -40,7 +40,7 @@ namespace heliosk
 
 //! Acoustic closure, wave-speed estimate, and Riemann solver.
 using SoundSpeedType = hydro::Adiabatic<ModelType>;
-#if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
+#if defined( HELIOSK_MODEL_FEOS ) || defined( HELIOSK_MODEL_TWO_PHASE ) ||     \
     defined( HELIOSK_MODEL_SHARP_INTERFACE )
 using WaveSpeedType = riemann::RoeAverage<ModelType, SoundSpeedType>;
 using RiemannType = riemann::HLLC<ModelType, WaveSpeedType>;
@@ -57,7 +57,8 @@ using RiemannType =
 using ReconstructorType = hydro::HELIOSK_TWO_PHASE_RECONSTRUCTION;
 #elif defined( HELIOSK_MODEL_SHARP_INTERFACE )
 using ReconstructorType = hydro::HELIOSK_SHARP_RECONSTRUCTION;
-#elif defined( HELIOSK_MODEL_TWO_PHASE )
+#elif defined( HELIOSK_MODEL_TWO_PHASE ) || defined( HELIOSK_MODEL_FEOS )
+//! Keep the tabulated cell thermodynamics together on each side of a face.
 using ReconstructorType = hydro::Weno1;
 #elif defined( HELIOSK_GAS_RECONSTRUCTION )
 using ReconstructorType = hydro::HELIOSK_GAS_RECONSTRUCTION;
@@ -78,7 +79,11 @@ inline constexpr int sharp_halo_width =
 using IntegratorType = time_integrator::SSPRK3;
 
 //! Plotfile variable selection policy.
+#ifdef HELIOSK_MODEL_FEOS
+using WritePolicy = io::Equilibrium<ModelType>;
+#else
 using WritePolicy = io::Primitive<ModelType>;
+#endif
 
 } // namespace heliosk
 

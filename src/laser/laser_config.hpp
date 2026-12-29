@@ -8,6 +8,7 @@
 
 #include "laser/laser_source.hpp"
 #include "laser/metal_optics.hpp"
+#include "physics/physical_constants.hpp"
 
 namespace heliosk
 {
@@ -21,7 +22,11 @@ enum class CoulombLog
 
 struct PlasmaConfig
 {
+#ifdef HELIOSK_MODEL_FEOS
+    Scalar atomic_mass_A = physics::tin_atomic_weight;
+#else
     Scalar atomic_mass_A = 12.0;
+#endif
     Scalar ionization_Z = 6.0;
     Scalar temperature_floor = 300.0;
 };
@@ -36,6 +41,7 @@ struct DropletConfig
     Scalar density = 0.0;
     Scalar ambient_density = 0.0;
     Scalar temperature = 0.0;
+    Scalar ambient_temperature = 0.0;
 };
 
 //---------------------------------------------------------------------------//
@@ -45,6 +51,10 @@ struct LaserConfig : LaserSource
     PlasmaConfig plasma;
     DropletConfig droplet;
     MetalOptics metal_optics;
+    bool hybrid_helmholtz = false;
+    Scalar critical_fraction = 0.9; //!< Switch from rays to waves at ne/nc.
+    Scalar p_fraction = 0.5;        //!< Incoherent p-polarized power fraction.
+    Scalar kds = 1.0; //!< Drude-Sommerfeld constant, zero for hot Spitzer.
     CoulombLog coulomb_log_model = CoulombLog::QuantumLaser;
     Scalar coulomb_log_min = 2.0;
     Scalar cell_wall_thickness_frac = 1.0e-8;
