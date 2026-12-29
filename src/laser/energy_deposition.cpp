@@ -1,6 +1,7 @@
 #include "laser/energy_deposition.hpp"
 #include "hydro/positivity.hpp"
 
+#include "laser/helmholtz.hpp"
 #include "laser/optics.hpp"
 #include <algorithm>
 #include <cmath>
@@ -19,6 +20,76 @@ namespace laser
 {
 namespace ray_tracing
 {
+//---------------------------------------------------------------------------//
+//! Follow the normal to the crossed finite-volume face. A column may span
+//! several adaptive blocks, each with its own cell width and annular volume.
+struct WaveColumn
+{
+    const LeafGeometry<MemorySpace>& geometry;
+    const DiagnosticView& medium;
+    int address, axis, sign;
+    Scalar nc, omega, kds, nudge, power;
+    Scalar x[Dim]{};
+    int leaf = -1, block = 0, owned = 0, cell[Dim]{};
+
+    KOKKOS_INLINE_FUNCTION bool locate()
+    {
+        leaf = geometry.locate( x );
+        if ( leaf < 0 )
+            return false;
+        block = geometry.address( leaf, address );
+        owned = 0;
+        int stride = 1;
+        for ( std::size_t d = 0; d < Dim; ++d )
+        {
+            cell[d] = geometry.cellIndex( leaf, d, x[d] );
+            owned += cell[d] * stride;
+            stride *= geometry.block_cells[d];
+        }
+        return true;
+    }
+
+    KOKKOS_INLINE_FUNCTION void cross( int direction )
+    {
+        x[axis] = geometry.low( leaf, axis ) +
+                  ( cell[axis] + ( direction > 0 ) + direction * nudge ) *
+                      geometry.dx( leaf, axis );
+        // The meridional column continues through r = 0. Traverse the
+        // innermost annulus twice, once on each side of the axis, in both
+        // the forward survey and the backward Poynting flux sweeps.
+        if ( geometry.axisymmetric && axis == 1 && x[axis] < 0 )
+        {
+            x[axis] = -x[axis];
+            sign = -sign;
+        }
+    }
+
+    KOKKOS_INLINE_FUNCTION OpticalLayer layer() const
+    {
+        const Scalar ne = medium( block, owned, 2 );
+        const Scalar nu =
+            opticalCollisionFrequency( ne, medium( block, owned, 3 ),
+                                       medium( block, owned, 5 ), omega, kds );
+        return { drudePermittivity( ne / nc, nu / omega ),
+                 omega * geometry.dx( leaf, axis ) / physics::light_speed };
+    }
+
+    KOKKOS_INLINE_FUNCTION OpticalLayer previous( int )
+    {
+        locate();
+        cross( -sign );
+        return layer();
+    }
+
+    KOKKOS_INLINE_FUNCTION void absorb( int, Scalar fraction ) const
+    {
+        Kokkos::atomic_add( &medium( block, owned, 0 ),
+                            fraction * power /
+                                geometry.cellVolume( leaf, cell[1] ) );
+    }
+};
+
+//---------------------------------------------------------------------------//
 struct TraceRay
 {
     Rays<MemorySpace> rays;
@@ -38,18 +109,10 @@ struct TraceRay
     Scalar log_floor;
     CoulombLog log_model;
     MetalOptics metal_optics;
-
-    KOKKOS_INLINE_FUNCTION Scalar cellVolume( int leaf, int j ) const
-    {
-        Scalar volume = geometry.dx( leaf, 0 ) * geometry.dx( leaf, 1 );
-        if constexpr ( Dim == 3 )
-            volume *= geometry.dx( leaf, 2 );
-        else if ( geometry.axisymmetric )
-            volume *= 2 * physics::pi *
-                      ( geometry.low( leaf, 1 ) +
-                        ( j + 0.5 ) * geometry.dx( leaf, 1 ) );
-        return volume;
-    }
+    DiagnosticView wave_medium;
+    int wave_address;
+    bool hybrid;
+    Scalar critical_fraction, kds;
 
     KOKKOS_INLINE_FUNCTION void sample( int leaf, const Scalar* x, int* cell,
                                         int& n, Scalar& ne, Scalar& te,
@@ -60,12 +123,7 @@ struct TraceRay
         int ijk[3] = { 0, 0, 0 };
         for ( std::size_t d = 0; d < Dim; ++d )
         {
-            int c = static_cast<int>( Kokkos::floor(
-                ( x[d] - geometry.low( leaf, d ) ) / geometry.dx( leaf, d ) ) );
-            c = c < 0 ? 0
-                      : ( c >= geometry.block_cells[d]
-                              ? geometry.block_cells[d] - 1
-                              : c );
+            const int c = geometry.cellIndex( leaf, d, x[d] );
             cell[d] = c;
             ijk[d] = c + plasma.ng;
         }
@@ -86,6 +144,116 @@ struct TraceRay
         te = Kokkos::fmax( te, te_floor );
     }
 
+    //! The incident tuple becomes rr. If a thin stack tunnels into another
+    //! propagating region, send a second ray through normal Cabana migration.
+    template <class Tuple>
+    KOKKOS_INLINE_FUNCTION int scatter( int r, Tuple& ray, int face, int& leaf,
+                                        Scalar* x, Scalar* v,
+                                        Scalar& power ) const
+    {
+        const int axis = face / 2;
+        const int sign = face % 2 ? 1 : -1;
+        const Scalar nc = Cabana::get<CriticalDensity>( ray );
+        const Scalar omega = Cabana::get<Omega>( ray );
+        Scalar alpha2 = 0;
+        for ( std::size_t d = 0; d < Dim; ++d )
+            if ( static_cast<int>( d ) != axis )
+                alpha2 += v[d] * v[d];
+        constexpr Scalar c2 = physics::light_speed * physics::light_speed;
+        alpha2 /= c2;
+        const Scalar incident = alpha2 + v[axis] * v[axis] / c2;
+        WaveColumn column{ geometry, wave_medium, wave_address, axis,  sign,
+                           nc,       omega,       kds,          nudge, power };
+        for ( std::size_t d = 0; d < Dim; ++d )
+            column.x[d] = x[d];
+        const int normal = geometry.cellIndex( leaf, axis, x[axis] );
+        const Scalar entrance = geometry.low( leaf, axis ) +
+                                ( normal + ( sign < 0 ) - sign * nudge ) *
+                                    geometry.dx( leaf, axis );
+
+        int layers = 0, last_sign = sign;
+        Scalar substrate = 1, optical_depth = 0, last_position = x[axis];
+        while ( column.locate() )
+        {
+            const Scalar ratio =
+                wave_medium( column.block, column.owned, 2 ) / nc;
+            if ( layers && ratio < critical_fraction && 1 - ratio > alpha2 )
+            {
+                substrate = 1 - ratio;
+                break;
+            }
+            if ( ++layers > max_steps )
+                return Failed;
+            const auto layer = column.layer();
+            optical_depth += 2 * layer.thickness *
+                             Kokkos::sqrt( layer.epsilon - alpha2 ).imag();
+            last_position = column.x[axis];
+            last_sign = column.sign;
+            column.cross( column.sign );
+            // Additional layers behind 60 intensity attenuation lengths
+            // alter the reflected power by less than double precision.
+            if ( optical_depth > 60 )
+            {
+                column.leaf = -1;
+                break;
+            }
+        }
+        const Scalar exit = column.x[axis];
+        const int exit_sign = column.sign;
+        column.x[axis] = last_position;
+        column.sign = last_sign;
+        const auto wave =
+            helmholtz( incident, alpha2, substrate,
+                       Cabana::get<PFraction>( ray ), layers, column );
+        if ( !Kokkos::isfinite( wave.reflected + wave.transmitted +
+                                wave.absorbed ) ||
+             Kokkos::abs( 1 - wave.reflected - wave.transmitted -
+                          wave.absorbed ) > 1.0e-10 )
+            return Failed;
+        const Scalar transmitted = power * wave.transmitted;
+        Kokkos::atomic_add( &terminal_power( 3 ), power * wave.reflected );
+        Kokkos::atomic_add( &terminal_power( 4 ), power * wave.absorbed );
+        Kokkos::atomic_add( &terminal_power( 5 ), transmitted );
+        const Scalar threshold = cutoff * Cabana::get<InitialPower>( ray );
+        if ( column.leaf < 0 )
+            Kokkos::atomic_add( &terminal_power( 0 ), transmitted );
+        else if ( transmitted <= threshold )
+            Kokkos::atomic_add( &terminal_power( 1 ), transmitted );
+        else
+        {
+            auto tr = ray;
+            for ( std::size_t d = 0; d < Dim; ++d )
+            {
+                Cabana::get<Position>( tr, d ) = x[d];
+                Cabana::get<Velocity>( tr, d ) = v[d];
+            }
+            Cabana::get<Position>( tr, axis ) = exit;
+            Cabana::get<Velocity>( tr, axis ) =
+                exit_sign * physics::light_speed *
+                Kokkos::sqrt( substrate - alpha2 );
+            Cabana::get<Leaf>( tr ) = column.leaf;
+            Cabana::get<Power>( tr ) = transmitted;
+            Cabana::get<PFraction>( tr ) = wave.transmitted_p_fraction;
+            Cabana::get<EntryFace>( tr ) = -1;
+            Cabana::get<InSubstrate>( tr ) = 1;
+            Cabana::get<Id>( tr ) = -1; // Sample only the original rr path.
+            const int child = r + static_cast<int>( rays.size() / 2 );
+            rays.setTuple( child, tr );
+            destination( child ) = geometry.address( column.leaf, Dim + 1 );
+        }
+        x[axis] = entrance;
+        v[axis] = -v[axis];
+        if ( geometry.axisymmetric && axis == 1 && x[axis] < 0 )
+        {
+            x[axis] = -x[axis];
+            v[axis] = -v[axis];
+        }
+        power *= wave.reflected;
+        Cabana::get<PFraction>( ray ) = wave.reflected_p_fraction;
+        leaf = geometry.locate( x );
+        return leaf < 0 ? Exited : ( power <= threshold ? Absorbed : Active );
+    }
+
     KOKKOS_INLINE_FUNCTION void operator()( int r ) const
     {
         auto ray = rays.getTuple( r );
@@ -103,7 +271,8 @@ struct TraceRay
         int status = Active;
         int total_steps = Cabana::get<Steps>( ray );
         const int path_slot = Cabana::get<Id>( ray );
-        const bool record = paths.extent( 0 ) > 0 && path_slot < 64;
+        const bool record =
+            paths.extent( 0 ) > 0 && path_slot >= 0 && path_slot < 64;
         int recorded = 0;
         for ( int step = 0; step < steps_per_launch; ++step )
         {
@@ -131,6 +300,63 @@ struct TraceRay
             int cell[Dim], n;
             Scalar ne, te, z, gn[Dim], gt[Dim];
             sample( leaf, x, cell, n, ne, te, z, gn, gt );
+            if ( hybrid )
+            {
+                const int b = geometry.address( leaf, Dim + 2 );
+                const Scalar center = plasma.values( b, n, 0 );
+                if ( pending == -1 && Cabana::get<InSubstrate>( ray ) )
+                {
+                    // Reflections and axis crossings stay in the matched
+                    // substrate. Reconstructing its density again would
+                    // disagree with the wave's outgoing group velocity.
+                    ne = center;
+                    te = plasma.values( b, n, 1 );
+                    for ( std::size_t d = 0; d < Dim; ++d )
+                        gn[d] = gt[d] = 0;
+                }
+                else if ( pending >= 0 || pending == -2 )
+                {
+                    // A resolved ramp may turn the ray inside this cell.
+                    // Include the last geometrical-optics cell in the wave
+                    // column if its forward reconstruction reaches the switch.
+                    Scalar peak = Kokkos::fmax( ne, center );
+                    if ( 2 * center >= critical_fraction * nc &&
+                         peak < critical_fraction * nc )
+                    {
+                        Scalar transit = 1.e300, slope = 0;
+                        for ( std::size_t d = 0; d < Dim; ++d )
+                            if ( v[d] != 0 )
+                            {
+                                const Scalar face = geometry.low( leaf, d ) +
+                                                    ( cell[d] + ( v[d] > 0 ) ) *
+                                                        geometry.dx( leaf, d );
+                                transit = Kokkos::fmin(
+                                    transit, ( face - x[d] ) / v[d] );
+                                slope += gn[d] * v[d];
+                            }
+                        peak = Kokkos::fmax( peak, ne + transit * slope );
+                    }
+                    if ( peak >= critical_fraction * nc )
+                    {
+                        if ( pending == -2 )
+                        {
+                            // Internal illumination starts at the upstream
+                            // face of the first wave cell in vacuum.
+                            int axis = 0;
+                            for ( std::size_t d = 1; d < Dim; ++d )
+                                if ( Kokkos::abs( v[d] ) >
+                                     Kokkos::abs( v[axis] ) )
+                                    axis = d;
+                            pending = 2 * axis + ( v[axis] > 0 );
+                        }
+                        Cabana::get<Steps>( ray ) = total_steps;
+                        status = scatter( r, ray, pending, leaf, x, v, power );
+                        pending = -1;
+                        ne_previous = -1;
+                        break;
+                    }
+                }
+            }
             if ( metal_optics.enabled &&
                  plasma.liquid( geometry.address( leaf, Dim + 2 ), n, 0 ) >=
                      0.5 )
@@ -138,7 +364,7 @@ struct TraceRay
                 const int b = geometry.address( leaf, Dim + 2 );
                 Scalar normal2 = 0.0, velocity2 = 0.0, dot = 0.0;
                 int owned = cell[0], stride = geometry.block_cells[0];
-                const Scalar volume = cellVolume( leaf, cell[1] );
+                const Scalar volume = geometry.cellVolume( leaf, cell[1] );
                 for ( std::size_t d = 0; d < Dim; ++d )
                 {
                     const Scalar normal = -plasma.liquid( b, n, 1 + d );
@@ -190,6 +416,7 @@ struct TraceRay
                     ne_previous = -1.0;
                     continue;
                 }
+                Cabana::get<InSubstrate>( ray ) = 0;
                 pending = -1;
             }
             else if ( pending == -2 )
@@ -273,13 +500,13 @@ struct TraceRay
                 status = Failed;
                 break;
             }
-            const Scalar tau =
-                opticalDepth( ne, te, z, nc, Cabana::get<Omega>( ray ), v, gn,
-                              gt, transit, te_floor, log_model, log_floor );
+            const Scalar tau = opticalDepth(
+                ne, te, z, nc, Cabana::get<Omega>( ray ), v, gn, gt, transit,
+                te_floor, log_model, log_floor, hybrid, kds );
             const Scalar lost = power * ( -Kokkos::expm1( -tau ) );
             const int b = geometry.address( leaf, Dim + 2 );
             int owned = cell[0], stride = geometry.block_cells[0];
-            const Scalar volume = cellVolume( leaf, cell[1] );
+            const Scalar volume = geometry.cellVolume( leaf, cell[1] );
             for ( std::size_t d = 1; d < Dim; ++d )
             {
                 owned += stride * cell[d];
@@ -400,6 +627,24 @@ struct PositiveDeposition
     }
 };
 
+// A wave column is bidirectional and can extend beyond the nearest halo.
+// Only MPI hybrid traces need a rank-independent copy of the frozen optical
+// data and a sum of the resulting wave sources, once per ray ensemble.
+void sumColumns( const DiagnosticView& columns, MPI_Comm comm )
+{
+    auto host =
+        Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{}, columns );
+    for ( std::size_t first = 0; first < host.size(); )
+    {
+        const int count = static_cast<int>( std::min<std::size_t>(
+            host.size() - first, std::numeric_limits<int>::max() ) );
+        MPI_Allreduce( MPI_IN_PLACE, host.data() + first, count, MPI_DOUBLE,
+                       MPI_SUM, comm );
+        first += count;
+    }
+    Kokkos::deep_copy( columns, host );
+}
+
 int cellsPerBlock( const FlowMesh& mesh )
 {
     int cells = 1;
@@ -416,41 +661,56 @@ Kokkos::Array<int, 3> blockShape( const FlowMesh& mesh )
     return shape;
 }
 
-Scalar heatingRatio( const ConservedField& state, const FlowMesh& mesh,
-                     const DiagnosticView& power, Scalar dt )
+//! Bound the next source increment using the frozen deposited power.
+//! A tabulated material limits the relative temperature rise at constant
+//! density. Its arbitrary specific-energy reference cancels in the difference.
+Scalar heatingTime( const ConservedField& state, const FlowMesh& mesh,
+                    const EOSParams& params, const DiagnosticView& power,
+                    Scalar fraction )
 {
     const auto u = state.view();
     const auto shape = blockShape( mesh );
     const int cells = cellsPerBlock( mesh ), ng = mesh.haloWidth();
-    Scalar local = 0.0;
+    Scalar local;
     Kokkos::parallel_reduce(
-        "laser_source_increment",
+        "laser_heating_dt",
         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(
             0, mesh.numLocalBlocks() * cells ),
-        KOKKOS_LAMBDA( int index, Scalar& maximum ) {
+        KOKKOS_LAMBDA( int index, Scalar& minimum ) {
             const int b = index / cells, n = index % cells;
+            const Scalar source = power( b, n, 0 );
+            if ( source <= 0 )
+                return;
             const int i = n % shape[0] + ng,
                       j = ( n / shape[0] ) % shape[1] + ng;
             const int k = Dim == 3 ? n / ( shape[0] * shape[1] ) + ng : 0;
-            const Scalar rho = mesh::component(
-                u, b, i, j, k, ModelType::ConservedIndex::rho );
-            Scalar internal =
-                mesh::component( u, b, i, j, k, ModelType::ConservedIndex::E );
-            if ( rho > 0.0 )
-                for ( std::size_t d = 0; d < Dim; ++d )
-                {
-                    const Scalar m = mesh::component(
-                        u, b, i, j, k, ModelType::ConservedIndex::rhou + d );
-                    internal -= 0.5 * m * m / rho;
-                }
-            maximum =
-                Kokkos::fmax( maximum, power( b, n, 0 ) * dt /
-                                           Kokkos::fmax( internal, 1.0e-200 ) );
+            using C = ModelType::ConservedIndex;
+            const Scalar rho = mesh::component( u, b, i, j, k, C::rho );
+            Scalar internal = mesh::component( u, b, i, j, k, C::E );
+            for ( std::size_t d = 0; d < Dim; ++d )
+            {
+                const Scalar m = mesh::component( u, b, i, j, k, C::rhou + d );
+                internal -= 0.5 * m * m / rho;
+            }
+#ifdef HELIOSK_MODEL_FEOS
+            const Scalar t = EOSType::temperature( rho, internal, params );
+            const Scalar hot = Kokkos::min(
+                ( 1 + fraction ) * t, EOSType::maximumTemperature( params ) );
+            const Scalar increment =
+                rho * ( EOSType::specificEnergy( rho, hot, params ) -
+                        EOSType::specificEnergy( rho, t, params ) );
+#else
+            const Scalar increment = fraction * internal;
+#endif
+            minimum = Kokkos::min( minimum, increment / source );
         },
-        Kokkos::Max<Scalar>( local ) );
+        Kokkos::Min<Scalar>( local ) );
     Scalar global;
-    MPI_Allreduce( &local, &global, 1, MPI_DOUBLE, MPI_MAX,
+    MPI_Allreduce( &local, &global, 1, MPI_DOUBLE, MPI_MIN,
                    mesh.globalGrid()->comm() );
+    if ( !( global > 0 ) )
+        throw hydro::InadmissibleStep(
+            "laser: no admissible heating increment" );
     return global;
 }
 } // namespace ray_tracing
@@ -458,6 +718,10 @@ Scalar heatingRatio( const ConservedField& state, const FlowMesh& mesh,
 EnergyDeposition::EnergyDeposition( const LaserConfig& config )
     : _config( config )
 {
+#ifdef HELIOSK_MODEL_FEOS
+    if ( config.plasma.atomic_mass_A != physics::tin_atomic_weight )
+        throw std::invalid_argument( "Inconsistent FEOS tin atomic weight" );
+#endif
     if ( _config.metal_optics.enabled )
     {
 #if !defined( HELIOSK_MODEL_TWO_PHASE ) || HELIOSK_DIM != 2
@@ -502,11 +766,13 @@ Rays<MemorySpace> EnergyDeposition::generate( const FlowMesh& mesh, Scalar time,
     auto vel = Cabana::slice<Velocity>( host );
     auto power = Cabana::slice<Power>( host );
     auto initial = Cabana::slice<InitialPower>( host );
+    auto polarization = Cabana::slice<PFraction>( host );
     auto nc = Cabana::slice<CriticalDensity>( host );
     auto omega = Cabana::slice<Omega>( host );
     auto prev = Cabana::slice<PreviousDensity>( host );
     auto leaf = Cabana::slice<Leaf>( host );
     auto face = Cabana::slice<EntryFace>( host );
+    auto substrate = Cabana::slice<InSubstrate>( host );
     auto beam_id = Cabana::slice<BeamId>( host );
     auto status = Cabana::slice<Status>( host );
     auto steps = Cabana::slice<Steps>( host );
@@ -539,10 +805,12 @@ Rays<MemorySpace> EnergyDeposition::generate( const FlowMesh& mesh, Scalar time,
                 const std::size_t q = offset++;
                 const Scalar p = total_power * ray.weight;
                 power( q ) = initial( q ) = p;
+                polarization( q ) = _config.p_fraction;
                 nc( q ) = criticalDensity( beam.wavelength );
                 omega( q ) =
                     2.0 * physics::pi * physics::light_speed / beam.wavelength;
                 prev( q ) = 0.0;
+                substrate( q ) = 0;
                 beam_id( q ) = beam.id;
                 steps( q ) = 0;
                 ids( q ) = static_cast<int>( q );
@@ -768,14 +1036,41 @@ PowerAudit EnergyDeposition::trace( const ConservedField& state,
     auto rays = generate( mesh, time, dt );
     const bool record = _config.write_ray_paths_every > 0 &&
                         step % _config.write_ray_paths_every == 0;
-    Kokkos::View<Scalar*, MemorySpace> terminal( "laser_terminal_power", 3 );
+    Kokkos::View<Scalar*, MemorySpace> terminal( "laser_terminal_power", 6 );
     Kokkos::deep_copy( terminal, 0.0 );
     MPI_Comm comm = mesh.globalGrid()->comm();
+    int ranks;
+    MPI_Comm_size( comm, &ranks );
+    const bool hybrid = _config.hybrid_helmholtz;
+    const bool distributed = hybrid && ranks > 1;
+    const auto address = _geometry.address;
+    DiagnosticView wave_medium = diagnostics;
+    if ( distributed )
+    {
+        wave_medium = DiagnosticView( "wave_columns", address.extent( 0 ),
+                                      cells, num_diagnostics );
+        Kokkos::parallel_for(
+            "wave_material", address.extent_int( 0 ) * cells,
+            KOKKOS_LAMBDA( int q ) {
+                const int leaf = q / cells, n = q % cells;
+                const int b = address( leaf, Dim + 2 );
+                if ( b >= 0 )
+                    for ( int f = 2; f < num_diagnostics; ++f )
+                        wave_medium( address( leaf, Dim + 3 ), n, f ) =
+                            diagnostics( b, n, f );
+            } );
+        ray_tracing::sumColumns( wave_medium, comm );
+    }
     bool complete = false;
     for ( int hop = 0; hop < _config.max_global_hops; ++hop )
     {
+        const int incident = static_cast<int>( rays.size() );
+        if ( hybrid )
+            rays.resize( 2 * rays.size() );
         Kokkos::View<int*, MemorySpace> destinations( "laser_migration_rank",
                                                       rays.size() );
+        if ( hybrid )
+            Kokkos::deep_copy( destinations, -1 );
         Kokkos::View<Scalar***, MemorySpace> paths;
         Kokkos::View<int*, MemorySpace> path_count;
         if ( record )
@@ -800,11 +1095,16 @@ PowerAudit EnergyDeposition::trace( const ConservedField& state,
                                       _config.plasma.temperature_floor,
                                       _config.coulomb_log_min,
                                       _config.coulomb_log_model,
-                                      _config.metal_optics };
+                                      _config.metal_optics,
+                                      wave_medium,
+                                      static_cast<int>( Dim ) +
+                                          ( distributed ? 3 : 2 ),
+                                      hybrid,
+                                      _config.critical_fraction,
+                                      _config.kds };
         Kokkos::parallel_for(
             "laser_trace_cell_avg",
-            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>( 0,
-                                                                rays.size() ),
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>( 0, incident ),
             kernel );
         auto h_terminal = Kokkos::create_mirror_view_and_copy(
             Kokkos::HostSpace(), terminal );
@@ -824,9 +1124,9 @@ PowerAudit EnergyDeposition::trace( const ConservedField& state,
             Cabana::deep_copy( hr, rays );
             auto ids = Cabana::slice<Id>( hr );
             auto beams = Cabana::slice<BeamId>( hr );
-            for ( std::size_t r = 0; r < rays.size(); ++r )
+            for ( int r = 0; r < incident; ++r )
             {
-                if ( ids( r ) >= 64 )
+                if ( ids( r ) < 0 || ids( r ) >= 64 )
                     continue;
                 for ( int n = 0; n < hn( ids( r ) ); ++n )
                 {
@@ -860,6 +1160,19 @@ PowerAudit EnergyDeposition::trace( const ConservedField& state,
     if ( !complete )
         throw std::runtime_error(
             "laser: max_global_hops exceeded; no source applied" );
+    if ( distributed )
+    {
+        ray_tracing::sumColumns( wave_medium, comm );
+        Kokkos::parallel_for(
+            "wave_deposition", address.extent_int( 0 ) * cells,
+            KOKKOS_LAMBDA( int q ) {
+                const int leaf = q / cells, n = q % cells;
+                const int b = address( leaf, Dim + 2 );
+                if ( b >= 0 )
+                    diagnostics( b, n, 0 ) +=
+                        wave_medium( address( leaf, Dim + 3 ), n, 0 );
+            } );
+    }
     const auto dx = mesh.blockCellSizes<MemorySpace>();
     const auto radial = mesh.radialIndices();
     const int nx = mesh.blockCells()[0], ng = mesh.haloWidth();
@@ -882,11 +1195,14 @@ PowerAudit EnergyDeposition::trace( const ConservedField& state,
         deposited );
     auto terminal_host =
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), terminal );
-    Scalar local[5] = { _audit.input, deposited, terminal_host( 0 ),
-                        terminal_host( 1 ), _audit.missed };
-    Scalar global[5];
-    MPI_Allreduce( local, global, 5, MPI_DOUBLE, MPI_SUM, comm );
-    _audit = { global[0], global[1], global[2], global[3], global[4], 0.0 };
+    Scalar local[8] = { _audit.input,       deposited,
+                        terminal_host( 0 ), terminal_host( 1 ),
+                        _audit.missed,      terminal_host( 3 ),
+                        terminal_host( 4 ), terminal_host( 5 ) };
+    Scalar global[8];
+    MPI_Allreduce( local, global, 8, MPI_DOUBLE, MPI_SUM, comm );
+    _audit = { global[0], global[1], global[2], global[3], global[4],
+               0.0,       global[5], global[6], global[7] };
     if ( _audit.input > 0.0 )
         _audit.relative_error =
             std::abs( _audit.input - _audit.deposited - _audit.escaped -
@@ -899,8 +1215,8 @@ PowerAudit EnergyDeposition::trace( const ConservedField& state,
 }
 
 Scalar EnergyDeposition::limitDt( const ConservedField& state,
-                                  const FlowMesh& mesh, Scalar time,
-                                  Scalar proposed ) const
+                                  const FlowMesh& mesh, const EOSParams& params,
+                                  Scalar time, Scalar proposed ) const
 {
     if ( !enabled() )
         return proposed;
@@ -908,38 +1224,9 @@ Scalar EnergyDeposition::limitDt( const ConservedField& state,
         proposed = std::min( proposed, pulse.nextEvent( time ) - time );
     if ( sourceDt( mesh ) == 0.0 )
         return proposed;
-    const auto u = state.view();
-    const auto q = _diagnostics;
-    const auto shape = ray_tracing::blockShape( mesh );
-    const int cells = ray_tracing::cellsPerBlock( mesh ), ng = mesh.haloWidth();
-    Scalar local = std::numeric_limits<Scalar>::max();
-    Kokkos::parallel_reduce(
-        "laser_heating_dt",
-        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(
-            0, mesh.numLocalBlocks() * cells ),
-        KOKKOS_LAMBDA( int index, Scalar& minimum ) {
-            const int b = index / cells, n = index % cells;
-            const int i = n % shape[0] + ng,
-                      j = ( n / shape[0] ) % shape[1] + ng;
-            const int k = Dim == 3 ? n / ( shape[0] * shape[1] ) + ng : 0;
-            const Scalar rho = mesh::component(
-                u, b, i, j, k, ModelType::ConservedIndex::rho );
-            Scalar internal =
-                mesh::component( u, b, i, j, k, ModelType::ConservedIndex::E );
-            for ( std::size_t d = 0; d < Dim; ++d )
-            {
-                const Scalar m = mesh::component(
-                    u, b, i, j, k, ModelType::ConservedIndex::rhou + d );
-                internal -= 0.5 * m * m / rho;
-            }
-            if ( q( b, n, 0 ) > 0.0 )
-                minimum = Kokkos::fmin( minimum, internal / q( b, n, 0 ) );
-        },
-        Kokkos::Min<Scalar>( local ) );
-    Scalar global;
-    MPI_Allreduce( &local, &global, 1, MPI_DOUBLE, MPI_MIN,
-                   mesh.globalGrid()->comm() );
-    return std::min( proposed, _config.dt_heating_cfl * global );
+    return std::min(
+        proposed, ray_tracing::heatingTime( state, mesh, params, _diagnostics,
+                                            _config.dt_heating_cfl ) );
 }
 
 void EnergyDeposition::deposit(
@@ -976,11 +1263,11 @@ void EnergyDeposition::deposit(
             synchronize( state );
             trace( state, mesh, params, time + elapsed, subdt, step );
             const auto power = _diagnostics;
-            Scalar ratio =
-                ray_tracing::heatingRatio( state, mesh, power, subdt );
-            if ( ratio > _config.dt_heating_cfl )
+            Scalar heating_dt = ray_tracing::heatingTime(
+                state, mesh, params, power, _config.dt_heating_cfl );
+            if ( subdt > heating_dt )
             {
-                subdt *= 0.9 * _config.dt_heating_cfl / ratio;
+                subdt = 0.9 * heating_dt;
                 continue;
             }
             if ( _config.coupling == "strang_midpoint" )
@@ -1005,11 +1292,11 @@ void EnergyDeposition::deposit(
                 // Exact pulse-average power is retained while material
                 // coefficients are evaluated at the predicted midpoint.
                 trace( midpoint, mesh, params, time + elapsed, subdt, step );
-                ratio = ray_tracing::heatingRatio( state, mesh, _diagnostics,
-                                                   subdt );
-                if ( ratio > _config.dt_heating_cfl )
+                heating_dt = ray_tracing::heatingTime(
+                    state, mesh, params, _diagnostics, _config.dt_heating_cfl );
+                if ( subdt > heating_dt )
                 {
-                    subdt *= 0.9 * _config.dt_heating_cfl / ratio;
+                    subdt = 0.9 * heating_dt;
                     continue;
                 }
             }
@@ -1042,6 +1329,9 @@ void EnergyDeposition::deposit(
         total.escaped += accepted.escaped * subdt / dt;
         total.cutoff += accepted.cutoff * subdt / dt;
         total.missed += accepted.missed * subdt / dt;
+        total.reflected += accepted.reflected * subdt / dt;
+        total.wave_absorbed += accepted.wave_absorbed * subdt / dt;
+        total.transmitted += accepted.transmitted * subdt / dt;
         if ( _config.write_ray_paths_every > 0 &&
              step % _config.write_ray_paths_every == 0 )
         {
@@ -1137,12 +1427,22 @@ void EnergyDeposition::writeSummary( const FlowMesh& mesh, int step,
         else
         {
             if ( !_summary_started )
+            {
                 f << "step,time,dt,input_power,deposited_power,escaped_power,"
-                     "cutoff_power,missed_power,relative_error\n";
+                     "cutoff_power,missed_power,relative_error";
+                if ( _config.hybrid_helmholtz )
+                    f << ",reflected_power,wave_absorbed_power,transmitted_"
+                         "power";
+                f << '\n';
+            }
             f << std::setprecision( 17 ) << step << ',' << time << ',' << dt
               << ',' << _audit.input << ',' << _audit.deposited << ','
               << _audit.escaped << ',' << _audit.cutoff << ',' << _audit.missed
-              << ',' << _audit.relative_error << '\n';
+              << ',' << _audit.relative_error;
+            if ( _config.hybrid_helmholtz )
+                f << ',' << _audit.reflected << ',' << _audit.wave_absorbed
+                  << ',' << _audit.transmitted;
+            f << '\n';
             if ( !f )
                 error = 1;
         }

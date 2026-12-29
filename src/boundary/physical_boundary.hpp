@@ -449,7 +449,8 @@ struct DomainBoundary
                             // NVCC requires first capture outside if constexpr.
                             const Scalar* farfield = prescribed[side].data();
                             const auto& gas = params;
-                            if constexpr ( ncons == NumDim + 2 )
+                            if constexpr ( ncons == NumDim + 2 &&
+                                           requires { gas.gamma; } )
                                 characteristicState<ModelType>( ghost, farfield,
                                                                 condition, dir,
                                                                 side, gas );

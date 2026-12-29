@@ -6,6 +6,7 @@
 #define HELIOSK_LASER_RAY_HPP
 
 #include "math/precision.hpp"
+#include "physics/physical_constants.hpp"
 #include <Cabana_Core.hpp>
 #include <Kokkos_Core.hpp>
 #include <algorithm>
@@ -28,19 +29,21 @@ enum RayAttr : int
     Velocity,
     Power,
     InitialPower,
+    PFraction, //!< Fraction of this branch's power in p polarization.
     CriticalDensity,
     Omega,
     PreviousDensity,
     Leaf,
     EntryFace,
+    InSubstrate, //!< Last propagating medium is the matched wave substrate.
     BeamId,
     Status,
     Steps,
     Id
 };
-using RayFields =
-    Cabana::MemberTypes<Scalar[Dim], Scalar[Dim], Scalar, Scalar, Scalar,
-                        Scalar, Scalar, int, int, int, int, int, int>;
+using RayFields = Cabana::MemberTypes<Scalar[Dim], Scalar[Dim], Scalar, Scalar,
+                                      Scalar, Scalar, Scalar, Scalar, int, int,
+                                      int, int, int, int, int>;
 template <class Space>
 using Rays = Cabana::AoSoA<RayFields, Space>;
 
@@ -55,6 +58,24 @@ struct LeafGeometry
     Kokkos::Array<int, Dim> block_cells, refine_ratio;
     int max_level = 0;
     bool axisymmetric = false;
+
+    KOKKOS_INLINE_FUNCTION int cellIndex( int leaf, int d, Scalar x ) const
+    {
+        const int c = static_cast<int>(
+            Kokkos::floor( ( x - low( leaf, d ) ) / dx( leaf, d ) ) );
+        return Kokkos::clamp( c, 0, block_cells[d] - 1 );
+    }
+
+    KOKKOS_INLINE_FUNCTION Scalar cellVolume( int leaf, int j ) const
+    {
+        Scalar volume = dx( leaf, 0 ) * dx( leaf, 1 );
+        if constexpr ( Dim == 3 )
+            volume *= dx( leaf, 2 );
+        else if ( axisymmetric )
+            volume *= 2 * physics::pi *
+                      ( low( leaf, 1 ) + ( j + 0.5 ) * dx( leaf, 1 ) );
+        return volume;
+    }
 
     KOKKOS_INLINE_FUNCTION int locate( const Scalar* x ) const
     {

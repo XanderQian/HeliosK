@@ -123,10 +123,22 @@ LaserConfig parseLaserInput( const YAML::Node& root, Scalar eos_gamma )
              "enabled laser requires units.system: SI" );
     const auto plasma = root["plasma"];
     require( plasma && plasma.IsMap(), "enabled laser requires plasma" );
+#ifdef HELIOSK_MODEL_FEOS
+    require( plasma["model"] && plasma["model"].as<std::string>() == "feos",
+             "FEOS builds require plasma.model: feos" );
+    require( !plasma["ionization_Z"] && !plasma["gamma"],
+             "FEOS supplies the ionization and thermodynamics" );
+    c.hybrid_helmholtz = true;
+#else
     if ( plasma["model"] )
         require( plasma["model"].as<std::string>() == "ideal_1t",
                  "only plasma.model: ideal_1t is implemented" );
+#endif
     read( plasma, "atomic_mass_A", c.plasma.atomic_mass_A );
+#ifdef HELIOSK_MODEL_FEOS
+    require( c.plasma.atomic_mass_A == physics::tin_atomic_weight,
+             "FEOS tin requires plasma.atomic_mass_A = 118.69" );
+#endif
     read( plasma, "ionization_Z", c.plasma.ionization_Z );
     read( plasma, "T_floor", c.plasma.temperature_floor );
     positive( c.plasma.atomic_mass_A, "atomic_mass_A" );
@@ -145,7 +157,16 @@ LaserConfig parseLaserInput( const YAML::Node& root, Scalar eos_gamma )
         read( drop, "ambient_density", c.droplet.ambient_density );
         read( drop, "temperature", c.droplet.temperature );
         positive( c.droplet.radius, "droplet.radius" );
+#ifdef HELIOSK_MODEL_FEOS
+        c.droplet.ambient_temperature = c.droplet.temperature;
+        read( drop, "ambient_temperature", c.droplet.ambient_temperature );
+        positive( c.droplet.ambient_temperature,
+                  "droplet.ambient_temperature" );
+        require( c.droplet.interface_width >= 0.0,
+                 "droplet.interface_width must be nonnegative" );
+#else
         positive( c.droplet.interface_width, "droplet.interface_width" );
+#endif
         positive( c.droplet.density, "droplet.density" );
         positive( c.droplet.ambient_density, "droplet.ambient_density" );
         positive( c.droplet.temperature, "droplet.temperature" );
@@ -155,6 +176,7 @@ LaserConfig parseLaserInput( const YAML::Node& root, Scalar eos_gamma )
                  "droplet.ambient_density must be smaller than density" );
         require( c.droplet.temperature >= c.plasma.temperature_floor,
                  "droplet.temperature must be at least plasma.T_floor" );
+#ifndef HELIOSK_MODEL_FEOS
         const Scalar pressure =
             c.droplet.density /
             ( c.plasma.atomic_mass_A * physics::atomic_mass ) *
@@ -165,14 +187,49 @@ LaserConfig parseLaserInput( const YAML::Node& root, Scalar eos_gamma )
                          c.droplet.temperature *
                          ( c.droplet.density / c.droplet.ambient_density ) ),
                  "droplet pressure and ambient temperature must be finite" );
+#endif
     }
     if ( plasma["gamma"] )
         require( std::abs( plasma["gamma"].as<Scalar>() - eos_gamma ) < 1.0e-8,
                  "plasma.gamma must agree with eos.gamma" );
     if ( node["scheme"] )
-        require(
-            node["scheme"].as<std::string>() == "cell_avg",
-            "only cell_avg is implemented; CIPPRT/CIRK are future extensions" );
+    {
+        const auto scheme = node["scheme"].as<std::string>();
+        require( scheme == "cell_avg" || scheme == "hybrid_helmholtz",
+                 "scheme must be cell_avg or hybrid_helmholtz" );
+        c.hybrid_helmholtz = scheme == "hybrid_helmholtz";
+    }
+    if ( c.hybrid_helmholtz )
+    {
+        require( !node["metal_optics"],
+                 "hybrid_helmholtz already accounts for surface reflection" );
+        require( !node["coulomb_log_model"] && !node["coulomb_log_min"],
+                 "hybrid_helmholtz sets the Coulomb logarithm through "
+                 "collision_model" );
+        read( node, "critical_fraction", c.critical_fraction );
+        read( node, "p_fraction", c.p_fraction );
+        std::string collision_model = "drude_sommerfeld";
+        read( node, "collision_model", collision_model );
+        if ( collision_model == "drude_sommerfeld" )
+        {
+            read( node, "Kds", c.kds );
+            positive( c.kds, "Kds" );
+        }
+        else
+        {
+            require( collision_model == "spitzer" && !node["Kds"],
+                     "collision_model must be drude_sommerfeld (optional "
+                     "Kds) or spitzer" );
+            c.kds = 0;
+        }
+        require( c.critical_fraction > 0.0 && c.critical_fraction <= 1.0,
+                 "critical_fraction must lie in (0,1]" );
+        require( c.p_fraction >= 0.0 && c.p_fraction <= 1.0,
+                 "p_fraction must lie in [0,1]" );
+    }
+    else
+        require( !node["collision_model"] && !node["Kds"],
+                 "collision_model and Kds require hybrid_helmholtz" );
     if ( node["coulomb_log_model"] )
     {
         const auto name = node["coulomb_log_model"].as<std::string>();
@@ -326,7 +383,13 @@ void parseBeams( const YAML::Node& node, LaserSource& c )
                 pulse.sigma = fwhm / std::sqrt( 8.0 * std::log( 2.0 ) );
                 pulse.center = pulse.start + 3.0 * pulse.sigma;
             }
+            require( !p["peak_time"] ||
+                         ( !p["center"] && pulse.type == "gaussian" ),
+                     "peak_time requires a Gaussian pulse without center" );
             read( p, "center", pulse.center );
+            read( p, "peak_time", pulse.center );
+            if ( normalize && p["peak_time"] && !p["start"] )
+                pulse.start = pulse.center - 3.0 * pulse.sigma;
             if ( normalize )
                 pulse.end = pulse.center + 3.0 * pulse.sigma;
             read( p, "end", pulse.end );

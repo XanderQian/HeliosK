@@ -29,6 +29,11 @@ struct PowerAudit
     Scalar cutoff = 0.0;
     Scalar missed = 0.0;
     Scalar relative_error = 0.0;
+    //! Interface tallies in W. Reflected/transmitted light can subsequently
+    //! heat the plasma and is therefore not a separate term in the balance.
+    Scalar reflected = 0.0;
+    Scalar wave_absorbed = 0.0;
+    Scalar transmitted = 0.0;
 };
 
 class EnergyDeposition
@@ -73,7 +78,8 @@ class EnergyDeposition
     void writeDiagnostics( const FlowMesh& mesh, int step, Scalar time,
                            Scalar dt );
     Scalar limitDt( const ConservedField& state, const FlowMesh& mesh,
-                    Scalar time, Scalar proposed ) const;
+                    const EOSParams& params, Scalar time,
+                    Scalar proposed ) const;
     void markRefinement( const FlowMesh& mesh,
                          std::vector<Cabana::Grid::RefineFlag>& flags ) const;
 

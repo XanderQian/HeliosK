@@ -42,6 +42,20 @@ std::uint64_t flowIdentity( const FlowMesh& mesh, const SimulationInput& input )
             input.periodic, shape.block_cells, shape.refine_ratio,
             shape.order );
 
+#ifdef HELIOSK_MODEL_FEOS
+    const auto& radiation = input.radiation;
+    record( 5, radiation.conduction, radiation.flux_limit,
+            radiation.vacuum_density );
+    std::ifstream table( input.eos_table, std::ios::binary );
+    std::array<char, 65536> samples;
+    while ( table )
+    {
+        table.read( samples.data(), samples.size() );
+        digest = checksum( samples.data(), table.gcount(), digest );
+    }
+    requireAll( mesh.globalGrid()->comm(), table.eof(),
+                "Cannot read EOS " + input.eos_table );
+#else
     const auto& p = input.eos_params;
     record( p.gamma );
 #if defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
@@ -62,6 +76,7 @@ std::uint64_t flowIdentity( const FlowMesh& mesh, const SimulationInput& input )
     record( 2, p.enabled, p.shear_viscosity, p.bulk_viscosity, p.prandtl );
 #else
     record( 1 );
+#endif
 #endif
 
     const auto& bc = input.boundaries;
@@ -98,6 +113,9 @@ std::uint64_t flowIdentity( const FlowMesh& mesh, const SimulationInput& input )
     if ( light.enabled )
     {
         const auto& metal = light.metal_optics;
+        if ( light.hybrid_helmholtz )
+            record( light.hybrid_helmholtz, light.critical_fraction,
+                    light.p_fraction, light.kds );
         record( light.random_seed, light.coupling, light.hydro_scheme,
                 light.plasma.atomic_mass_A, light.plasma.ionization_Z,
                 light.plasma.temperature_floor, light.coulomb_log_model,

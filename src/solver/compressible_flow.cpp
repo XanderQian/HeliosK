@@ -24,10 +24,12 @@
 #include "initial_conditions/flow_cases.hpp"
 #include "io/compressible_checkpoint.hpp"
 #include "io/silo_writer.hpp"
+#include "physics/physical_constants.hpp"
 #include "solver/time_step_progress.hpp"
 #include "time_integrator/cfl.hpp"
 #include "time_integrator/time_step.hpp"
-#if defined( KOKKOS_ENABLE_CUDA ) && CUDART_VERSION >= 12040
+#if defined( KOKKOS_ENABLE_CUDA ) && CUDART_VERSION >= 12040 &&                \
+    !defined( HELIOSK_MODEL_FEOS )
 #define HELIOSK_SSPRK3_GRAPH
 #include "solver/ssprk3_graph.hpp"
 #endif
@@ -57,6 +59,12 @@ CompressibleFlow::CompressibleFlow(
     , _rhs( "rhs", _mesh.localGrid() )
     , _face_flux( _mesh.localGrid() )
 {
+#ifdef HELIOSK_MODEL_FEOS
+    if ( !EOSType::valid( _params ) || _ibm_cfg.enable ||
+         _ibm_cfg.hasGeometry() )
+        throw std::invalid_argument(
+            "FEOS requires an equilibrium table and no cut cells" );
+#endif
     if ( _mesh.axisymmetric() &&
          ( _ibm_cfg.enable || _ibm_cfg.hasGeometry() ||
            _boundaries.types[boundary::faceIndex( 1, 0 )] !=
@@ -123,6 +131,18 @@ CompressibleFlow::CompressibleFlow( MPI_Comm comm,
     , _output_cfg( input.output )
     , _checkpoints( input )
 {
+#ifdef HELIOSK_MODEL_FEOS
+    if ( !EOSType::valid( _params ) || _ibm_cfg.enable ||
+         _ibm_cfg.hasGeometry() )
+        throw std::invalid_argument(
+            "FEOS requires an equilibrium table and no cut cells" );
+    if ( input.radiation.enabled &&
+         ( _checkpoints.writesCheckpoints() || !_checkpoints.restart.empty() ) )
+        throw std::invalid_argument(
+            "Compressible checkpoints do not store the radiation groups" );
+    if ( input.radiation.enabled || input.radiation.conduction )
+        _transport = std::make_unique<radiation::Transport>( input.radiation );
+#endif
     if ( _mesh.axisymmetric() &&
          ( _ibm_cfg.enable || _ibm_cfg.hasGeometry() ||
            _boundaries.types[boundary::faceIndex( 1, 0 )] !=
@@ -171,6 +191,10 @@ CompressibleFlow::CompressibleFlow( MPI_Comm comm,
         allocateFieldsForMesh( true );
         rebuildCutCells();
         io::checkpoint::readFlow( path, _mesh, _state, h, _laser.get() );
+#ifdef HELIOSK_MODEL_FEOS
+        if ( _transport )
+            _transport->regrid( _mesh, _state, _params );
+#endif
         _time = h.time;
         _step = h.step;
         _boundaries.setTime( _time );
@@ -219,6 +243,10 @@ CompressibleFlow::CompressibleFlow( MPI_Comm comm,
                                                      _params );
         prepareStateForRhs( _state );
     }
+#ifdef HELIOSK_MODEL_FEOS
+    if ( _transport )
+        _transport->regrid( _mesh, _state, _params );
+#endif
     if ( _laser )
         _laser->refresh( _state, _mesh, _params );
 }
@@ -359,6 +387,8 @@ void CompressibleFlow::validateState( const ConservedField& state,
             out << " invalid composition";
         else if ( error == hydro::StateError::Phase )
             out << " invalid phase";
+        else if ( error == hydro::StateError::ThermalEnergy )
+            out << " density or internal energy outside the EOS table";
         else if ( error == hydro::StateError::Pressure )
         {
             Scalar p[ModelType::nprim()];
@@ -463,7 +493,7 @@ Scalar CompressibleFlow::computeDt( const Scalar cfl ) const
         // Add inverse time scales so the forward Euler stage is a convex
         // combination of the advective update and explicit relaxation.
         dt = Scalar( 1 ) / ( Scalar( 1 ) / dt + sponge_rate );
-    return _laser ? _laser->limitDt( _state, _mesh, _time, dt ) : dt;
+    return _laser ? _laser->limitDt( _state, _mesh, _params, _time, dt ) : dt;
 }
 
 //---------------------------------------------------------------------------//
@@ -482,6 +512,10 @@ bool CompressibleFlow::applyAdaptation(
 
     _state = std::move( next_state );
     allocateFieldsForMesh( false );
+#ifdef HELIOSK_MODEL_FEOS
+    if ( _transport )
+        _transport->regrid( _mesh, _state, _params );
+#endif
     if ( useIbm() )
     {
         rebuildCutCells();
@@ -559,6 +593,32 @@ void CompressibleFlow::samplePlot( io::PlotFrame& frame ) const
         frame, _mesh, _state, _params, _step, _time, _cut_mesh.get(),
         _laser && _laser->config().write_silo_fields ? &_laser->diagnostics()
                                                      : nullptr );
+#ifdef HELIOSK_MODEL_FEOS
+    if ( _transport && !_transport->groups().empty() )
+    {
+        const int nx = _mesh.blockCells()[0];
+        const int count = nx * _mesh.blockCells()[1];
+        const int ng = _mesh.haloWidth();
+        frame.names.emplace_back( "radiation_energy_density" );
+        const auto size = frame.values.front().size();
+        Kokkos::View<Scalar*, MemorySpace> total( "radiation_energy_density",
+                                                  size );
+        for ( const auto& group : _transport->groups() )
+        {
+            const auto values = group.view();
+            Kokkos::parallel_for(
+                "sample_radiation", size, KOKKOS_LAMBDA( int n ) {
+                    total( n ) += values( n / count, ng + n % nx,
+                                          ng + n % count / nx, 0 );
+                } );
+        }
+        auto& energy = frame.values.emplace_back( size );
+        Kokkos::deep_copy(
+            Kokkos::View<Scalar*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
+                energy.data(), size ),
+            total );
+    }
+#endif
 }
 
 std::string
@@ -618,7 +678,8 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
                                 const ConservedField::ExecutionSpace& exec )
     {
 #if !defined( HELIOSK_MODEL_TWO_PHASE ) &&                                     \
-    !defined( HELIOSK_MODEL_SHARP_INTERFACE )
+    !defined( HELIOSK_MODEL_SHARP_INTERFACE ) &&                               \
+    !defined( HELIOSK_MODEL_FEOS )
         if ( hasIbm() )
         {
             prepareStateForRhs( stage_state, exec );
@@ -688,6 +749,12 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
         _boundaries.addSponge( _mesh, stage_state, rhs_out );
         validateState( stage_state, "forward Euler", ++stage_number, &rhs_out,
                        step_dt );
+#ifdef HELIOSK_MODEL_FEOS
+        // SSPRK3 quadrature, repeated for each half-step when splitting.
+        _outflow_energy += step_dt *
+                           ( stage_number % 3 == 0 ? 2.0 / 3 : 1.0 / 6 ) *
+                           boundaryPower();
+#endif
     };
 
     while ( _time < t_end && _step < max_steps )
@@ -724,10 +791,18 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
                     [this]( ConservedField& u ) { prepareGhosts( u ); },
                     /*defer_output=*/true );
                 validateState( _state, "laser source", stage_number );
-                if ( split )
-                    IntegratorType::advance( rhs_fn, _state, _stage, _rhs,
-                                             _time + step_dt, step_dt );
             }
+#ifdef HELIOSK_MODEL_FEOS
+            if ( _transport )
+            {
+                _transport->advance( _state, _mesh, _params, dt );
+                validateState( _state, "radiation and conduction",
+                               stage_number );
+            }
+#endif
+            if ( split )
+                IntegratorType::advance( rhs_fn, _state, _stage, _rhs,
+                                         _time + step_dt, step_dt );
             _boundaries.setTime( _time + dt );
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
             if ( _params.reinitialization_interval > 0 &&
@@ -810,9 +885,146 @@ CompressibleFlow::PositivityCounts CompressibleFlow::positivityCounts() const
 }
 
 //---------------------------------------------------------------------------//
+#ifdef HELIOSK_MODEL_FEOS
+//! Signed outward energy flux on physical faces only. In (z,r) the area
+//! is the annulus at a z-face and the cylindrical wall at an r-face.
+Scalar CompressibleFlow::boundaryPower() const
+{
+    const auto physical = _mesh.physicalBoundaryMasks();
+    const auto axial = _face_flux.flux<0>().view();
+    const auto radial = _face_flux.flux<1>().view();
+    const auto dr = _mesh.blockCellSizes();
+    const auto radius = _mesh.radialIndices();
+    const int ng = _mesh.haloWidth();
+    const int nz = _mesh.blockCells()[0], nr = _mesh.blockCells()[1];
+    constexpr int energy = ModelType::ConservedIndex::E;
+    Scalar power;
+    Kokkos::parallel_reduce(
+        "boundary_energy_flux", _mesh.numLocalBlocks() * ( nz + nr ),
+        KOKKOS_LAMBDA( int n, Scalar& sum ) {
+            const int b = n / ( nz + nr ), m = n % ( nz + nr );
+            const int d = m < nr ? 0 : 1;
+            for ( int side = 0; side < 2; ++side )
+            {
+                if ( !physical( b, 2 * d + side ) )
+                    continue;
+                const int i = ng + ( d == 0 ? side * nz : m - nr );
+                const int j = ng + ( d == 0 ? m : side * nr );
+                Scalar area = dr( b, 1 - d );
+                if ( radius.data() )
+                    area *= 2 * physics::pi * dr( b, 1 ) *
+                            ( radius( b ) + j + ( d == 0 ? 0.5 : 0 ) );
+                sum += ( 2 * side - 1 ) * area *
+                       ( d == 0 ? axial( b, i, j, energy )
+                                : radial( b, i, j, energy ) );
+            }
+        },
+        power );
+    return power;
+}
+
+//---------------------------------------------------------------------------//
+CompressibleFlow::Ablation CompressibleFlow::ablation() const
+{
+    const auto x0 = _mesh.blockLowCorners();
+    const auto dx = _mesh.blockCellSizes();
+    const int ng = _mesh.haloWidth();
+    const bool cylindrical = _mesh.axisymmetric();
+    const auto u = _state.view();
+    const auto params = _params;
+    const auto drop =
+        _laser ? _laser->config().droplet : laser::DropletConfig{};
+    const Scalar z0 = drop.center[0], r0 = drop.center[1], radius = drop.radius;
+    const auto owned = _mesh.localGrid()->indexSpace(
+        Cabana::Grid::Own(), Cabana::Grid::Cell(), Cabana::Grid::Local() );
+    Scalar local[7]{ 0, 0, 0, 0, 0, 0, _outflow_energy }, peak = 0;
+    using C = ModelType::ConservedIndex;
+    if ( owned.size() )
+        Kokkos::parallel_reduce(
+            "tin_ablation",
+            Cabana::Grid::createExecutionPolicy(
+                owned, ConservedField::ExecutionSpace{} ),
+            KOKKOS_LAMBDA( int b, int i, int j, Scalar& mass, Scalar& energy,
+                           Scalar& vapor, Scalar& plume, Scalar& charge,
+                           Scalar& outside, Scalar& maximum ) {
+                const Scalar z = x0( b, 0 ) + ( i - ng + 0.5 ) * dx( b, 0 );
+                const Scalar r = x0( b, 1 ) + ( j - ng + 0.5 ) * dx( b, 1 );
+                const Scalar volume = dx( b, 0 ) * dx( b, 1 ) *
+                                      ( cylindrical ? 2 * physics::pi * r : 1 );
+                const Scalar rho = u( b, i, j, C::rho ), e = u( b, i, j, C::E );
+                const Scalar pz = u( b, i, j, C::rhou ),
+                             pr = u( b, i, j, C::rhou + 1 );
+                const Scalar t = EOSType::temperature(
+                    rho, e - 0.5 * ( pz * pz + pr * pr ) / rho, params );
+                mass += volume * rho;
+                energy += volume * e;
+                vapor +=
+                    volume * rho * EOSType::vaporFraction( rho, t, params );
+                if ( ( z - z0 ) * ( z - z0 ) + ( r - r0 ) * ( r - r0 ) >
+                     radius * radius )
+                {
+                    outside += volume * rho;
+                    if ( t >= EOSType::criticalTemperature( params ) &&
+                         rho < EOSType::criticalDensity( params ) )
+                    {
+                        plume += volume * rho;
+                        charge += volume * rho *
+                                  EOSType::meanCharge( rho, t, params );
+                    }
+                }
+                maximum = Kokkos::max( maximum, t );
+            },
+            Kokkos::Sum<Scalar>( local[0] ), Kokkos::Sum<Scalar>( local[1] ),
+            Kokkos::Sum<Scalar>( local[2] ), Kokkos::Sum<Scalar>( local[3] ),
+            Kokkos::Sum<Scalar>( local[4] ), Kokkos::Sum<Scalar>( local[5] ),
+            Kokkos::Max<Scalar>( peak ) );
+    Scalar sum[7], temperature;
+    const auto comm = _mesh.globalGrid()->comm();
+    MPI_Allreduce( local, sum, 7, MPI_DOUBLE, MPI_SUM, comm );
+    MPI_Allreduce( &peak, &temperature, 1, MPI_DOUBLE, MPI_MAX, comm );
+    return { sum[0],
+             sum[1],
+             sum[2],
+             sum[3],
+             sum[3] > 0 ? sum[4] / sum[3] : 0,
+             sum[5],
+             temperature,
+             sum[6],
+             _transport ? _transport->storedEnergy() : 0,
+             _transport ? _transport->escapedEnergy() : 0 };
+}
+#endif
+
+//---------------------------------------------------------------------------//
 void CompressibleFlow::run()
 {
+#ifdef HELIOSK_MODEL_FEOS
+    const auto before = ablation();
+    const Scalar deposited = depositedEnergy();
+#endif
     evolve( _max_time, _cfl, _output_cfg, _max_steps );
+#ifdef HELIOSK_MODEL_FEOS
+    const auto after = ablation();
+    const Scalar heat = depositedEnergy() - deposited;
+    const Scalar out = after.outflow - before.outflow;
+    const Scalar change = after.energy - before.energy;
+    const Scalar photons = after.radiation - before.radiation;
+    const Scalar escape = after.escaped - before.escaped;
+    if ( _mesh.globalGrid()->commRank() == 0 )
+        std::cout << std::setprecision( 16 ) << "\nFEOS step=" << _step
+                  << " time_s=" << _time << " mass_kg=" << after.mass
+                  << " dm_kg=" << after.mass - before.mass
+                  << " peak_K=" << after.peak_temperature
+                  << " vapor_change_kg=" << after.vapor_mass - before.vapor_mass
+                  << " plume_change_kg=" << after.plume_mass - before.plume_mass
+                  << " plume_Z=" << after.plume_charge << " exterior_change_kg="
+                  << after.exterior_mass - before.exterior_mass
+                  << " deposition_J=" << heat << " matter_change_J=" << change
+                  << " radiation_change_J=" << photons << " escape_J=" << escape
+                  << " hydro_outflow_J=" << out
+                  << " residual_J=" << change + photons + escape + out - heat
+                  << '\n';
+#endif
     const auto counts = positivityCounts();
     if ( _mesh.globalGrid()->commRank() == 0 &&
          ( counts.reconstructions || counts.fluxes ) )

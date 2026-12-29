@@ -131,7 +131,7 @@ TEST_CASE( "Unilluminated laser source does not shrink the fluid timestep",
     laser::EnergyDeposition heating( d.config );
     heating.deposit( d.state, d.mesh, d.params, 0.0, 1.0e-12, 1,
                      []( auto& ) {} );
-    CHECK( heating.limitDt( d.state, d.mesh, 1.0e-12, 1.0e-11 ) ==
+    CHECK( heating.limitDt( d.state, d.mesh, d.params, 1.0e-12, 1.0e-11 ) ==
            Catch::Approx( 1.0e-11 ) );
 }
 
