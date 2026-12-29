@@ -65,6 +65,8 @@ class Multigrid
     struct Product
     {
         Indices first, left, right;
+        //! Nonempty for equal-length groups. first then holds output indices.
+        Indices group;
         void evaluate( const Values& a, const Values& b,
                        const Values& result ) const;
     };
@@ -72,10 +74,10 @@ class Multigrid
   private:
     struct Level
     {
-        Matrix a, prolongation, restriction, ap;
+        Matrix a, prolongation, restriction;
         Product action, galerkin;
         Indices interpolation, transpose;
-        Values rhs, x, next, residual, inverse;
+        Values ap, rhs, x, next, residual, inverse;
     };
     MultigridOptions _options;
     std::vector<Level> _levels;

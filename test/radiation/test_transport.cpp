@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <tuple>
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -153,6 +154,8 @@ TEST_CASE( "Flux limiting recovers diffusion and bounds free streaming",
     REQUIRE( fluxLimiter( 1.e12 ) * 1.e12 == Catch::Approx( 1. ) );
     REQUIRE( participation( 1.e-5, 1.e-5 ) == 0 );
     REQUIRE( participation( 1.e-4, 1.e-5 ) == 1 );
+    CHECK_FALSE( parseInput( YAML::Load( "radiation: {cuda_graph: false}" ) )
+                     .cuda_graph );
     REQUIRE_THROWS_AS( parseInput( YAML::Load( "radiation: {groups: 0}" ) ),
                        std::invalid_argument );
     REQUIRE_THROWS_AS(
@@ -553,6 +556,86 @@ TEST_CASE(
 
 //---------------------------------------------------------------------------//
 TEST_CASE(
+    "Periodic tin cylinder conserves heat and radiates at its outer wall",
+    "[radiation][conduction][axisymmetric][mpi]" )
+{
+    using C = ModelType::ConservedIndex;
+    const auto eos =
+        EOSType::load( HELIOSK_SOURCE_DIR "/data/feos/sn_pte.bin" );
+    constexpr Scalar rho = 100., dt = 2.e-12;
+    radiation::Config cfg;
+    cfg.enabled = true;
+    cfg.conduction = true;
+
+    // Compare the single-rank uniform operator with the composite operator
+    // on identical leaves. The axial temperature jump crosses a periodic
+    // seam, while the radial gradient reaches both the axis and the wall.
+    auto evolve = [&]( MPI_Comm comm, int levels )
+    {
+        FlowMesh mesh( comm, { 0., 0. }, { 2.7e-5, 1.6e-5 }, { 18, 16 },
+                       { true, false }, 1, levels, { 6, 4 }, { true, true },
+                       Cabana::Grid::AdaptiveBlockOrder::Morton, true );
+        ConservedField state( "tin_cylinder", mesh.localGrid() );
+        auto u = Kokkos::create_mirror_view( state.view() );
+        Kokkos::deep_copy( u, 0. );
+        for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+        {
+            const auto coord = mesh.globalGrid()->localLeaf( b ).coord;
+            for ( int i = 1; i <= 6; ++i )
+                for ( int j = 1; j <= 4; ++j )
+                {
+                    const Scalar t = 1.e5 + 3000 * ( 6 * coord[0] + i ) -
+                                     2000 * ( 4 * coord[1] + j );
+                    u( b, i, j, C::rho ) = rho;
+                    u( b, i, j, C::E ) =
+                        rho * EOSType::specificEnergy( rho, t, eos );
+                }
+        }
+        Kokkos::deep_copy( state.view(), u );
+        radiation::Transport transport( cfg );
+        transport.regrid( mesh, state, eos );
+        const auto before = conservedVolumeIntegral<ModelType>( mesh, state );
+        const Scalar initial = before[C::E] + transport.storedEnergy();
+        transport.advance( state, mesh, eos, dt );
+        // Change the coefficients of the same hierarchy between solves.
+        transport.advance( state, mesh, eos, 0.75 * dt );
+        const auto after = conservedVolumeIntegral<ModelType>( mesh, state );
+        CHECK( transport.escapedEnergy() > 0 );
+        CHECK( after[C::E] + transport.storedEnergy() +
+                   transport.escapedEnergy() ==
+               Catch::Approx( initial ).epsilon( 1.e-12 ) );
+
+        Kokkos::deep_copy( u, state.view() );
+        const auto e = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), transport.groups().front().view() );
+        return std::tuple{ u, e, mesh.globalGrid()->localBeginGid() };
+    };
+    const auto [u, e, offset] = evolve( MPI_COMM_WORLD, 1 );
+    for ( const bool graph : { false, true } )
+    {
+        CAPTURE( graph );
+        cfg.cuda_graph = graph;
+        const auto [matter, photons, first] = evolve( MPI_COMM_SELF, 0 );
+        Scalar error = 0;
+        for ( int b = 0; b < u.extent_int( 0 ); ++b )
+            for ( int i = 1; i <= 6; ++i )
+                for ( int j = 1; j <= 4; ++j )
+                {
+                    const int g = b + offset - first;
+                    error = std::max(
+                        { error,
+                          std::abs( u( b, i, j, C::E ) /
+                                        matter( g, i, j, C::E ) -
+                                    1 ),
+                          std::abs( e( b, i, j, 0 ) / photons( g, i, j, 0 ) -
+                                    1 ) } );
+                }
+        CHECK( error < 1.e-9 );
+    }
+}
+
+//---------------------------------------------------------------------------//
+TEST_CASE(
     "Thermal conduction and multigroup LTE exchange conserve closed energy",
     "[radiation][conduction]" )
 {
@@ -601,6 +684,125 @@ TEST_CASE(
     REQUIRE( coupled.storedEnergy() > 0 );
     REQUIRE( final[Index::E] + coupled.storedEnergy() ==
              Catch::Approx( initial_total ).epsilon( 1.e-12 ) );
+}
+
+//---------------------------------------------------------------------------//
+TEST_CASE( "Weak photon ripples in vacuum conserve energy at a tin slab",
+           "[radiation][fld][vacuum][multigrid]" )
+{
+    using C = ModelType::ConservedIndex;
+    const auto eos =
+        EOSType::load( HELIOSK_SOURCE_DIR "/data/feos/sn_pte.bin" );
+    constexpr Scalar h = 6.25e-7;
+    FlowMesh mesh( MPI_COMM_SELF, { 0., 0. }, { 24 * h, 16 * h }, { 24, 16 },
+                   { false, false }, 1, 0, { 8, 8 } );
+    ConservedField state( "tin_slab", mesh.localGrid() );
+    auto u = Kokkos::create_mirror_view( state.view() );
+    Kokkos::deep_copy( u, 0. );
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+    {
+        const bool tin = mesh.globalGrid()->localLeaf( b ).coord[0] == 2;
+        const Scalar rho = tin ? 6900. : 1.e-5;
+        const Scalar energy =
+            rho * EOSType::specificEnergy( rho, tin ? 505. : 2000., eos );
+        for ( int i = 1; i <= 8; ++i )
+            for ( int j = 1; j <= 8; ++j )
+            {
+                u( b, i, j, C::rho ) = rho;
+                u( b, i, j, C::E ) = energy;
+            }
+    }
+    Kokkos::deep_copy( state.view(), u );
+    radiation::Config cfg;
+    cfg.enabled = true;
+    cfg.vacuum_density = 1.e-4;
+    radiation::Transport transport( cfg );
+    transport.regrid( mesh, state, eos );
+    const auto band = transport.groups().front().view();
+    auto e = Kokkos::create_mirror_view( band );
+    Scalar incident = 0;
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+    {
+        const auto coord = mesh.globalGrid()->localLeaf( b ).coord;
+        for ( int i = 1; i <= 8; ++i )
+            for ( int j = 1; j <= 8; ++j )
+            {
+                const int x = 8 * coord[0] + i, y = 8 * coord[1] + j;
+                // A four-ulp ripple inside a flat patch produces a few
+                // face conductances large enough to hide the reaction
+                // term in a double-precision multigrid diagonal.
+                const bool patch = x >= 6 && x <= 9 && y >= 6 && y <= 9;
+                e( b, i, j, 0 ) = x > 16 ? 1. : patch ? 1.e6 : 2.e6;
+                if ( x == 7 && y == 7 )
+                    e( b, i, j, 0 ) += 5.e-10;
+                incident += e( b, i, j, 0 ) * h * h;
+            }
+    }
+    Kokkos::deep_copy( band, e );
+    const auto before = conservedVolumeIntegral<ModelType>( mesh, state );
+    transport.advance( state, mesh, eos, 1.e4 * h / physics::light_speed );
+    const auto after = conservedVolumeIntegral<ModelType>( mesh, state );
+    const Scalar absorbed = after[C::E] - before[C::E];
+    CHECK( absorbed > 0 );
+    CHECK( transport.escapedEnergy() > 0 );
+    CHECK( absorbed + transport.storedEnergy() + transport.escapedEnergy() ==
+           Catch::Approx( incident ).epsilon( 1.e-9 ) );
+    Kokkos::deep_copy( e, band );
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+        for ( int i = 1; i <= 8; ++i )
+            for ( int j = 1; j <= 8; ++j )
+            {
+                const Scalar energy = e( b, i, j, 0 );
+                REQUIRE( ( energy >= 0 && energy <= 2.e6 ) );
+            }
+}
+
+//---------------------------------------------------------------------------//
+TEST_CASE( "A nearly flat vacuum field cannot lose more photons than it holds",
+           "[radiation][fld][vacuum][multigrid]" )
+{
+    using C = ModelType::ConservedIndex;
+    const auto eos =
+        EOSType::load( HELIOSK_SOURCE_DIR "/data/feos/sn_pte.bin" );
+    constexpr Scalar h = 6.25e-7, rho = 1.e-5;
+    FlowMesh mesh( MPI_COMM_SELF, { 0., 0. }, { 16 * h, 16 * h }, { 16, 16 },
+                   { false, false }, 1, 0, { 8, 8 } );
+    ConservedField state( "vacuum", mesh.localGrid() );
+    auto u = Kokkos::create_mirror_view( state.view() );
+    Kokkos::deep_copy( u, 0. );
+    const Scalar thermal = rho * EOSType::specificEnergy( rho, 2000., eos );
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+        for ( int i = 1; i <= 8; ++i )
+            for ( int j = 1; j <= 8; ++j )
+            {
+                u( b, i, j, C::rho ) = rho;
+                u( b, i, j, C::E ) = thermal;
+            }
+    Kokkos::deep_copy( state.view(), u );
+    radiation::Config cfg;
+    cfg.enabled = true;
+    cfg.vacuum_density = 1.e-4;
+    radiation::Transport transport( cfg );
+    transport.regrid( mesh, state, eos );
+    const auto band = transport.groups().front().view();
+    auto e = Kokkos::create_mirror_view( band );
+    Scalar incident = 0;
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+        for ( int i = 1; i <= 8; ++i )
+            for ( int j = 1; j <= 8; ++j )
+            {
+                e( b, i, j, 0 ) =
+                    1 +
+                    1.e-14 *
+                        ( 8 * mesh.globalGrid()->localLeaf( b ).coord[0] + i );
+                incident += h * h * e( b, i, j, 0 );
+            }
+    Kokkos::deep_copy( band, e );
+    transport.advance( state, mesh, eos, 1.e4 * h / physics::light_speed );
+    CHECK( transport.escapedEnergy() > 0 );
+    CHECK( transport.storedEnergy() > 0 );
+    CHECK( transport.storedEnergy() + transport.escapedEnergy() ==
+           Catch::Approx( incident ).epsilon( 1.e-12 ) );
 }
 
 } // namespace test

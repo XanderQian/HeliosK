@@ -200,7 +200,7 @@ set(heliosk_multiphase_sources
 set(heliosk_sharp_sources test/multiphase/test_ghost_fluid.cpp
   test/multiphase/test_sharp_reconstruction.cpp test/io/test_silo_time.cpp)
 set(heliosk_feos_sources test/model/eos/test_feos.cpp test/radiation/test_transport.cpp
-  test/solver/test_tin_ablation.cpp)
+  test/solver/test_tin_ablation.cpp test/linear_solver/test_multigrid.cpp)
 file(GLOB heliosk_vof_sources RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
   CONFIGURE_DEPENDS "test/vof/*.cpp" "test/linear_solver/*.cpp")
 list(APPEND heliosk_vof_sources test/io/test_vof_checkpoint.cpp

@@ -15,7 +15,11 @@
 #include "finite_volume/face_flux.hpp"
 #include "laser/optics.hpp"
 #include "linear_solver/conjugate_gradient.hpp"
+#include "linear_solver/diffusion_multigrid.hpp"
 #include "linear_solver/multigrid.hpp"
+#if defined( KOKKOS_ENABLE_CUDA ) && CUDART_VERSION >= 12040
+#include "linear_solver/conjugate_gradient_graph.hpp"
+#endif
 
 namespace heliosk
 {
@@ -32,6 +36,7 @@ Config parseInput( const YAML::Node& root )
     if ( const auto node = root["radiation"] )
     {
         cfg.enabled = node["enabled"].as<bool>( true );
+        cfg.cuda_graph = node["cuda_graph"].as<bool>( cfg.cuda_graph );
         cfg.conduction = node["conduction"].as<bool>( false );
         cfg.groups = node["groups"].as<int>( 0 );
         cfg.opacity_table = node["opacity_table"].as<std::string>( "" );
@@ -245,7 +250,11 @@ struct Medium
         // If both attenuation and variation round away, the cells are
         // indistinguishable from a uniform transparent pair. Use the same
         // two-stream limit as in vacuum, including for weak Wien tails.
-        if ( 1 + tau == 1 && 1 + gradient == 1 )
+        // The difference of two rounded subnormal energies is uncertain
+        // by one quantum even when the relative gradient is nonzero.
+        const bool unresolved = Kokkos::max( jump, slope ) <=
+                                std::numeric_limits<Scalar>::denorm_min();
+        if ( 1 + tau == 1 && ( 1 + gradient == 1 || unresolved ) )
             return 0.5 * physics::light_speed;
         if ( gradient <= tau )
             return physics::light_speed * fluxLimiter( gradient / tau ) / tau;
@@ -268,6 +277,33 @@ struct ScaledResidual
 };
 
 //---------------------------------------------------------------------------//
+//! The four neighbors and integrated face conductances of a uniform grid.
+//! A missing neighbor supplies the zero exterior state of a Robin face.
+//! The axis and insulated faces have zero conductance.
+struct DiffusionStencil
+{
+    Kokkos::View<int* [4], Kokkos::LayoutLeft> neighbor;
+    Kokkos::View<Scalar* [4], Kokkos::LayoutLeft> conductance;
+    Values reaction;
+
+    KOKKOS_INLINE_FUNCTION Scalar apply( int n, const Values& p ) const
+    {
+        const Scalar center = p( n );
+        Scalar divergence = 0;
+        for ( int d = 0; d < 2; ++d )
+        {
+            const int lo = neighbor( n, 2 * d );
+            const int hi = neighbor( n, 2 * d + 1 );
+            const Scalar lower = lo < 0 ? 0 : p( lo );
+            const Scalar upper = hi < 0 ? 0 : p( hi );
+            divergence += conductance( n, 2 * d + 1 ) * ( center - upper ) -
+                          conductance( n, 2 * d ) * ( lower - center );
+        }
+        return reaction( n ) * center + divergence;
+    }
+};
+
+//---------------------------------------------------------------------------//
 /*!
   \brief Composite symmetric finite-volume diffusion on the current leaves.
 
@@ -279,7 +315,7 @@ struct ScaledResidual
 class Diffusion
 {
   public:
-    explicit Diffusion( const FlowMesh& mesh )
+    Diffusion( const FlowMesh& mesh, [[maybe_unused]] bool cuda_graph )
         : grid( mesh.localGrid() )
         , _comm( mesh.globalGrid()->comm() )
         , _parallel( mesh.globalGrid()->commSize() > 1 )
@@ -314,26 +350,61 @@ class Diffusion
         {
             const auto grid = mesh.globalGrid();
             const int nx = _geometry.nx, ny = _geometry.ny;
+            const bool rectangular =
+                !grid->isPeriodic( 0 ) && !grid->isPeriodic( 1 );
             std::vector<linear::Multigrid::Leaf> leaves;
             std::vector<linear::Multigrid::Edge> edges;
-            _edge = decltype( _edge )( "diffusion_face_index", _owned );
+            if ( !rectangular )
+                _edge = decltype( _edge )( "diffusion_face_index", _owned );
+            Kokkos::View<int*> cell;
+            int height = 0;
+            if ( rectangular )
+            {
+                for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+                    height = std::max(
+                        height,
+                        ( static_cast<int>( grid->localLeaf( b ).coord[1] ) +
+                          1 ) *
+                            ny );
+                cell = Kokkos::View<int*>( "rectangular_cell", _owned );
+            }
+            auto host = Kokkos::create_mirror_view( cell );
             auto index = Kokkos::create_mirror_view( _edge );
+            _stencil.reaction = _reaction;
+            _stencil.neighbor =
+                decltype( _stencil.neighbor )( "diffusion_neighbors", _owned );
+            _stencil.conductance =
+                decltype( _stencil.conductance )( "face_conductance", _owned );
+            auto neighbor = Kokkos::create_mirror_view( _stencil.neighbor );
+            Kokkos::deep_copy( neighbor, -1 );
             for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
             {
                 const auto& block = grid->localLeaf( b );
-                leaves.push_back( { 0, static_cast<int>( block.coord[0] ),
-                                    static_cast<int>( block.coord[1] ), 0 } );
+                if ( !rectangular )
+                    leaves.push_back( { 0, static_cast<int>( block.coord[0] ),
+                                        static_cast<int>( block.coord[1] ),
+                                        0 } );
                 const int bx = grid->queryNeighbor( block, { 1, 0 } ).gid;
                 const int by = grid->queryNeighbor( block, { 0, 1 } ).gid;
                 for ( int i = 0; i < nx; ++i )
                     for ( int j = 0; j < ny; ++j )
                     {
                         const int n = ( b * nx + i ) * ny + j;
+                        if ( rectangular )
+                            host( ( block.coord[0] * nx + i ) * height +
+                                  block.coord[1] * ny + j ) = n;
                         const int adjacent[2] = {
                             i + 1 < nx ? n + ny : bx * nx * ny + j,
                             j + 1 < ny ? n + 1 : ( by * nx + i ) * ny };
                         for ( int d = 0; d < 2; ++d )
                         {
+                            if ( adjacent[d] >= 0 )
+                            {
+                                neighbor( n, 2 * d + 1 ) = adjacent[d];
+                                neighbor( adjacent[d], 2 * d ) = n;
+                            }
+                            if ( rectangular )
+                                continue;
                             index( n, d ) = -1;
                             if ( adjacent[d] >= 0 && adjacent[d] != n )
                             {
@@ -343,11 +414,27 @@ class Diffusion
                         }
                     }
             }
-            Kokkos::deep_copy( _edge, index );
-            _coupling = Values( "integrated_conductance", edges.size() );
+            Kokkos::deep_copy( _stencil.neighbor, neighbor );
             _anchor = Values( "radiation_reaction_and_escape", _owned );
-            _multigrid = std::make_unique<linear::Multigrid>();
-            _multigrid->build( { nx, ny, 1 }, leaves, edges, {} );
+            if ( rectangular )
+            {
+                Kokkos::deep_copy( cell, host );
+                _rectangular = std::make_unique<linear::DiffusionMultigrid>(
+                    _owned / height, height, cell );
+            }
+            else
+            {
+                Kokkos::deep_copy( _edge, index );
+                _coupling = Values( "integrated_conductance", edges.size() );
+                _multigrid = std::make_unique<linear::Multigrid>();
+                _multigrid->build( { nx, ny, 1 }, leaves, edges, {} );
+            }
+#if defined( KOKKOS_ENABLE_CUDA ) && CUDART_VERSION >= 12040
+            int driver = 0;
+            if ( cuda_graph && cudaDriverGetVersion( &driver ) == cudaSuccess &&
+                 driver >= 12040 )
+                _cycle = std::make_unique<linear::ConjugateGradientGraph>();
+#endif
         }
     }
 
@@ -413,6 +500,11 @@ class Diffusion
     std::unique_ptr<linear::Multigrid> _multigrid;
     Kokkos::View<int* [2]> _edge;
     Values _coupling, _anchor;
+    DiffusionStencil _stencil;
+    std::unique_ptr<linear::DiffusionMultigrid> _rectangular;
+#if defined( KOKKOS_ENABLE_CUDA ) && CUDART_VERSION >= 12040
+    std::unique_ptr<linear::ConjugateGradientGraph> _cycle;
+#endif
 
     Scalar reduce( Scalar value, MPI_Op op ) const
     {
@@ -553,7 +645,9 @@ Scalar Diffusion::refresh()
 Scalar Diffusion::precondition( bool multigrid )
 {
     const auto z = _z, r = _residual, inverse = _inverse;
-    if ( multigrid )
+    if ( multigrid && _rectangular )
+        _rectangular->apply( Kokkos::DefaultExecutionSpace{}, r, z );
+    else if ( multigrid )
         _multigrid->apply( r, z );
     Scalar local;
     Kokkos::parallel_reduce(
@@ -570,8 +664,23 @@ Scalar Diffusion::precondition( bool multigrid )
 //---------------------------------------------------------------------------//
 Scalar Diffusion::energy()
 {
-    evaluateFlux( _direction );
     const auto p = _direction, ap = _ap, a = _reaction;
+    // Only the current search direction uses the compact action. refresh()
+    // always reconstructs the true face fluxes for the energy balance.
+    if ( _stencil.neighbor.data() )
+    {
+        const auto stencil = _stencil;
+        Scalar dot;
+        Kokkos::parallel_reduce(
+            "diffusion_stencil_energy", _owned,
+            KOKKOS_LAMBDA( int n, Scalar& sum ) {
+                ap( n ) = stencil.apply( n, p );
+                sum += p( n ) * ap( n );
+            },
+            dot );
+        return dot;
+    }
+    evaluateFlux( _direction );
     const auto cells = _geometry;
     const Faces flux( _flux );
     Scalar local;
@@ -591,51 +700,112 @@ void Diffusion::solve( Scalar scale, int group )
     const auto cells = _geometry;
     const auto x = _solution, rhs = _rhs, a = _reaction, inverse = _inverse;
     const Faces weight( _conductance );
+    const auto edge = _edge;
+    const auto coupling = _coupling, anchor = _anchor;
+    const auto conductance = _stencil.conductance;
     Kokkos::parallel_for(
         "diffusion_diagonal", _owned, KOKKOS_LAMBDA( int n ) {
             // Normalize each group separately so a small Wien tail cannot
-            // underflow the quadratic form or be masked by a brighter
-            // group.
+            // underflow the quadratic form or be masked by a brighter group.
             x( n ) /= scale;
             rhs( n ) = a( n ) * x( n );
-            inverse( n ) =
-                1 /
-                ( a( n ) + weight.integral( cells, cells.cell( n ), true ) );
+            const Cell c = cells.cell( n );
+            if ( !conductance.data() )
+            {
+                inverse( n ) =
+                    1 / ( a( n ) + weight.integral( cells, c, true ) );
+                return;
+            }
+            Scalar diagonal = a( n ), sum = 0;
+            for ( int d = 0; d < 2; ++d )
+            {
+                const Cell upper = c.shift( d, 1 );
+                const Scalar lo = cells.area( c, d ) * weight( c, d );
+                const Scalar hi = cells.area( upper, d ) * weight( upper, d );
+                conductance( n, 2 * d ) = lo;
+                conductance( n, 2 * d + 1 ) = hi;
+                sum += hi + lo;
+                if ( edge.data() && edge( n, d ) >= 0 )
+                    coupling( edge( n, d ) ) = hi;
+                else if ( cells.physical( upper, d ) )
+                    diagonal += hi;
+                if ( cells.physical( c, d ) )
+                    diagonal += lo;
+            }
+            // When diffusion dwarfs the local reaction, rounding can erase
+            // the positive diagonal of a nearly isolated aggregate. Guard
+            // only the preconditioner. The physical operator and its true
+            // residual both keep the unmodified reaction and fluxes.
+            anchor( n ) = Kokkos::max(
+                diagonal, 16 * std::numeric_limits<Scalar>::epsilon() *
+                              ( a( n ) + sum ) );
+            inverse( n ) = 1 / ( a( n ) + sum );
         } );
 
     Scalar error = refresh();
-    const bool multigrid =
-        group >= 0 && _multigrid && error > diffusion_tolerance;
-    if ( multigrid )
+    if ( group >= 0 && _rectangular && error <= diffusion_tolerance )
     {
-        const auto edge = _edge;
-        const auto coupling = _coupling, anchor = _anchor;
-        Kokkos::parallel_for(
-            "radiation_galerkin_weights", _owned, KOKKOS_LAMBDA( int n ) {
+        // Near-constant radiation in vacuum can have a tiny diagonally
+        // scaled defect even when the initial guess loses substantial
+        // energy through the wall. Test the constant mode of A x = b
+        // before taking the zero-iteration exit. Interior faces cancel.
+        Scalar input, escape;
+        Kokkos::parallel_reduce(
+            "radiation_constant_mode", _owned,
+            KOKKOS_LAMBDA( int n, Scalar& source, Scalar& loss ) {
                 const Cell c = cells.cell( n );
-                Scalar diagonal = a( n );
+                source += rhs( n );
                 for ( int d = 0; d < 2; ++d )
                 {
-                    const Cell upper = c.shift( d, 1 );
-                    const Scalar g =
-                        cells.area( upper, d ) * weight( upper, d );
-                    if ( edge( n, d ) >= 0 )
-                        coupling( edge( n, d ) ) = g;
-                    else if ( cells.physical( upper, d ) )
-                        diagonal += g;
                     if ( cells.physical( c, d ) )
-                        diagonal += cells.area( c, d ) * weight( c, d );
+                        loss += conductance( n, 2 * d ) * x( n );
+                    if ( cells.physical( c.shift( d, 1 ), d ) )
+                        loss += conductance( n, 2 * d + 1 ) * x( n );
                 }
-                anchor( n ) = diagonal;
-            } );
-        _multigrid->update( coupling, anchor );
+            },
+            Kokkos::Sum<Scalar>( input ), Kokkos::Sum<Scalar>( escape ) );
+        if ( escape > diffusion_tolerance * input )
+        {
+            // At initialization b_i = a_i x_i. The constant test function
+            // gives the following coefficient for the trial space span{x}.
+            // Keep b fixed and recheck the original face-flux residual.
+            const Scalar weight = input / ( input + escape );
+            Kokkos::parallel_for(
+                "radiation_initial_guess", _owned,
+                KOKKOS_LAMBDA( int n ) { x( n ) *= weight; } );
+            error = refresh();
+        }
     }
-    const int iterations = linear::conjugateGradient(
-        _owned, _solution, _residual, _z, _direction, _ap, diffusion_tolerance,
-        2048, error, [this, multigrid]() { return precondition( multigrid ); },
-        [this]() { return energy(); }, ScaledResidual{ _inverse },
-        [this]( Scalar local ) { return reduce( local, MPI_MAX ); },
-        [this]() { return refresh(); } );
+    const bool multigrid = group >= 0 && ( _multigrid || _rectangular ) &&
+                           error > diffusion_tolerance;
+    if ( multigrid && _rectangular )
+        _rectangular->update( conductance, anchor );
+    else if ( multigrid )
+        _multigrid->update( coupling, anchor );
+    const int max_iterations = multigrid ? 8192 : 2048;
+    int iterations;
+#if defined( KOKKOS_ENABLE_CUDA ) && CUDART_VERSION >= 12040
+    if ( multigrid && _cycle )
+    {
+        auto solve_cycle = [&]( const auto& hierarchy )
+        {
+            return _cycle->solve(
+                hierarchy, _stencil, ScaledResidual{ _inverse }, _solution,
+                _residual, _z, _direction, _ap, error, diffusion_tolerance,
+                max_iterations, [this]() { return refresh(); } );
+        };
+        iterations = _rectangular ? solve_cycle( *_rectangular )
+                                  : solve_cycle( *_multigrid );
+    }
+    else
+#endif
+        iterations = linear::conjugateGradient(
+            _owned, _solution, _residual, _z, _direction, _ap,
+            diffusion_tolerance, max_iterations, error,
+            [this, multigrid]() { return precondition( multigrid ); },
+            [this]() { return energy(); }, ScaledResidual{ _inverse },
+            [this]( Scalar local ) { return reduce( local, MPI_MAX ); },
+            [this]() { return refresh(); } );
     if ( iterations < 0 )
     {
         std::ostringstream message;
@@ -760,50 +930,64 @@ void Diffusion::advance( ConservedField& state, const EOSParams& params,
         KOKKOS_LAMBDA( int n, Scalar& peak ) {
             const Cell c = cells.cell( n );
             const Scalar rho = u( c.b, c.i, c.j, Index::rho );
-            const Scalar mx = u( c.b, c.i, c.j, Index::rhou );
-            const Scalar my = u( c.b, c.i, c.j, Index::rhou + 1 );
-            const Scalar internal = u( c.b, c.i, c.j, Index::E ) -
-                                    0.5 * ( mx * mx + my * my ) / rho;
-            const Scalar t = EOSType::temperature( rho, internal, params );
-            const Scalar capacity =
-                rho * EOSType::heatCapacity( rho, t, params );
             const Scalar active = participation( rho, vacuum );
-            const Scalar available =
-                Kokkos::max( 0., internal - rho * EOSType::specificEnergy(
-                                                      rho, t_min, params ) );
-            if ( heat )
+            if ( !heat && active == 0 )
             {
-                const Scalar z = EOSType::meanCharge( rho, t, params );
-                const auto k = Conductivity::tin( rho, t, z, flux_limit );
-                // Bound the linearized cooling over the whole interval to
-                // the table floor when a latent heat peak raises local C_v.
-                const Scalar cv =
-                    t > t_min && available > 0
-                        ? Kokkos::min( capacity, available / ( t - t_min ) )
-                        : capacity;
-                reaction( n ) = cells.volume( c ) * cv;
-                x( n ) = t;
-                medium( c, 1 ) = active * k.thermal;
-                medium( c, 2 ) = active * k.saturation;
+                // Transparent cells transport the incident radiation without
+                // exchanging energy with matter. No EOS or opacity lookup.
+                reaction( n ) = cells.volume( c );
+                x( n ) = photons( c.b, c.i, c.j, 0 );
+                medium( c, 1 ) = 0;
+                medium( c, 2 ) = 0;
             }
             else
             {
-                // Linearize B_g(T + delta T), then eliminate delta T from
-                // Eqs. (23)-(24). The effective absorption remains positive.
-                const auto k = opacity.at( group, rho, t );
-                const auto planck = opacity.planck( group, t );
-                const Scalar path = dt * physics::light_speed * rho * active;
-                const Scalar eta =
-                    capacity /
-                    ( capacity + path * k.emission * planck.derivative );
-                const Scalar absorption = path * k.absorption * eta;
-                const Scalar emission = Kokkos::min(
-                    path * k.emission * eta * planck.energy, available );
-                reaction( n ) = cells.volume( c ) * ( 1 + absorption );
-                x( n ) = ( photons( c.b, c.i, c.j, 0 ) + emission ) /
-                         ( 1 + absorption );
-                medium( c, 1 ) = active * rho * k.rosseland;
-                medium( c, 2 ) = 0;
+                const Scalar mx = u( c.b, c.i, c.j, Index::rhou );
+                const Scalar my = u( c.b, c.i, c.j, Index::rhou + 1 );
+                const Scalar internal = u( c.b, c.i, c.j, Index::E ) -
+                                        0.5 * ( mx * mx + my * my ) / rho;
+                const Scalar t = EOSType::temperature( rho, internal, params );
+                const Scalar capacity =
+                    rho * EOSType::heatCapacity( rho, t, params );
+                const Scalar available = Kokkos::max(
+                    0., internal - rho * EOSType::specificEnergy( rho, t_min,
+                                                                  params ) );
+                if ( heat )
+                {
+                    const Scalar z = EOSType::meanCharge( rho, t, params );
+                    const auto k = Conductivity::tin( rho, t, z, flux_limit );
+                    // Bound the linearized cooling over the whole interval to
+                    // the table floor when a latent heat peak raises local C_v.
+                    const Scalar cv =
+                        t > t_min && available > 0
+                            ? Kokkos::min( capacity, available / ( t - t_min ) )
+                            : capacity;
+                    reaction( n ) = cells.volume( c ) * cv;
+                    x( n ) = t;
+                    medium( c, 1 ) = active * k.thermal;
+                    medium( c, 2 ) = active * k.saturation;
+                }
+                else
+                {
+                    // Linearize B_g(T + delta T), then eliminate delta T from
+                    // Eqs. (23)-(24). The effective absorption remains
+                    // positive.
+                    const auto k = opacity.at( group, rho, t );
+                    const auto planck = opacity.planck( group, t );
+                    const Scalar path =
+                        dt * physics::light_speed * rho * active;
+                    const Scalar eta =
+                        capacity /
+                        ( capacity + path * k.emission * planck.derivative );
+                    const Scalar absorption = path * k.absorption * eta;
+                    const Scalar emission = Kokkos::min(
+                        path * k.emission * eta * planck.energy, available );
+                    reaction( n ) = cells.volume( c ) * ( 1 + absorption );
+                    x( n ) = ( photons( c.b, c.i, c.j, 0 ) + emission ) /
+                             ( 1 + absorption );
+                    medium( c, 1 ) = active * rho * k.rosseland;
+                    medium( c, 2 ) = 0;
+                }
             }
             medium( c, 0 ) = x( n );
             medium( c, 3 ) = cells.width( c.b, 0 );
@@ -924,7 +1108,7 @@ void Transport::regrid( const FlowMesh& mesh, const ConservedField& state,
         }
         _groups = std::move( next );
     }
-    _diffusion = std::make_unique<Diffusion>( mesh );
+    _diffusion = std::make_unique<Diffusion>( mesh, _config.cuda_graph );
     if ( initial && _config.enabled )
         _stored_energy =
             _diffusion->equilibrium( state, params, _opacity, _groups );

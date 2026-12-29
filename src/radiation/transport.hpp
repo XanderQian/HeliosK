@@ -31,6 +31,7 @@ struct Config
     Scalar gray_opacity = 100; //!< m^2/kg
     Scalar flux_limit = 0.1;
     Scalar vacuum_density = 1.e-5; //!< kg/m^3
+    bool cuda_graph = true;        //!< Run radiation PCG in a CUDA graph.
 };
 
 Config parseInput( const YAML::Node& root );

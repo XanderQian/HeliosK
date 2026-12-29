@@ -20,6 +20,9 @@ namespace laser
 {
 namespace ray_tracing
 {
+using CollisionFrequency =
+    Kokkos::View<Scalar**, Kokkos::LayoutRight, MemorySpace>;
+
 //---------------------------------------------------------------------------//
 //! Follow the normal to the crossed finite-volume face. A column may span
 //! several adaptive blocks, each with its own cell width and annular volume.
@@ -27,6 +30,7 @@ struct WaveColumn
 {
     const LeafGeometry<MemorySpace>& geometry;
     const DiagnosticView& medium;
+    const CollisionFrequency& frequency;
     int address, axis, sign;
     Scalar nc, omega, kds, nudge, power;
     Scalar x[Dim]{};
@@ -67,9 +71,11 @@ struct WaveColumn
     KOKKOS_INLINE_FUNCTION OpticalLayer layer() const
     {
         const Scalar ne = medium( block, owned, 2 );
-        const Scalar nu =
-            opticalCollisionFrequency( ne, medium( block, owned, 3 ),
-                                       medium( block, owned, 5 ), omega, kds );
+        const Scalar nu = frequency.data()
+                              ? frequency( block, owned )
+                              : opticalCollisionFrequency(
+                                    ne, medium( block, owned, 3 ),
+                                    medium( block, owned, 5 ), omega, kds );
         return { drudePermittivity( ne / nc, nu / omega ),
                  omega * geometry.dx( leaf, axis ) / physics::light_speed };
     }
@@ -110,9 +116,11 @@ struct TraceRay
     CoulombLog log_model;
     MetalOptics metal_optics;
     DiagnosticView wave_medium;
+    CollisionFrequency frequency;
     int wave_address;
     bool hybrid;
     Scalar critical_fraction, kds;
+    bool local_rays;
 
     KOKKOS_INLINE_FUNCTION void sample( int leaf, const Scalar* x, int* cell,
                                         int& n, Scalar& ne, Scalar& te,
@@ -162,8 +170,9 @@ struct TraceRay
         constexpr Scalar c2 = physics::light_speed * physics::light_speed;
         alpha2 /= c2;
         const Scalar incident = alpha2 + v[axis] * v[axis] / c2;
-        WaveColumn column{ geometry, wave_medium, wave_address, axis,  sign,
-                           nc,       omega,       kds,          nudge, power };
+        WaveColumn column{ geometry, wave_medium, frequency, wave_address,
+                           axis,     sign,        nc,        omega,
+                           kds,      nudge,       power };
         for ( std::size_t d = 0; d < Dim; ++d )
             column.x[d] = x[d];
         const int normal = geometry.cellIndex( leaf, axis, x[axis] );
@@ -256,6 +265,9 @@ struct TraceRay
 
     KOKKOS_INLINE_FUNCTION void operator()( int r ) const
     {
+        // Each incident ray owns its potential transmitted child.
+        if ( hybrid )
+            destination( r + static_cast<int>( rays.size() / 2 ) ) = -1;
         auto ray = rays.getTuple( r );
         Scalar x[Dim], v[Dim];
         for ( std::size_t d = 0; d < Dim; ++d )
@@ -357,6 +369,7 @@ struct TraceRay
                     }
                 }
             }
+#ifdef HELIOSK_MODEL_TWO_PHASE
             if ( metal_optics.enabled &&
                  plasma.liquid( geometry.address( leaf, Dim + 2 ), n, 0 ) >=
                      0.5 )
@@ -396,6 +409,7 @@ struct TraceRay
                 status = Exited;
                 break;
             }
+#endif
             if ( pending >= 0 )
             {
                 const int axis = pending / 2;
@@ -477,6 +491,8 @@ struct TraceRay
             int hit = -1;
             for ( std::size_t d = 0; d < Dim; ++d )
             {
+                if ( gn[d] == 0.0 && v[d] == 0.0 )
+                    continue;
                 const Scalar a = -physics::light_speed * physics::light_speed *
                                  gn[d] / ( 4.0 * nc );
                 for ( int side = 0; side < 2; ++side )
@@ -500,10 +516,6 @@ struct TraceRay
                 status = Failed;
                 break;
             }
-            const Scalar tau = opticalDepth(
-                ne, te, z, nc, Cabana::get<Omega>( ray ), v, gn, gt, transit,
-                te_floor, log_model, log_floor, hybrid, kds );
-            const Scalar lost = power * ( -Kokkos::expm1( -tau ) );
             const int b = geometry.address( leaf, Dim + 2 );
             int owned = cell[0], stride = geometry.block_cells[0];
             const Scalar volume = geometry.cellVolume( leaf, cell[1] );
@@ -512,6 +524,11 @@ struct TraceRay
                 owned += stride * cell[d];
                 stride *= geometry.block_cells[d];
             }
+            const Scalar tau = opticalDepth(
+                ne, te, z, nc, Cabana::get<Omega>( ray ), v, gn, gt, transit,
+                te_floor, log_model, log_floor, hybrid, kds,
+                frequency.data() ? &frequency( b, owned ) : nullptr );
+            const Scalar lost = power * ( -Kokkos::expm1( -tau ) );
             Kokkos::atomic_add( &deposition( b, owned, 0 ), lost / volume );
             const Scalar average =
                 tau > 1.0e-10 ? lost / tau : power * ( 1.0 - 0.5 * tau );
@@ -570,7 +587,12 @@ struct TraceRay
                 v[1] = -v[1];
                 pending = -1;
             }
-            leaf = geometry.locate( x );
+            // The other coordinates were clamped inside their current
+            // cells. An interior crossing therefore cannot change leaves.
+            const int crossed = cell[axis] + hit % 2;
+            if ( !local_rays || crossed == 0 ||
+                 crossed == geometry.block_cells[axis] )
+                leaf = geometry.locate( x );
             ne_previous = Kokkos::fmax( ne_exit, 0.0 );
             if ( leaf < 0 )
             {
@@ -881,6 +903,27 @@ Rays<MemorySpace> EnergyDeposition::generate( const FlowMesh& mesh, Scalar time,
     if ( generation_error )
         throw std::runtime_error( "laser: beam generation failed (check "
                                   "aperture/profile parameters)" );
+#if defined( HELIOSK_MODEL_FEOS ) && defined( KOKKOS_ENABLE_CUDA )
+    if ( mesh.globalGrid()->commSize() == 1 )
+    {
+        // A single owner needs only the rays entering the domain. Keep
+        // original sample IDs and aperture weights even for clipped beams.
+        std::size_t active = 0;
+        for ( std::size_t i = 0; i < count; ++i )
+            if ( status( i ) == Active )
+            {
+                if ( i != active )
+                    host.setTuple( active, host.getTuple( i ) );
+                ++active;
+            }
+        host.resize( active );
+        Rays<MemorySpace> rays( "laser_rays" );
+        rays.reserve( _config.hybrid_helmholtz ? 2 * active : active );
+        rays.resize( active );
+        Cabana::deep_copy( rays, host );
+        return rays;
+    }
+#endif
     Rays<MemorySpace> rays( "laser_rays", count );
     Cabana::deep_copy( rays, host );
     auto hl = Cabana::slice<Leaf>( host );
@@ -1022,14 +1065,6 @@ PowerAudit EnergyDeposition::trace( const ConservedField& state,
     refresh( state, mesh, params );
     const auto diagnostics = _diagnostics;
     const int cells = ray_tracing::cellsPerBlock( mesh );
-    Kokkos::parallel_for(
-        "laser_clear_power",
-        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(
-            0, mesh.numLocalBlocks() * cells ),
-        KOKKOS_LAMBDA( int q ) {
-            diagnostics( q / cells, q % cells, 0 ) = 0.0;
-            diagnostics( q / cells, q % cells, 1 ) = 0.0;
-        } );
     _audit = {};
     _paths.clear();
     _sample_step = step;
@@ -1043,6 +1078,40 @@ PowerAudit EnergyDeposition::trace( const ConservedField& state,
     MPI_Comm_size( comm, &ranks );
     const bool hybrid = _config.hybrid_helmholtz;
     const bool distributed = hybrid && ranks > 1;
+#if defined( HELIOSK_MODEL_FEOS ) && defined( KOKKOS_ENABLE_CUDA )
+    const bool local_rays = ranks == 1;
+    Rays<MemorySpace> continuing( "continuing_laser_rays" );
+#else
+    constexpr bool local_rays = false;
+#endif
+    // Every wave sweep and every flat ray segment sees the same material
+    // at the cell centre. A common wavelength permits one collision
+    // evaluation per cell for this trace, including reflected branches.
+    ray_tracing::CollisionFrequency frequency;
+    const Scalar wavelength = _config.beams.front().wavelength;
+    if ( local_rays && hybrid && rays.size() > 0 &&
+         std::all_of( _config.beams.begin(), _config.beams.end(),
+                      [wavelength]( const Beam& beam )
+                      { return beam.wavelength == wavelength; } ) )
+        frequency = ray_tracing::CollisionFrequency(
+            Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                "laser_collision_frequency" ),
+            mesh.numLocalBlocks(), cells );
+    const Scalar omega = 2.0 * physics::pi * physics::light_speed / wavelength;
+    const Scalar kds = _config.kds;
+    Kokkos::parallel_for(
+        "laser_clear_power",
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(
+            0, mesh.numLocalBlocks() * cells ),
+        KOKKOS_LAMBDA( int q ) {
+            const int b = q / cells, n = q % cells;
+            diagnostics( b, n, 0 ) = 0.0;
+            diagnostics( b, n, 1 ) = 0.0;
+            if ( frequency.data() )
+                frequency( b, n ) = opticalCollisionFrequency(
+                    diagnostics( b, n, 2 ), diagnostics( b, n, 3 ),
+                    diagnostics( b, n, 5 ), omega, kds );
+        } );
     const auto address = _geometry.address;
     DiagnosticView wave_medium = diagnostics;
     if ( distributed )
@@ -1061,16 +1130,21 @@ PowerAudit EnergyDeposition::trace( const ConservedField& state,
             } );
         ray_tracing::sumColumns( wave_medium, comm );
     }
-    bool complete = false;
-    for ( int hop = 0; hop < _config.max_global_hops; ++hop )
+    constexpr auto ray_failure =
+        "laser: ray failed (nonfinite state, unresolved crossing, or "
+        "max_steps_per_ray); no source applied";
+    bool complete = local_rays && rays.size() == 0;
+    Kokkos::View<int*, MemorySpace> destinations;
+    for ( int hop = 0; !complete && hop < _config.max_global_hops; ++hop )
     {
         const int incident = static_cast<int>( rays.size() );
         if ( hybrid )
             rays.resize( 2 * rays.size() );
-        Kokkos::View<int*, MemorySpace> destinations( "laser_migration_rank",
-                                                      rays.size() );
-        if ( hybrid )
-            Kokkos::deep_copy( destinations, -1 );
+        if ( !local_rays || rays.size() > destinations.extent( 0 ) )
+            destinations = decltype( destinations )(
+                Kokkos::view_alloc( Kokkos::WithoutInitializing,
+                                    "laser_migration_rank" ),
+                rays.size() );
         Kokkos::View<Scalar***, MemorySpace> paths;
         Kokkos::View<int*, MemorySpace> path_count;
         if ( record )
@@ -1097,23 +1171,40 @@ PowerAudit EnergyDeposition::trace( const ConservedField& state,
                                       _config.coulomb_log_model,
                                       _config.metal_optics,
                                       wave_medium,
+                                      frequency,
                                       static_cast<int>( Dim ) +
                                           ( distributed ? 3 : 2 ),
                                       hybrid,
                                       _config.critical_fraction,
-                                      _config.kds };
-        Kokkos::parallel_for(
-            "laser_trace_cell_avg",
-            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>( 0, incident ),
-            kernel );
-        auto h_terminal = Kokkos::create_mirror_view_and_copy(
-            Kokkos::HostSpace(), terminal );
-        int bad = h_terminal( 2 ) > 0.0 ? 1 : 0, global_bad = 0;
-        MPI_Allreduce( &bad, &global_bad, 1, MPI_INT, MPI_MAX, comm );
-        if ( global_bad )
-            throw std::runtime_error(
-                "laser: ray failed (nonfinite state, unresolved crossing, or "
-                "max_steps_per_ray); no source applied" );
+                                      _config.kds,
+                                      local_rays };
+#if defined( HELIOSK_MODEL_FEOS ) && defined( KOKKOS_ENABLE_CUDA )
+        // A ray spends many cell crossings in one thread. Spread short
+        // lists of rays over more SMs by using one warp per block.
+        if ( local_rays )
+            Kokkos::parallel_for(
+                "laser_trace_cell_avg",
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                                    Kokkos::LaunchBounds<32, 1>>( 0, incident ),
+                kernel );
+        else
+#endif
+            Kokkos::parallel_for(
+                "laser_trace_cell_avg",
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>( 0,
+                                                                    incident ),
+                kernel );
+        // On a single GPU the final power audit can check all batches.
+        // Distributed rays must agree on failures before migration.
+        if ( !local_rays )
+        {
+            auto h_terminal = Kokkos::create_mirror_view_and_copy(
+                Kokkos::HostSpace(), terminal );
+            int bad = h_terminal( 2 ) > 0.0 ? 1 : 0, global_bad = 0;
+            MPI_Allreduce( &bad, &global_bad, 1, MPI_INT, MPI_MAX, comm );
+            if ( global_bad )
+                throw std::runtime_error( ray_failure );
+        }
         if ( record )
         {
             auto hp = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(),
@@ -1137,6 +1228,31 @@ PowerAudit EnergyDeposition::trace( const ConservedField& state,
                 }
             }
         }
+#if defined( HELIOSK_MODEL_FEOS ) && defined( KOKKOS_ENABLE_CUDA )
+        if ( local_rays )
+        {
+            // A wave can add a transmitted child in the second half.
+            // Stable compaction preserves parent and child order without
+            // staging either population through a host MPI distributor.
+            continuing.resize( rays.size() );
+            int active = 0;
+            Kokkos::parallel_scan(
+                "laser_continuing_rays", rays.size(),
+                KOKKOS_LAMBDA( int r, int& next, bool final_pass ) {
+                    if ( destinations( r ) >= 0 )
+                    {
+                        if ( final_pass )
+                            continuing.setTuple( next, rays.getTuple( r ) );
+                        ++next;
+                    }
+                },
+                active );
+            continuing.resize( active );
+            std::swap( rays, continuing );
+            complete = active == 0;
+            continue;
+        }
+#endif
         long long alive = 0, global_alive = 0;
         Kokkos::parallel_reduce(
             "laser_active_rays",
@@ -1195,6 +1311,8 @@ PowerAudit EnergyDeposition::trace( const ConservedField& state,
         deposited );
     auto terminal_host =
         Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace(), terminal );
+    if ( local_rays && terminal_host( 2 ) > 0 )
+        throw std::runtime_error( ray_failure );
     Scalar local[8] = { _audit.input,       deposited,
                         terminal_host( 0 ), terminal_host( 1 ),
                         _audit.missed,      terminal_host( 3 ),

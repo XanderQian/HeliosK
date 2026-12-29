@@ -101,13 +101,19 @@ PlasmaField<typename State::FieldMemory> buildPlasmaField(
         p.extent[d] = mesh.blockCells()[d] + 2 * p.ng;
     const int count = p.extent[0] * p.extent[1] * p.extent[2];
     p.values = typename PlasmaField<PlasmaMemory>::PlasmaValues(
-        "laser_plasma", mesh.numLocalBlocks(), count, 3 + 2 * Dim );
-    p.material = typename PlasmaField<PlasmaMemory>::PlasmaValues(
-        "laser_material", mesh.numLocalBlocks(), count, 3 );
-    p.liquid = typename PlasmaField<PlasmaMemory>::PlasmaValues(
-        "laser_liquid", mesh.numLocalBlocks(), count, 1 + Dim );
-    Kokkos::deep_copy( p.values, 0.0 );
-    Kokkos::deep_copy( p.liquid, 0.0 );
+        Kokkos::view_alloc( Kokkos::WithoutInitializing, "laser_plasma" ),
+        mesh.numLocalBlocks(), count, 3 + 2 * Dim );
+    if constexpr ( model::ConservativeLevelSet<Model> )
+    {
+        p.material = typename PlasmaField<PlasmaMemory>::PlasmaValues(
+            "laser_material", mesh.numLocalBlocks(), count, 3 );
+        p.liquid = typename PlasmaField<PlasmaMemory>::PlasmaValues(
+            "laser_liquid", mesh.numLocalBlocks(), count, 1 + Dim );
+    }
+    else
+        // Without a separate liquid surface the ray and material states
+        // coincide, including in all halo cells.
+        p.material = p.values;
     const auto u = state.view();
     const auto v = p.values;
     const auto full = p.material;
@@ -121,6 +127,7 @@ PlasmaField<typename State::FieldMemory> buildPlasmaField(
         KOKKOS_LAMBDA( int q ) {
             // NVCC requires capture before the first if constexpr.
             (void)liquid;
+            (void)full;
             (void)metal_optics;
             const int b = q / count, n = q % count;
             const int i = n % extent[0], j = ( n / extent[0] ) % extent[1];
@@ -178,11 +185,11 @@ PlasmaField<typename State::FieldMemory> buildPlasmaField(
                 s.electron_temperature = Kokkos::fmax(
                     s.electron_temperature, material.temperature_floor );
             }
-            full( b, n, 0 ) = s.electron_density;
-            full( b, n, 1 ) = s.electron_temperature;
-            full( b, n, 2 ) = s.effective_charge;
             if constexpr ( model::ConservativeLevelSet<Model> )
             {
+                full( b, n, 0 ) = s.electron_density;
+                full( b, n, 1 ) = s.electron_temperature;
+                full( b, n, 2 ) = s.effective_charge;
                 liquid( b, n, 0 ) = Kokkos::fmin(
                     1.0,
                     Kokkos::fmax( 0.0, prim[Model::PrimitiveIndex::alpha] ) );

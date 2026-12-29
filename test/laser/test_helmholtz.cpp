@@ -10,6 +10,7 @@
 #include "laser/energy_deposition.hpp"
 #endif
 
+#include <array>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
@@ -148,7 +149,111 @@ TEST_CASE( "Pauli blocking regularizes optical collisions in cold liquid tin",
            Catch::Approx( 2.09856583812e14 ) );
 }
 
+//---------------------------------------------------------------------------//
+TEST_CASE( "Only constant plasma reconstructions use the cell collision rate",
+           "[laser][helmholtz]" )
+{
+    constexpr Scalar wavelength = 1.064e-6;
+    const Scalar omega = 2 * physics::pi * physics::light_speed / wavelength;
+    const Scalar nc = laser::criticalDensity( wavelength );
+    const Scalar ne = 0.1 * nc, te = 1.e5, z = 3.;
+    Scalar v[Dim]{ physics::light_speed }, gn[Dim]{}, gt[Dim]{};
+    const Scalar frequency =
+        laser::opticalCollisionFrequency( ne, te, z, omega, 1. );
+    const auto depth = [&]( const Scalar* center )
+    {
+        return laser::opticalDepth( ne, te, z, nc, omega, v, gn, gt, 1.e-15,
+                                    300., laser::CoulombLog::QuantumLaser, 2.,
+                                    true, 1., center );
+    };
+    const Scalar flat = depth( nullptr );
+    REQUIRE( flat > 0. );
+    CHECK( depth( &frequency ) == Catch::Approx( flat ).epsilon( 1.e-14 ) );
+    for ( bool density_ramp : { true, false } )
+    {
+        gn[0] = density_ramp ? ne / 1.e-6 : 0.;
+        gt[0] = density_ramp ? 0. : te / 1.e-6;
+        const Scalar resolved = depth( nullptr );
+        CHECK( std::abs( resolved - flat ) > 1.e-3 * flat );
+        CHECK( depth( &frequency ) ==
+               Catch::Approx( resolved ).epsilon( 1.e-14 ) );
+    }
+}
+
 #if defined( HELIOSK_MODEL_FEOS ) && HELIOSK_DIM == 2
+//---------------------------------------------------------------------------//
+TEST_CASE( "Clipped tin illumination preserves sample IDs across ray batches",
+           "[laser][helmholtz][feos]" )
+{
+    using C = ModelType::ConservedIndex;
+    const auto eos =
+        EOSType::load( HELIOSK_SOURCE_DIR "/data/feos/sn_pte.bin" );
+    constexpr Scalar h = 1.e-6, rho = 1.e-5;
+    FlowMesh mesh( MPI_COMM_SELF, { 0, -2 * h }, { 8 * h, 2 * h }, { 8, 4 },
+                   { false, false }, 1, 0, { 4, 2 },
+                   FlowMesh::defaultRefineDim(),
+                   Cabana::Grid::AdaptiveBlockOrder::Hilbert );
+    // Lexicographic ray addresses must map back to the correct Hilbert
+    // block even when both coordinate directions contain multiple blocks.
+    const auto geometry = laser::makeLeafGeometry<Kokkos::HostSpace>( mesh );
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+    {
+        const auto corner = mesh.globalGrid()->blockLowCorner(
+            mesh.globalGrid()->localLeaf( b ) );
+        const Scalar x[Dim]{ corner[0] + 2 * h, corner[1] + h };
+        const int leaf = geometry.locate( x );
+        REQUIRE( leaf >= 0 );
+        CHECK( geometry.address( leaf, Dim + 2 ) == b );
+    }
+    ConservedField state( "corona", mesh.localGrid() );
+    auto u = Kokkos::create_mirror_view( state.view() );
+    Kokkos::deep_copy( u, 0. );
+    const Scalar energy = rho * EOSType::specificEnergy( rho, 2000., eos );
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+        for ( int i = 0; i < u.extent_int( 1 ); ++i )
+            for ( int j = 0; j < u.extent_int( 2 ); ++j )
+            {
+                u( b, i, j, C::rho ) = rho;
+                u( b, i, j, C::E ) = energy;
+            }
+    Kokkos::deep_copy( state.view(), u );
+    laser::LaserConfig config;
+    config.enabled = config.hybrid_helmholtz = true;
+    config.max_steps_per_launch = 2;
+    config.write_ray_paths_every = 1;
+    auto& pulse = config.pulses.emplace_back();
+    pulse.type = "flat_top";
+    pulse.peak_power = 33;
+    pulse.end = 1;
+    auto& beam = config.beams.emplace_back();
+    beam.num_rays = 33;
+    beam.lens_position = { -h, 0 };
+    beam.target_position = { 8 * h, 0 };
+    beam.lens_semi_axes = beam.target_semi_axes = { 4 * h };
+
+    // The central 17 samples cross both blocks. The other 16 miss the
+    // mesh but must still contribute to the incident aperture weight.
+    laser::EnergyDeposition light( config );
+    const auto audit = light.trace( state, mesh, eos, 0., 1.e-12 );
+    CHECK( audit.input == Catch::Approx( 33. ) );
+    CHECK( audit.missed == Catch::Approx( 16. ) );
+    CHECK( audit.escaped + audit.deposited == Catch::Approx( 17. ) );
+    std::array<bool, 33> exited{};
+    for ( const auto& point : light.sampledPaths() )
+    {
+        REQUIRE( point.id >= 8 );
+        REQUIRE( point.id <= 24 );
+        if ( point.position[0] >= 8 * h )
+            exited[point.id] = true;
+    }
+    for ( int r = 8; r <= 24; ++r )
+        CHECK( exited[r] );
+    const auto dark = light.trace( state, mesh, eos, 2., 1.e-12 );
+    CHECK( dark.input == 0 );
+    CHECK( dark.deposited == 0 );
+    CHECK( light.sampledPaths().empty() );
+}
+
 //---------------------------------------------------------------------------//
 TEST_CASE( "A radial wave traverses both halves of a tin core and returns "
            "through the corona",
@@ -413,6 +518,30 @@ TEST_CASE( "Reflected and transmitted rays reheat a uniform FEOS corona",
                                   ( 1 - attenuation ) )
                        .epsilon( 1.e-6 ) );
             CHECK( audit.relative_error < 1.e-12 );
+            if ( dx < 1.e-8 && kds == 1. )
+            {
+                // Incoherent colours see different collision frequencies
+                // both in the corona and in the partially transmitting film.
+                auto colours = config;
+                colours.beams.front().wavelength *= 0.5;
+                colours.beams.front().id = 1;
+                const auto second = laser::EnergyDeposition( colours ).trace(
+                    state, mesh, eos, 0, 1.e-12 );
+                colours.beams.push_back( beam );
+                const auto both = laser::EnergyDeposition( colours ).trace(
+                    state, mesh, eos, 0, 1.e-12 );
+                CHECK( both.relative_error < 1.e-12 );
+                CHECK( both.deposited ==
+                       Catch::Approx( audit.deposited + second.deposited )
+                           .epsilon( 1.e-12 ) );
+                CHECK(
+                    both.wave_absorbed ==
+                    Catch::Approx( audit.wave_absorbed + second.wave_absorbed )
+                        .epsilon( 1.e-12 ) );
+                CHECK( both.escaped ==
+                       Catch::Approx( audit.escaped + second.escaped )
+                           .epsilon( 1.e-12 ) );
+            }
         }
 }
 #endif
