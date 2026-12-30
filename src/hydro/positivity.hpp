@@ -47,6 +47,36 @@ stateError( const Scalar* u, const typename M::Params& params ) noexcept
     for ( int c = 0; c < M::ncons(); ++c )
         if ( !Kokkos::isfinite( u[c] ) )
             return StateError::Nonfinite;
+    if constexpr ( model::MaterialCutCell<M> )
+    {
+        const Scalar alpha = u[M::ConservedIndex::alpha];
+        if ( alpha < 0 || alpha > 1 )
+            return StateError::Composition;
+        for ( int phase = 0; phase < 2; ++phase )
+        {
+            const auto& material = params.phase( phase );
+            const auto a = M::fraction( alpha, phase );
+            const auto* q = u + phase * M::phase_components;
+            Scalar physical[M::phase_components];
+            if ( a == 0 )
+            {
+                for ( int c = 0; c < M::phase_components; ++c )
+                    if ( q[c] != 0 )
+                        return StateError::Phase;
+                continue;
+            }
+            for ( int c = 0; c < M::phase_components; ++c )
+                physical[c] = q[c] / a;
+            const auto error = material.law == M::EOSType::Law::Feos
+                                   ? stateError<typename M::TabulatedPhase>(
+                                         physical, material.table )
+                                   : stateError<typename M::AnalyticPhase>(
+                                         physical, material );
+            if ( error != StateError::None )
+                return error;
+        }
+        return StateError::None;
+    }
     if ( u[M::ConservedIndex::rho] <= density_min )
         return StateError::Density;
     if constexpr ( model::SharpInterface<M> )
@@ -80,7 +110,7 @@ stateError( const Scalar* u, const typename M::Params& params ) noexcept
                                               pressure_min ) )
             return StateError::Pressure;
     }
-    else if constexpr ( model::SharpInterface<M> )
+    else if constexpr ( model::SharpInterface<M> && !model::MaterialCutCell<M> )
     {
         using P = typename M::PrimitiveIndex;
         if ( !M::EOSType::admissiblePressures(
@@ -205,6 +235,22 @@ KOKKOS_INLINE_FUNCTION Scalar limitFaceState( const Scalar* center,
     }
     else
     {
+        if constexpr ( model::eos::Tabulated<typename M::EOSType> )
+        {
+            // Reject off-table traces before the EOS interpolator can
+            // silently use its nearest endpoint. Preserve exact cell traces.
+            using E = typename M::EOSType;
+            const Scalar rho = face[P::rho], p = face[P::p];
+            if ( rho == center[P::rho] && p == center[P::p] && theta == 1 )
+                return theta;
+            if ( !( theta == 1 && rho >= params.density()[0] &&
+                    rho <= params.density()[params.nr - 1] &&
+                    p >= E::pressureAtTemperature(
+                             rho, E::minimumTemperature( params ), params ) &&
+                    p <= E::pressureAtTemperature(
+                             rho, E::maximumTemperature( params ), params ) ) )
+                theta = 0;
+        }
         if ( theta == 1 && face[P::rho] > density_min &&
              face[P::p] + pressure_offset > min_p &&
              Kokkos::isfinite( face[P::p] + pressure_offset ) )

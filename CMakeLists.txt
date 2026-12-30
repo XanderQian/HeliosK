@@ -13,7 +13,7 @@ if(NOT HELIOSK_DIM STREQUAL "2" AND NOT HELIOSK_DIM STREQUAL "3")
 endif()
 
 # Each executable has exactly one field layout and time integration scheme.
-set(heliosk_models euler feos navier_stokes two_phase sharp_interface ins_vof)
+set(heliosk_models euler feos navier_stokes two_phase sharp_interface sharp_cut_cell ins_vof)
 set(HELIOSK_MODEL "euler" CACHE STRING "Physical model compiled into heliosk")
 set_property(CACHE HELIOSK_MODEL PROPERTY STRINGS ${heliosk_models})
 if(NOT HELIOSK_MODEL IN_LIST heliosk_models)
@@ -51,11 +51,11 @@ if(HELIOSK_MODEL STREQUAL "two_phase")
       "Unknown HELIOSK_TWO_PHASE_RECONSTRUCTION '${HELIOSK_TWO_PHASE_RECONSTRUCTION}'. "
       "Choose from ${heliosk_scalar_reconstructions}")
   endif()
-elseif(HELIOSK_MODEL STREQUAL "sharp_interface")
+elseif(HELIOSK_MODEL MATCHES "^(sharp_interface|sharp_cut_cell)$")
   set(heliosk_sharp_reconstructions MusclMC ${heliosk_scalar_reconstructions}
     CharacteristicWeno5Z HybridCentralWeno)
   set(HELIOSK_SHARP_RECONSTRUCTION MusclMC CACHE STRING
-    "Cell-to-face reconstruction for the liquid and gas in sharp_interface")
+    "Cell-to-face reconstruction for both sharp-interface materials")
   set_property(CACHE HELIOSK_SHARP_RECONSTRUCTION PROPERTY STRINGS
     ${heliosk_sharp_reconstructions})
   if(NOT HELIOSK_SHARP_RECONSTRUCTION IN_LIST heliosk_sharp_reconstructions)
@@ -175,8 +175,14 @@ elseif(HELIOSK_MODEL STREQUAL "navier_stokes")
 elseif(HELIOSK_MODEL STREQUAL "two_phase")
   target_compile_definitions(heliosk_core PUBLIC HELIOSK_MODEL_TWO_PHASE=1
     HELIOSK_TWO_PHASE_RECONSTRUCTION=${HELIOSK_TWO_PHASE_RECONSTRUCTION})
-elseif(HELIOSK_MODEL STREQUAL "sharp_interface")
-  target_compile_definitions(heliosk_core PUBLIC HELIOSK_MODEL_SHARP_INTERFACE=1
+elseif(HELIOSK_MODEL MATCHES "^(sharp_interface|sharp_cut_cell)$")
+  if(HELIOSK_MODEL STREQUAL "sharp_cut_cell")
+    target_sources(heliosk_core PRIVATE src/model/eos/feos.cpp src/multiphase/sharp_cut_cell.cpp)
+    target_compile_definitions(heliosk_core PUBLIC HELIOSK_MODEL_SHARP_CUT_CELL=1)
+  else()
+    target_compile_definitions(heliosk_core PUBLIC HELIOSK_MODEL_SHARP_INTERFACE=1)
+  endif()
+  target_compile_definitions(heliosk_core PUBLIC
     HELIOSK_SHARP_RECONSTRUCTION=${HELIOSK_SHARP_RECONSTRUCTION}
     CABANA_GRID_ADAPTIVE_MAX_COMPONENTS=16)
 endif()
@@ -199,6 +205,8 @@ set(heliosk_multiphase_sources
   test/laser/test_laser_source.cpp)
 set(heliosk_sharp_sources test/multiphase/test_ghost_fluid.cpp
   test/multiphase/test_sharp_reconstruction.cpp test/io/test_silo_time.cpp)
+set(heliosk_cut_sources test/multiphase/test_sharp_cut_cell.cpp
+  test/multiphase/test_cut_cell_reconstruction.cpp)
 set(heliosk_feos_sources test/model/eos/test_feos.cpp test/radiation/test_transport.cpp
   test/solver/test_tin_ablation.cpp test/linear_solver/test_multigrid.cpp)
 file(GLOB heliosk_vof_sources RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -213,17 +221,20 @@ elseif(HELIOSK_MODEL STREQUAL "two_phase")
   set(heliosk_test_sources ${heliosk_multiphase_sources})
 elseif(HELIOSK_MODEL STREQUAL "sharp_interface")
   set(heliosk_test_sources ${heliosk_sharp_sources})
+elseif(HELIOSK_MODEL STREQUAL "sharp_cut_cell")
+  set(heliosk_test_sources ${heliosk_cut_sources} test/ibm/test_marching_tetrahedra.cpp
+    test/model/eos/test_stiffened_gas.cpp test/io/test_compressible_checkpoint.cpp)
 elseif(HELIOSK_MODEL STREQUAL "feos")
   set(heliosk_test_sources ${heliosk_feos_sources} test/laser/test_helmholtz.cpp)
 else()
   file(GLOB_RECURSE heliosk_test_sources RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
     CONFIGURE_DEPENDS "test/*.cpp")
-  list(REMOVE_ITEM heliosk_test_sources ${heliosk_vof_sources} ${heliosk_sharp_sources}
+  list(REMOVE_ITEM heliosk_test_sources ${heliosk_vof_sources} ${heliosk_sharp_sources} ${heliosk_cut_sources}
     ${heliosk_feos_sources} test/solver/test_parallel_execution.cpp)
 endif()
 list(APPEND heliosk_test_sources test/math/test_vector.cpp test/math/test_slope_limiter.cpp
   test/io/test_plot_frame.cpp test/io/test_plot_series.cpp test/io/test_hdf5_writer.cpp)
-if(NOT HELIOSK_MODEL MATCHES "^(ins_vof|feos)$")
+if(NOT HELIOSK_MODEL MATCHES "^(ins_vof|feos|sharp_cut_cell)$")
   list(APPEND heliosk_test_sources test/model/eos/test_stiffened_gas.cpp
     test/solver/test_ssprk3_graph.cpp
     test/io/test_compressible_checkpoint.cpp
@@ -233,6 +244,17 @@ list(REMOVE_DUPLICATES heliosk_test_sources)
 add_executable(heliosk_tests test/solver/test_parallel_execution.cpp ${heliosk_test_sources})
 target_link_libraries(heliosk_tests PRIVATE heliosk_core Catch2::Catch2WithMain)
 include(Catch)
+if(HELIOSK_MODEL STREQUAL "sharp_cut_cell")
+  target_compile_definitions(heliosk_tests PRIVATE HELIOSK_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+  catch_discover_tests(heliosk_tests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  if(MPIEXEC_EXECUTABLE AND NOT Kokkos_ENABLE_CUDA)
+    add_test(NAME sharp_cut_cell_mpi COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
+      $<TARGET_FILE:heliosk_tests> "[sharp_cut_cell],[checkpoint]" --order decl)
+    set_tests_properties(sharp_cut_cell_mpi PROPERTIES PROCESSORS 2
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" ENVIRONMENT "OMP_NUM_THREADS=1;OMP_PROC_BIND=false")
+  endif()
+  return()
+endif()
 if(HELIOSK_MODEL STREQUAL "feos")
   target_compile_definitions(heliosk_tests PRIVATE HELIOSK_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
   catch_discover_tests(heliosk_tests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")

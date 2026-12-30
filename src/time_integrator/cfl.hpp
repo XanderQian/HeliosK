@@ -50,6 +50,29 @@ struct HyperbolicCFL
     inverseDt( const Scalar* P, const Kokkos::Array<Scalar, NSD>& inv_dx,
                const Params& params, Scalar cfl = 1.0 ) noexcept
     {
+        if constexpr ( model::MaterialCutCell<M> )
+        {
+            // Each physical fluid can have its own acoustic time scale.
+            // A tiny volume is stabilized by redistribution, never by a
+            // proportionally tiny time step.
+            Scalar peak = 0;
+            for ( int phase = 0; phase < 2; ++phase )
+            {
+                if ( M::fraction( P[M::PrimitiveIndex::alpha], phase ) <= 0 )
+                    continue;
+                const Scalar* w =
+                    P + M::PrimitiveIndex::liquid + phase * M::phase_components;
+                const Scalar sound = Kokkos::sqrt(
+                    params.phase( phase ).soundSpeedSquared( w ) );
+                Scalar rate = 0;
+                for ( std::size_t d = 0; d < NSD; ++d )
+                    rate += ( Kokkos::abs( w[1 + d] ) + sound ) * inv_dx[d];
+                if ( !Kokkos::isfinite( rate ) )
+                    return Kokkos::infinity_v<Scalar>;
+                peak = Kokkos::max( peak, rate );
+            }
+            return peak;
+        }
         Scalar c = S::evaluate( P, params );
         if constexpr ( requires { M::frozenSoundSpeedSquared( P, params ); } )
             c = Kokkos::fmax(
@@ -65,7 +88,7 @@ struct HyperbolicCFL
                                                 inv_dx[d] * inv_dx[d] );
         }
         if constexpr ( model::ConservativeLevelSet<M> ||
-                       model::SharpInterface<M> )
+                       (model::SharpInterface<M> && !model::MaterialCutCell<M>))
         {
             if ( params.surface_tension > 0.0 )
             {

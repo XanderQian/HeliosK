@@ -63,6 +63,11 @@ struct Feos
 
     //! Read and validate the table before entering any device kernel.
     static Params load( const std::string& path );
+    //! The serialized thermodynamic data exclude the derived edge states.
+    static constexpr std::size_t tableEntries( std::size_t nr, std::size_t nt )
+    {
+        return 3 + nr + 3 * nt + nr * nt * Count;
+    }
     KOKKOS_INLINE_FUNCTION static bool valid( const Params& p )
     {
         return p.host && p.device && p.nr >= 2 && p.nt >= 2;

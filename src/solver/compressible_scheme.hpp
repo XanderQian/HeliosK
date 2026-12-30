@@ -41,7 +41,8 @@ namespace heliosk
 //! Acoustic closure, wave-speed estimate, and Riemann solver.
 using SoundSpeedType = hydro::Adiabatic<ModelType>;
 #if defined( HELIOSK_MODEL_FEOS ) || defined( HELIOSK_MODEL_TWO_PHASE ) ||     \
-    defined( HELIOSK_MODEL_SHARP_INTERFACE )
+    defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
+    defined( HELIOSK_MODEL_SHARP_CUT_CELL )
 using WaveSpeedType = riemann::RoeAverage<ModelType, SoundSpeedType>;
 using RiemannType = riemann::HLLC<ModelType, WaveSpeedType>;
 #elif defined( HELIOSK_GAS_FLUX )
@@ -55,7 +56,8 @@ using RiemannType =
 #if defined( HELIOSK_MODEL_TWO_PHASE ) &&                                      \
     defined( HELIOSK_TWO_PHASE_RECONSTRUCTION )
 using ReconstructorType = hydro::HELIOSK_TWO_PHASE_RECONSTRUCTION;
-#elif defined( HELIOSK_MODEL_SHARP_INTERFACE )
+#elif defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                              \
+    defined( HELIOSK_MODEL_SHARP_CUT_CELL )
 using ReconstructorType = hydro::HELIOSK_SHARP_RECONSTRUCTION;
 #elif defined( HELIOSK_MODEL_TWO_PHASE ) || defined( HELIOSK_MODEL_FEOS )
 //! Keep the tabulated cell thermodynamics together on each side of a face.
@@ -69,6 +71,10 @@ using ReconstructorType = hydro::Weno7JS;
 //! Curvature at both cells adjacent to a face requires two ghost layers.
 inline constexpr int two_phase_halo_width =
     std::max( 2, ReconstructorType::requiredNumGhost() );
+#elif defined( HELIOSK_MODEL_SHARP_CUT_CELL )
+//! Two ghost layers for ENO and one extra donor for a swept face.
+inline constexpr int sharp_halo_width =
+    std::max( 3, ReconstructorType::requiredNumGhost() + 1 );
 #elif defined( HELIOSK_MODEL_SHARP_INTERFACE )
 //! The outermost ghost state on a face stencil needs its own donor stencil.
 inline constexpr int sharp_halo_width =

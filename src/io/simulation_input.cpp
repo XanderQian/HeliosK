@@ -100,7 +100,8 @@ void readBoundaryFace( const YAML::Node& bc, SimulationInput& cfg, int d,
             " requires an ideal gas or prescribed thermodynamic state. "
             "FEOS supports zero_gradient, symmetry, wall and periodic faces" );
 #elif defined( HELIOSK_MODEL_TWO_PHASE ) ||                                    \
-    defined( HELIOSK_MODEL_SHARP_INTERFACE )
+    defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
+    defined( HELIOSK_MODEL_SHARP_CUT_CELL )
     if ( total || outlet || type == Condition::CharacteristicFarfield ||
          type == Condition::SupersonicInlet || type == Condition::MovingWall ||
          table || sponge )
@@ -168,7 +169,7 @@ void readBoundaryFace( const YAML::Node& bc, SimulationInput& cfg, int d,
         {
             const auto state =
                 boundaryState( values, cfg.eos_params, key + "_prim" );
-#ifndef HELIOSK_MODEL_FEOS
+#if !defined( HELIOSK_MODEL_FEOS ) && !defined( HELIOSK_MODEL_SHARP_CUT_CELL )
             if ( type == Condition::SupersonicInlet )
             {
                 const Scalar inward = ( side == 0 ? 1 : -1 ) * values[P::u + d];
@@ -210,7 +211,7 @@ void readBoundaryFace( const YAML::Node& bc, SimulationInput& cfg, int d,
             for ( std::size_t k = 0; k < count; ++k )
                 values[k] = entry[k + 1] = row[k + 1].as<Scalar>();
             validate( values );
-#ifndef HELIOSK_MODEL_FEOS
+#if !defined( HELIOSK_MODEL_FEOS ) && !defined( HELIOSK_MODEL_SHARP_CUT_CELL )
             // Supersonic samples need not give a supersonic interpolation.
             // Check the interior minimum of rho*u_n^2 - gamma*p. Its
             // derivative in the interpolation fraction is a*s^2 + b*s + c.
@@ -357,7 +358,7 @@ SimulationInput parseNode( const YAML::Node& root )
                                   "nonperiodic axis at r=0" );
 
     // 3. EOS thermodynamic parameters.
-#ifndef HELIOSK_MODEL_FEOS
+#if !defined( HELIOSK_MODEL_FEOS ) && !defined( HELIOSK_MODEL_SHARP_CUT_CELL )
     if ( root["radiation"] || ( root["eos"] && root["eos"]["table"] ) )
         throw std::runtime_error(
             "tabulated radiation hydrodynamics requires HELIOSK_MODEL=feos" );
@@ -375,7 +376,8 @@ SimulationInput parseNode( const YAML::Node& root )
     cfg.eos_params = EOSType::load( cfg.eos_table );
     cfg.radiation = radiation::parseInput( root );
 #elif defined( HELIOSK_MODEL_TWO_PHASE ) ||                                    \
-    defined( HELIOSK_MODEL_SHARP_INTERFACE )
+    defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
+    defined( HELIOSK_MODEL_SHARP_CUT_CELL )
     if ( initial_conditions::normalizeCaseName( cfg.case_name ) !=
          "two_phase_droplet" )
         throw std::runtime_error(
@@ -383,12 +385,17 @@ SimulationInput parseNode( const YAML::Node& root )
     const auto phases = root["multiphase"];
     if ( !phases || !phases.IsMap() )
         throw std::runtime_error( "two_phase requires a multiphase mapping" );
-#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+#if defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
+    defined( HELIOSK_MODEL_SHARP_CUT_CELL )
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+    const std::string expected_method = "sharp_cut_cell";
+#else
     const std::string expected_method = "sharp_interface_level_set";
+#endif
     if ( !phases["method"] ||
          phases["method"].as<std::string>() != expected_method )
-        throw std::runtime_error( "sharp_interface requires multiphase.method: "
-                                  "sharp_interface_level_set" );
+        throw std::runtime_error( "required multiphase.method: " +
+                                  expected_method );
     for ( const auto key : { "interface_width", "compression_speed",
                              "compressible_volume_fraction" } )
         if ( phases[key] )
@@ -414,6 +421,16 @@ SimulationInput parseNode( const YAML::Node& root )
     if ( phases["phase_change"] && phases["phase_change"].as<bool>() )
         throw std::runtime_error(
             "multiphase phase change is not implemented" );
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+    if ( cfg.eos_params.reinitialization_interval != 1 ||
+         cfg.eos_params.reinitialization_steps < 1 )
+        throw std::runtime_error( "sharp_cut_cell requires signed-distance "
+                                  "reinitialization on every step" );
+    if ( cfg.axisymmetric || phases["surface_tension"].as<Scalar>( 0 ) != 0 ||
+         phases["capillary_cfl"] )
+        throw std::runtime_error(
+            "sharp_cut_cell requires Cartesian cells without surface tension" );
+#else
     if ( phases["surface_tension"] )
         cfg.eos_params.surface_tension = phases["surface_tension"].as<Scalar>();
     if ( phases["capillary_cfl"] )
@@ -422,12 +439,37 @@ SimulationInput parseNode( const YAML::Node& root )
         if ( cfg.eos_params.surface_tension != 0.0 )
             throw std::runtime_error(
                 "nonzero surface tension currently requires HELIOSK_DIM=2" );
+#endif
     if ( root["eos"] )
         throw std::runtime_error(
             "two_phase uses multiphase.liquid/gas instead of eos" );
     const auto read_material =
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+        []( const YAML::Node& node, EOSType::Material& material )
+    {
+        if ( !node || !node.IsMap() )
+            throw std::runtime_error(
+                "sharp_cut_cell requires liquid and gas materials" );
+        const auto law = node["eos"].as<std::string>( "stiffened_gas" );
+        if ( law == "feos" )
+        {
+            if ( !node["table"] || node["gamma"] || node["pressure_offset"] )
+                throw std::runtime_error(
+                    "feos requires a table without gamma or pressure_offset" );
+            material.law = EOSType::Law::Feos;
+            material.table =
+                model::eos::Feos::load( node["table"].as<std::string>() );
+            return;
+        }
+        if ( node["table"] || ( law != "ideal_gas" && law != "stiffened_gas" ) )
+            throw std::runtime_error(
+                "choose ideal_gas, stiffened_gas or feos for each material" );
+        material.law = law == "ideal_gas" ? EOSType::Law::IdealGas
+                                          : EOSType::Law::StiffenedGas;
+#else
         []( const YAML::Node& node, model::StiffenedMaterial& material )
     {
+#endif
         if ( !node || !node.IsMap() || !node["gamma"] )
             throw std::runtime_error(
                 "each multiphase material requires gamma" );
@@ -498,12 +540,44 @@ SimulationInput parseNode( const YAML::Node& root )
     cfg.two_phase.liquid_density = drop["liquid_density"].as<Scalar>();
     cfg.two_phase.gas_density = drop["gas_density"].as<Scalar>();
     cfg.two_phase.pressure = drop["pressure"].as<Scalar>();
+#if defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
+    defined( HELIOSK_MODEL_SHARP_CUT_CELL )
+    if ( const auto shock = root["incident_shock"] )
+    {
+        if ( !shock.IsMap() || !shock["mach"] || !shock["x"] )
+            throw std::runtime_error( "incident_shock requires mach and x" );
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+        if ( cfg.eos_params.gas.law == EOSType::Law::Feos )
+            throw std::runtime_error(
+                "incident_shock requires an ideal or stiffened gas" );
+#endif
+        cfg.two_phase.shock_mach = shock["mach"].as<Scalar>();
+        cfg.two_phase.shock_position = shock["x"].as<Scalar>();
+        if ( !( std::isfinite( cfg.two_phase.shock_mach ) &&
+                cfg.two_phase.shock_mach > 1 &&
+                cfg.two_phase.shock_position > cfg.low_corner[0] &&
+                cfg.two_phase.shock_position <
+                    cfg.two_phase.center[0] - cfg.two_phase.radius ) )
+            throw std::runtime_error( "incident_shock requires Mach > 1 and a "
+                                      "front between x_lo and the drop" );
+    }
+#endif
     for ( Scalar value : { cfg.two_phase.radius, cfg.two_phase.liquid_density,
                            cfg.two_phase.gas_density } )
         if ( !std::isfinite( value ) || value <= 0.0 )
             throw std::runtime_error(
                 "multiphase droplet scalars must be finite and positive" );
-#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+    if ( !EOSType::valid( cfg.eos_params ) ||
+         !cfg.eos_params.liquid.supports( cfg.two_phase.liquid_density,
+                                          cfg.two_phase.pressure,
+                                          hydro::pressure_min ) ||
+         !cfg.eos_params.gas.supports( cfg.two_phase.gas_density,
+                                       cfg.two_phase.pressure,
+                                       hydro::pressure_min ) )
+        throw std::runtime_error(
+            "sharp_cut_cell initial state outside the material EOS" );
+#elif defined( HELIOSK_MODEL_SHARP_INTERFACE )
     const Scalar jump = ( cfg.axisymmetric ? 2 : 1 ) *
                         cfg.eos_params.surface_tension / cfg.two_phase.radius;
     if ( !EOSType::admissiblePressures( cfg.two_phase.pressure + jump,
@@ -512,13 +586,12 @@ SimulationInput parseNode( const YAML::Node& root )
         throw std::runtime_error(
             "sharp_interface requires positive p + p_inf in each phase" );
 #else
-    if ( !std::isfinite( cfg.two_phase.pressure ) ||
-         cfg.two_phase.pressure <= 0 )
-        throw std::runtime_error(
-            "multiphase droplet scalars must be finite and positive" );
-    if ( cfg.eos_params.interface_width >= cfg.two_phase.radius )
-        throw std::runtime_error(
-            "multiphase.interface_width must be smaller than droplet radius" );
+if ( !std::isfinite( cfg.two_phase.pressure ) || cfg.two_phase.pressure <= 0 )
+    throw std::runtime_error(
+        "multiphase droplet scalars must be finite and positive" );
+if ( cfg.eos_params.interface_width >= cfg.two_phase.radius )
+    throw std::runtime_error(
+        "multiphase.interface_width must be smaller than droplet radius" );
 #endif
     for ( std::size_t d = 0; d < Dim; ++d )
         if ( !std::isfinite( cfg.two_phase.center[d] ) ||
@@ -548,7 +621,8 @@ SimulationInput parseNode( const YAML::Node& root )
     if ( !EOSType::valid( cfg.eos_params ) )
         throw std::runtime_error(
 #if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
-    defined( HELIOSK_MODEL_SHARP_INTERFACE )
+    defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
+    defined( HELIOSK_MODEL_SHARP_CUT_CELL )
             "Invalid multiphase material, interface or capillary parameters" );
 #else
             "Invalid EOS parameters in YAML section eos" );
@@ -695,7 +769,8 @@ SimulationInput parseNode( const YAML::Node& root )
     }
 
 #if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
-    defined( HELIOSK_MODEL_SHARP_INTERFACE )
+    defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
+    defined( HELIOSK_MODEL_SHARP_CUT_CELL )
     if ( cfg.axisymmetric &&
          ( cfg.two_phase.center[1] != 0 || cfg.two_phase.velocity[1] != 0 ) )
         throw std::runtime_error( "axisymmetric spherical drops require "
@@ -918,7 +993,8 @@ SimulationInput parseNode( const YAML::Node& root )
         }
 #ifdef HELIOSK_MODEL_TWO_PHASE
         constexpr int halo = two_phase_halo_width;
-#elif defined( HELIOSK_MODEL_SHARP_INTERFACE )
+#elif defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                              \
+    defined( HELIOSK_MODEL_SHARP_CUT_CELL )
         constexpr int halo = sharp_halo_width;
 #else
             constexpr int halo = ReconstructorType::requiredNumGhost();
@@ -1117,6 +1193,8 @@ SimulationInput parseNode( const YAML::Node& root )
              t > EOSType::maximumTemperature( cfg.eos_params ) )
             throw std::runtime_error(
                 "initial temperature outside FEOS table" );
+#elif defined( HELIOSK_MODEL_SHARP_CUT_CELL )
+    cfg.laser = laser::parseLaserInput( root, 0 );
 #else
     cfg.laser = laser::parseLaserInput( root, cfg.eos_params.gamma );
 #endif
@@ -1126,10 +1204,18 @@ SimulationInput parseNode( const YAML::Node& root )
                  !beam.azimuthal_modes.empty() )
                 throw std::runtime_error( "axisymmetric beams must be coaxial "
                                           "with no azimuthal modes" );
-#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+#if defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
+    defined( HELIOSK_MODEL_SHARP_CUT_CELL )
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+    if ( cfg.ibm.enable || cfg.ibm.hasGeometry() || cfg.laser.enabled ||
+         cfg.boundaries.spongeRate() > 0 )
+        throw std::runtime_error( "sharp_cut_cell does not support laser, "
+                                  "solid IBM or sponge layers" );
+#else
     if ( cfg.ibm.hasGeometry() || cfg.laser.enabled )
         throw std::runtime_error( "sharp_interface currently supports "
                                   "2D inviscid flow without laser or IBM" );
+#endif
     for ( auto type : cfg.boundaries.types )
         if ( type != boundary::Condition::Symmetry &&
              type != boundary::Condition::ZeroGradient &&
@@ -1180,7 +1266,7 @@ SimulationInput parseNode( const YAML::Node& root )
         if ( !cfg.laser.enabled || !cfg.laser.droplet.enabled )
             throw std::runtime_error(
                 "laser_droplet requires droplet parameters and enabled laser" );
-#ifndef HELIOSK_MODEL_FEOS
+#if !defined( HELIOSK_MODEL_FEOS ) && !defined( HELIOSK_MODEL_SHARP_CUT_CELL )
         if ( cfg.laser.plasma.ionization_Z <= 0 )
             throw std::runtime_error(
                 "laser_droplet requires positive ionization_Z" );

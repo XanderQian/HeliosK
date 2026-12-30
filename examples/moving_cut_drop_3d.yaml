@@ -1,0 +1,41 @@
+# Translating material contact in a periodic box, in nondimensional units.
+case: two_phase_droplet
+mesh:
+  low: [0, 0, 0]
+  high: [6, 1, 1]
+  ncells: [96, 16, 16]
+  periodic: [true, true, true]
+boundary:
+  lo: [periodic, periodic, periodic]
+  hi: [periodic, periodic, periodic]
+amr:
+  enable: true
+  max_level: 1
+  block_cells: [16, 16, 16]
+  order: hilbert
+  regrid_interval: 4
+  safety_zone: 0
+  cuda_graph: true
+multiphase:
+  method: sharp_cut_cell
+  reinitialization_interval: 1
+  reinitialization_steps: 4
+  reinitialization_cfl: 0.3
+  liquid: {eos: stiffened_gas, gamma: 2.0, pressure_offset: 6.0}
+  gas: {eos: ideal_gas, gamma: 1.4}
+  droplet:
+    center: [3, 0.5, 0.5]
+    radius: 0.25
+    liquid_density: 5
+    gas_density: 1
+    pressure: 1
+    velocity: [0.45, 0.1, -0.05]
+time:
+  cfl: 0.25
+  max_time: 0.08
+  max_steps: 200
+output:
+  dir: output/moving_cut_drop_3d
+  prefix: drop
+  plot_interval: 0
+  plot_time_interval: 0.02

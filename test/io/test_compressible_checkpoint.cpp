@@ -67,7 +67,8 @@ TEST_CASE( "AMR restart preserves a complete step across MPI repartitioning",
     const auto dir = "flow_checkpoint_" + std::to_string( stamp );
     io::SimulationInput cfg;
     cfg.boundaries.types.fill( boundary::Condition::ZeroGradient );
-#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+#if defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
+    defined( HELIOSK_MODEL_SHARP_CUT_CELL )
     constexpr int halo = sharp_halo_width;
 #else
     constexpr int halo = ReconstructorType::requiredNumGhost();
@@ -84,12 +85,15 @@ TEST_CASE( "AMR restart preserves a complete step across MPI repartitioning",
     cfg.max_time = 1;
     cfg.max_steps = 4;
 #if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
-    defined( HELIOSK_MODEL_SHARP_INTERFACE )
+    defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
+    defined( HELIOSK_MODEL_SHARP_CUT_CELL )
     cfg.case_name = "two_phase_droplet";
     cfg.two_phase.center.fill( 0.5 );
     cfg.two_phase.velocity[0] = 0.1;
-#ifdef HELIOSK_MODEL_SHARP_INTERFACE
-    cfg.eos_params.reinitialization_interval = 2;
+#if defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
+    defined( HELIOSK_MODEL_SHARP_CUT_CELL )
+    cfg.eos_params.reinitialization_interval =
+        model::MaterialCutCell<ModelType> ? 1 : 2;
     cfg.eos_params.reinitialization_steps = 1;
 #else
     cfg.eos_params.interface_width = 0.04;
@@ -147,7 +151,11 @@ TEST_CASE( "AMR restart preserves a complete step across MPI repartitioning",
     complete.run();
     CHECK_FALSE( std::filesystem::exists( dir + "/previous00003.silo" ) );
     changed = cfg;
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+    changed.eos_params.gas.gamma += 0.1;
+#else
     changed.eos_params.gamma += 0.1;
+#endif
     REQUIRE_THROWS_AS( CompressibleFlow( MPI_COMM_WORLD, changed ),
                        std::invalid_argument );
     changed = cfg;
@@ -255,7 +263,8 @@ TEST_CASE( "Retention follows the resumed head and preserves unrelated files",
 }
 
 #if HELIOSK_DIM == 2 && !defined( HELIOSK_MODEL_TWO_PHASE ) &&                 \
-    !defined( HELIOSK_MODEL_SHARP_INTERFACE )
+    !defined( HELIOSK_MODEL_SHARP_INTERFACE ) &&                               \
+    !defined( HELIOSK_MODEL_SHARP_CUT_CELL )
 TEST_CASE( "Annular AMR continues a time-dependent inlet across two restarts",
            "[io][checkpoint][axisymmetric][boundary]" )
 {

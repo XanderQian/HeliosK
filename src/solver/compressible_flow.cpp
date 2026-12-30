@@ -35,6 +35,8 @@
 #endif
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
 #include "multiphase/ghost_fluid.hpp"
+#elif defined( HELIOSK_MODEL_SHARP_CUT_CELL )
+#include "multiphase/sharp_cut_cell.hpp"
 #endif
 
 namespace heliosk
@@ -71,19 +73,29 @@ CompressibleFlow::CompressibleFlow(
                boundary::Condition::Symmetry ) )
         throw std::invalid_argument( "axisymmetric flow requires symmetry at "
                                      "y_lo and no Cartesian cut cells" );
-#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+#if defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
+    defined( HELIOSK_MODEL_SHARP_CUT_CELL )
     if ( _mesh.haloWidth() < sharp_halo_width )
         throw std::invalid_argument(
-            "sharp_interface halo is too narrow for the phase donor stencil" );
+            "sharp interface halo is too narrow for the phase donor stencil" );
 #endif
 #if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
-    defined( HELIOSK_MODEL_SHARP_INTERFACE )
+    defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
+    defined( HELIOSK_MODEL_SHARP_CUT_CELL )
     if ( _params.surface_tension > 0.0 && _mesh.haloWidth() < 2 )
         throw std::invalid_argument(
             "surface tension requires at least two ghost layers" );
     if ( _ibm_cfg.enable || !EOSType::valid( _params ) )
         throw std::invalid_argument( "two_phase requires valid material "
                                      "parameters and no cut-cell IBM" );
+#endif
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+    if ( _mesh.axisymmetric() || _ibm_cfg.hasGeometry() ||
+         _boundaries.spongeRate() > 0 )
+        throw std::invalid_argument( "sharp_cut_cell requires Cartesian flow "
+                                     "without IBM or sponge layers" );
+    _distance_band = multiphase::sharp::DistanceBand( _mesh );
+    _tentative_state = ConservedField( "phase_stencils", _mesh.localGrid() );
 #endif
     if ( _mesh.haloWidth() < ReconstructorType::requiredNumGhost() )
     {
@@ -110,7 +122,8 @@ CompressibleFlow::CompressibleFlow( MPI_Comm comm,
     , _ibm_cfg( input.ibm )
     , _mesh( comm, input.low_corner, input.high_corner, input.num_cells,
              input.periodic,
-#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+#if defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
+    defined( HELIOSK_MODEL_SHARP_CUT_CELL )
              sharp_halo_width,
 #elif defined( HELIOSK_MODEL_TWO_PHASE )
              two_phase_halo_width,
@@ -149,7 +162,16 @@ CompressibleFlow::CompressibleFlow( MPI_Comm comm,
                boundary::Condition::Symmetry ) )
         throw std::invalid_argument( "axisymmetric flow requires symmetry at "
                                      "y_lo and no Cartesian cut cells" );
-#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+    if ( !EOSType::valid( _params ) || input.laser.enabled ||
+         _mesh.axisymmetric() || _ibm_cfg.enable || _ibm_cfg.hasGeometry() ||
+         _boundaries.spongeRate() > 0 )
+        throw std::invalid_argument(
+            "sharp_cut_cell requires Cartesian flow, valid materials and no "
+            "laser, solid IBM or sponge layers" );
+    _distance_band = multiphase::sharp::DistanceBand( _mesh );
+    _tentative_state = ConservedField( "phase_stencils", _mesh.localGrid() );
+#elif defined( HELIOSK_MODEL_SHARP_INTERFACE )
     if ( input.laser.enabled || _ibm_cfg.hasGeometry() ||
          !EOSType::valid( _params ) )
         throw std::invalid_argument(
@@ -216,14 +238,25 @@ CompressibleFlow::CompressibleFlow( MPI_Comm comm,
         return;
     }
 
-    initial_conditions::initializeCaseByName<ModelType>(
-        input.case_name, _mesh, _state, _params, input.laser, input.two_phase );
-    if ( useIbm() )
+    const auto initialize = [&]
     {
-        rebuildCutCells();
-        ibm::fillSolidReferenceState<ModelType>( _state, *_cut_mesh, _params );
-    }
-    prepareStateForRhs( _state );
+        initial_conditions::initializeCaseByName<ModelType>(
+            input.case_name, _mesh, _state, _params, input.laser,
+            input.two_phase );
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+        exchangeGhosts( _state, {}, {} );
+        multiphase::cut_cell::initializeVolumes( _state, _mesh );
+        validateState( _state, "initial material volumes" );
+#endif
+        if ( useIbm() )
+        {
+            rebuildCutCells();
+            ibm::fillSolidReferenceState<ModelType>( _state, *_cut_mesh,
+                                                     _params );
+        }
+        prepareStateForRhs( _state );
+    };
+    initialize();
 
     const int max_lvl = _mesh.maxLevel();
     for ( int pass = 0; pass < max_lvl; ++pass )
@@ -233,15 +266,7 @@ CompressibleFlow::CompressibleFlow( MPI_Comm comm,
             break;
 
         allocateFieldsForMesh( true );
-        if ( useIbm() )
-            rebuildCutCells();
-        initial_conditions::initializeCaseByName<ModelType>(
-            input.case_name, _mesh, _state, _params, input.laser,
-            input.two_phase );
-        if ( useIbm() )
-            ibm::fillSolidReferenceState<ModelType>( _state, *_cut_mesh,
-                                                     _params );
-        prepareStateForRhs( _state );
+        initialize();
     }
 #ifdef HELIOSK_MODEL_FEOS
     if ( _transport )
@@ -266,8 +291,13 @@ void CompressibleFlow::allocateFieldsForMesh( const bool allocate_state )
         _state = ConservedField( "conserved_state", lg );
     _stage = ConservedField( "rk_stage", lg );
     _rhs = ConservedField( "rhs", lg );
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+    _distance_band = multiphase::sharp::DistanceBand( _mesh );
+    _tentative_state = ConservedField( "phase_stencils", lg );
+#else
     if ( useIbm() )
         _tentative_state = ConservedField( "tentative_conserved_state", lg );
+#endif
     const auto counts = _face_flux.limitCounts();
     _face_flux = FaceFluxes( lg );
     Kokkos::deep_copy( _face_flux.limitCounts(), counts );
@@ -394,7 +424,11 @@ void CompressibleFlow::validateState( const ConservedField& state,
             Scalar p[ModelType::nprim()];
             ModelType::consToPrim( host.data(), p, params );
             out << " pressure=" << p[ModelType::PrimitiveIndex::p];
-#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+            using P = ModelType::PrimitiveIndex;
+            out << " liquid_pressure=" << p[P::liquid + P::p]
+                << " gas_pressure=" << p[P::gas + P::p];
+#elif defined( HELIOSK_MODEL_SHARP_INTERFACE )
             using P = ModelType::PrimitiveIndex;
             out << " liquid_shifted_pressure="
                 << p[P::liquid + P::p] + params.liquid.pressure_offset
@@ -409,7 +443,8 @@ void CompressibleFlow::validateState( const ConservedField& state,
 #endif
         }
 #if defined( HELIOSK_MODEL_TWO_PHASE ) ||                                      \
-    defined( HELIOSK_MODEL_SHARP_INTERFACE )
+    defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
+    defined( HELIOSK_MODEL_SHARP_CUT_CELL )
         out << " alpha=" << host( C::alpha );
 #ifdef HELIOSK_MODEL_TWO_PHASE
         out << " liquid_mass=" << host( C::liquid_mass );
@@ -428,14 +463,15 @@ void CompressibleFlow::validateState( const ConservedField& state,
 
 void CompressibleFlow::exchangeGhosts(
     ConservedField& u, const std::function<void()>& interior,
-    const ConservedField::ExecutionSpace& exec ) const
+    const ConservedField::ExecutionSpace& exec, int width ) const
 {
     // Device-copyable predicate: params held by value so halo pack kernels
     // can invoke it on any execution space.
     const amr::AdmissibleProlongation<ModelType> is_admissible{ _params };
     auto fill_level_bc = [this, &u, &exec]( const int level )
     { _boundaries.fillPhysicalBoundaries( _mesh, u, _params, level, exec ); };
-    u.fillGhosts( is_admissible, fill_level_bc, interior, exec );
+    u.fillGhosts( width < 0 ? u.haloWidth() : width, is_admissible,
+                  fill_level_bc, interior, exec );
 }
 
 void CompressibleFlow::prepareGhosts(
@@ -547,7 +583,8 @@ std::vector<Cabana::Grid::RefineFlag> CompressibleFlow::refinementFlags()
          ( _laser && _laser->config().metal_optics.enabled ) )
         amr::markMaterialInterface<ModelType>( _mesh, _state, flags );
 #endif
-#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+#if defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
+    defined( HELIOSK_MODEL_SHARP_CUT_CELL )
     amr::markMaterialInterface<ModelType>( _mesh, _state, flags );
 #endif
     if ( useIbm() )
@@ -577,7 +614,8 @@ bool CompressibleFlow::regridWithFlags(
         return false;
 
     prepareGhosts( _state );
-#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+#if defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
+    defined( HELIOSK_MODEL_SHARP_CUT_CELL )
     if ( local_flags.size() !=
          static_cast<std::size_t>( _mesh.numLocalBlocks() ) )
         throw std::invalid_argument(
@@ -679,6 +717,20 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
         graph.emplace();
 #endif
 
+    int stage_number = 0;
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+    // The SSPRK weights act on both subcell integrals and swept apertures.
+    // Complete one geometric stage before reconstructing the next one.
+    auto spatial_rate = [this]( int stage, TimeStep dt,
+                                const ConservedField::ExecutionSpace& exec,
+                                int* rejected )
+    {
+        exchangeGhosts( stage == 1 ? _state : _stage, {}, exec );
+        multiphase::cut_cell::advanceStage(
+            stage, _state, _stage, _rhs, _tentative_state, _face_flux, _mesh,
+            _distance_band, _params, _boundaries, dt, exec, rejected );
+    };
+#else
     auto spatial_rate = [this]( ConservedField& stage_state,
                                 ConservedField& rhs_out, TimeStep dt,
                                 const ConservedField::ExecutionSpace& exec )
@@ -742,7 +794,6 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
     };
 
     Scalar step_dt = 0;
-    int stage_number = 0;
     auto rhs_fn = [&]( ConservedField& stage_state, ConservedField& rhs_out,
                        Scalar stage_time )
     {
@@ -767,6 +818,7 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
                            boundaryPower();
 #endif
     };
+#endif
 
     while ( _time < t_end && _step < max_steps )
     {
@@ -787,6 +839,19 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
                 throw std::runtime_error(
                     "invalid or unresolvable hydrodynamic time step" );
 
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+            for ( int s = 1; s <= 3; ++s )
+            {
+                _boundaries.setTime( _time + ( s == 1   ? 0
+                                               : s == 2 ? dt
+                                                        : 0.5 * dt ) );
+                spatial_rate( s, dt, {}, nullptr );
+                stage_number = s;
+                if ( s < 3 )
+                    validateState( _stage, "material redistribution", s,
+                                   nullptr, dt );
+            }
+#else
             stage_number = 0;
             const bool split =
                 _laser && _laser->config().coupling == "strang_midpoint";
@@ -814,15 +879,21 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
             if ( split )
                 IntegratorType::advance( rhs_fn, _state, _stage, _rhs,
                                          _time + step_dt, step_dt );
+#endif
             _boundaries.setTime( _time + dt );
-#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+            multiphase::sharp::reinitialize(
+                _state, _stage, _mesh, _params, [this]( ConservedField& u )
+                { exchangeGhosts( u, {}, {}, 1 ); }, &_distance_band );
+#elif defined( HELIOSK_MODEL_SHARP_INTERFACE )
             if ( _params.reinitialization_interval > 0 &&
                  ( _step + 1 ) % _params.reinitialization_interval == 0 )
                 multiphase::sharp::reinitialize( _state, _stage, _mesh, _params,
                                                  [this]( ConservedField& u )
                                                  { prepareGhosts( u ); } );
 #endif
-            validateState( _state, "completed step", stage_number );
+            validateState( _state, "completed step", stage_number, nullptr,
+                           dt );
             if ( _laser )
                 _laser->writeDiagnostics( _mesh, _step + 1, _time, dt );
         }

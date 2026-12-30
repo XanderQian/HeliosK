@@ -22,7 +22,8 @@ namespace riemann
 //! normal Mach number alone cannot distinguish a shock from smooth flow.
 template <class M>
     requires std::same_as<typename M::EOSType, model::eos::IdealGas> ||
-             std::same_as<typename M::EOSType, model::eos::StiffenedGas>
+             std::same_as<typename M::EOSType, model::eos::StiffenedGas> ||
+             model::eos::Tabulated<typename M::EOSType>
 struct AllSpeedHLLC
 {
     using ModelType = M;
