@@ -7,6 +7,7 @@
 
 #include "../mesh/conserved_integral.hpp"
 #include "finite_volume/face_flux.hpp"
+#include "math/compensated_sum.hpp"
 #include "radiation/advection.hpp"
 
 #include <algorithm>
@@ -898,7 +899,26 @@ TEST_CASE( "Alternating vacuum rows exchange photons at fixed total energy",
 {
     const auto eos =
         EOSType::load( HELIOSK_SOURCE_DIR "/data/feos/sn_pte.bin" );
-    constexpr Scalar h = 1.25e-6, courant = 1.e-6, amplitude = 0.125;
+    constexpr Scalar h = 1.25e-6;
+    Scalar courant = 1.e-6, amplitude = 0.125;
+    SECTION( "Resolved energy difference" ) {}
+    SECTION( "A finite face current survives a sub-ulp energy difference" )
+    {
+        courant = 2000;
+        amplitude = 0x1p-22;
+        // The backward-Euler jump is below an ulp of the mean. Dropping
+        // it would leave a resolved local imbalance across every row.
+        const Scalar final_amplitude =
+            amplitude / ( 1 + 2 * courant / amplitude );
+        const auto left = math::twoSum( 1, final_amplitude );
+        const auto right = math::twoSum( 1, -final_amplitude );
+        REQUIRE( left.first == right.first );
+        CHECK( amplitude / ( 1 + 4 * courant ) > 2.e-13 );
+        const Scalar current =
+            courant * ( left.second - right.second ) / ( 2 * amplitude );
+        CHECK( 2 * current ==
+               Catch::Approx( amplitude - final_amplitude ).epsilon( 1.e-14 ) );
+    }
     FlowMesh mesh( MPI_COMM_SELF, { 0., 0. }, { 8 * h, 8 * h }, { 8, 8 },
                    { true, true }, 1, 0, { 4, 4 } );
     ConservedField state( "transparent_tin", mesh.localGrid() );
@@ -921,11 +941,17 @@ TEST_CASE( "Alternating vacuum rows exchange photons at fixed total energy",
 
     // The two y faces each have frozen resistance 2 A. Backward Euler
     // gives A - A' = 2 (c dt / h) A' / A, while the x faces carry no flux.
-    constexpr Scalar exchanged = 2 * courant / ( 1 + 2 * courant / amplitude );
+    const Scalar exchanged = 2 * courant / ( 1 + 2 * courant / amplitude );
     CHECK( 1 + amplitude - e( 0, 1, 1, 0 ) ==
            Catch::Approx( exchanged ).epsilon( 2.e-5 ) );
     CHECK( e( 0, 1, 2, 0 ) - ( 1 - amplitude ) ==
            Catch::Approx( exchanged ).epsilon( 2.e-5 ) );
+    if ( courant > 1 )
+        for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+            for ( int i = 1; i <= 4; ++i )
+                for ( int j = 1; j <= 4; ++j )
+                    CHECK( e( b, i, j, 0 ) ==
+                           Catch::Approx( 1 ).epsilon( 2.e-12 ) );
     CHECK( transport.storedEnergy() ==
            Catch::Approx( 64 * h * h ).epsilon( 1.e-11 ) );
 }
@@ -1380,6 +1406,95 @@ TEST_CASE( "Weak photon ripples in vacuum conserve energy at a tin slab",
                 const Scalar energy = e( b, i, j, 0 );
                 REQUIRE( ( energy >= 0 && energy <= 2.e6 ) );
             }
+}
+
+//---------------------------------------------------------------------------//
+TEST_CASE( "An axial photon pulse balances every annulus after projection",
+           "[radiation][fld][axisymmetric][vacuum][multigrid]" )
+{
+    // A narrow spot on the axis has little integrated energy. Projecting
+    // an otherwise converged iterate onto the global energy balance can
+    // leave a resolvable error in the source cell.
+    constexpr int side = 8;
+    constexpr Scalar h = 1.25e-6, courant = 2000;
+    FlowMesh mesh( MPI_COMM_SELF, { 0., 0. }, { 2 * side * h, side * h },
+                   { 2 * side, side }, { false, false }, 1, 0, { side, side },
+                   { true, true }, Cabana::Grid::AdaptiveBlockOrder::Morton,
+                   true );
+    const auto eos =
+        EOSType::load( HELIOSK_SOURCE_DIR "/data/feos/sn_pte.bin" );
+    ConservedField state( "transparent_tin", mesh.localGrid() );
+    fillTransportTin( state, eos, 1.e-5, 2000., 0., 0. );
+    radiation::Config cfg;
+    cfg.enabled = true;
+    cfg.vacuum_density = 1.e-4;
+    radiation::Transport transport( cfg );
+    transport.regrid( mesh, state, eos );
+    const auto band = transport.groups().front().view();
+    auto e = Kokkos::create_mirror_view( band );
+    const auto incident = []( int x, int y )
+    {
+        const int dx = x - side;
+        return std::exp( -2. * ( dx * dx + y * y ) );
+    };
+    Scalar total = 0;
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+        for ( int i = 0; i < side; ++i )
+            for ( int j = 0; j < side; ++j )
+            {
+                const int x =
+                    mesh.globalGrid()->localLeaf( b ).coord[0] * side + i;
+                e( b, 1 + i, 1 + j, 0 ) = incident( x, j );
+                total += ( j + 0.5 ) * incident( x, j );
+            }
+    Kokkos::deep_copy( band, e );
+    transport.advance( state, mesh, eos, courant * h / physics::light_speed );
+    CHECK( transport.escapedEnergy() > 0 );
+    CHECK( transport.storedEnergy() + transport.escapedEnergy() ==
+           Catch::Approx( 2 * physics::pi * h * h * h * total )
+               .epsilon( 2.e-13 ) );
+    Kokkos::deep_copy( e, band );
+    Scalar energy[2 * side][side]{};
+    for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+        for ( int i = 0; i < side; ++i )
+            for ( int j = 0; j < side; ++j )
+            {
+                const int x =
+                    mesh.globalGrid()->localLeaf( b ).coord[0] * side + i;
+                energy[x][j] = e( b, 1 + i, 1 + j, 0 );
+                REQUIRE( energy[x][j] >= 0 );
+            }
+
+    // Reconstruct the physical currents from the accepted photon field.
+    // Areas and volumes are in units of 2 pi h^2 and 2 pi h^3 respectively.
+    Scalar peak = 0;
+    for ( int i = 0; i < 2 * side; ++i )
+        for ( int j = 0; j < side; ++j )
+        {
+            const Scalar r = j + 0.5, before = incident( i, j );
+            const Scalar value = energy[i][j];
+            Scalar residual = r * ( before - value ), diagonal = r;
+            for ( int d : { 0, 1 } )
+                for ( int s : { -1, 1 } )
+                {
+                    const int x = i + ( d == 0 ? s : 0 );
+                    const int y = j + ( d == 1 ? s : 0 );
+                    const Scalar area = d == 0 ? r : r + s * 0.5;
+                    const bool open =
+                        x < 0 || x >= 2 * side || y < 0 || y >= side;
+                    const Scalar neighbor = open ? 0 : incident( x, y );
+                    const Scalar weight = courant * area *
+                                          ( before + neighbor ) /
+                                          ( 2 * std::abs( before - neighbor ) );
+                    diagonal += weight;
+                    residual -=
+                        weight * ( value - ( open ? 0 : energy[x][y] ) );
+                }
+            const Scalar streaming = r * ( 1 + 4 * courant );
+            peak = std::max( peak, std::abs( residual ) /
+                                       std::min( diagonal, streaming ) );
+        }
+    CHECK( peak <= 2.e-13 );
 }
 
 //---------------------------------------------------------------------------//

@@ -155,13 +155,13 @@ The face term measures how much volume light can traverse in one step.
 It stays finite when a uniform transverse vacuum makes the diffusion
 diagonal $D_i$ large. Both residual tests apply to the initial guess
 and to each candidate solution. PCG accumulates the energy increment
-separately and adds it to the photon field once per residual refresh.
-This preserves small corrections across nearly uniform transparent
-faces. When recomputing fluxes from updated energies, the local test
-accounts for a floating-point uncertainty of
-$\epsilon |E_i|(D_i-a_i)$ in the integrated residual. The diagonal
-test always uses the full residual, including after the global energy
-correction.
+separately. At each residual refresh, a compensated sum represents the
+normalized photon energy as a rounded value $E_i$ and a remainder $e_i$.
+The halo exchange carries both terms together. A face of conductance
+$G_f$ uses $G_f[(E_L-E_R)+(e_L-e_R)]$. The reaction term also includes
+the remainder. A difference smaller than one unit in the last place of
+the mean energy can still drive a measurable flux. Both tests use the
+full residual, including after the global energy correction.
 
 The frozen current is linear in the photon energy on the current leaf
 mesh. A uniform conservation correction rescales the current on
@@ -170,11 +170,17 @@ the jump from two independently rounded projections can introduce a
 one-ulp error in the energies and a much larger error in the current.
 If the projection also removes a negative roundoff value, the solver
 recomputes the fluxes. Both residual tests run after either correction.
+The candidate photon field remains separate from the Krylov iterate.
+If projection erases a small but significant current or concentrates
+an imbalance in a bright cell, PCG continues from the unprojected
+iterate and its true residual. Only a nonnegative, balanced candidate
+contributes to matter exchange and escape. The iteration limit, physical
+time step and convergence tolerances stay fixed.
 
 | Check | Acceptance criterion |
 | --- | --- |
 | Group diffusion | Maximum diagonally scaled true residual at most $2\times10^{-13}$ after group normalization |
-| Local photon balance | Maximum resolved imbalance divided by $S_i$ at most $2\times10^{-13}$ |
+| Local photon balance | Maximum absolute residual divided by $S_i$ at most $2\times10^{-13}$ |
 | Photon current | Relative term $10^{-9}$ plus an absolute term of $\epsilon a_rT_\mathrm{min}^4/N_g$ in energy density |
 | Matter exchange | Energy density residual at most $10^{-7}\rho c_v T$ |
 

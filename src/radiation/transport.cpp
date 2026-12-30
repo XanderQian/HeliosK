@@ -19,6 +19,7 @@
 #include "laser/optics.hpp"
 #include "linear_solver/conjugate_gradient.hpp"
 #include "linear_solver/multigrid.hpp"
+#include "math/compensated_sum.hpp"
 #include "radiation/advection.hpp"
 #if defined( KOKKOS_ENABLE_CUDA ) && CUDART_VERSION >= 12040
 #include "linear_solver/conjugate_gradient_graph.hpp"
@@ -183,7 +184,7 @@ struct RadiationBand
 
 struct ScaledResidual
 {
-    Values inverse, reaction, streaming, energy;
+    Values inverse, reaction, streaming;
 
     KOKKOS_INLINE_FUNCTION Scalar operator()( int index, Scalar residual ) const
     {
@@ -195,18 +196,7 @@ struct ScaledResidual
         // carrying no photons. Normalize the local energy balance by
         // storage, absorption and the free-streaming capacity of the faces.
         const Scalar balance = reaction( index ) + streaming( index );
-        if ( !energy.data() )
-            return Kokkos::max( scaled, Kokkos::abs( residual ) / balance );
-
-        // Reconstructing a flux from two rounded energies after PCG can
-        // amplify a one-ulp difference by the face conductance. This term
-        // never enters the initial, recursive or diagonal residual tests.
-        constexpr Scalar eps = std::numeric_limits<Scalar>::epsilon();
-        const Scalar fraction = reaction( index ) * inverse( index );
-        const Scalar roundoff =
-            eps * Kokkos::abs( energy( index ) ) * ( 1 - fraction );
-        return Kokkos::max( scaled, ( scaled - roundoff ) /
-                                        ( balance * inverse( index ) ) );
+        return Kokkos::max( scaled, Kokkos::abs( residual ) / balance );
     }
 };
 
@@ -447,7 +437,8 @@ class Diffusion
     Geometry _geometry;
     int _owned;
     Medium::Field _medium;
-    Band _unknown;
+    //! Exchange both parts of the normalized photon energy in one halo.
+    mesh::Field<Scalar, Dim, 2> _unknown;
     Flux _conductance, _flux, _carried;
     std::vector<RadiationBand> _bands;
     Values _temperature, _gain, _tangent, _load, _blackbody, _slope, _transfer;
@@ -475,7 +466,7 @@ class Diffusion
 
   public:
     // NVCC requires public methods enclosing device lambdas.
-    Scalar refresh( bool initial = false );
+    Scalar refresh();
     Scalar precondition( bool multigrid );
     Scalar energy();
     void freeze( const ConservedField& state, const OpacityTable& opacity,
@@ -483,7 +474,8 @@ class Diffusion
     bool exchangeBand( const OpacityTable& opacity, const Band& before,
                        int group, Scalar momentum, Scalar absolute,
                        Scalar& stored, Scalar& escaped );
-    Scalar defect( bool initial = false );
+    Scalar defect( bool projected = false );
+    void faceCurrents( bool compensated );
     void evaluateFlux( const Values& x, const Values& increment = {} );
     void solve( Scalar scale, int group );
     void limitHeatFlux( const ConservedField& state, const EOSParams& params,
@@ -498,17 +490,27 @@ void Diffusion::evaluateFlux( const Values& x, const Values& increment )
     Kokkos::parallel_for(
         "diffusion_field", _owned, KOKKOS_LAMBDA( int n ) {
             const Cell c = cells.cell( n );
-            // Accumulate Krylov corrections separately. Rounding each
-            // direction into the full photon field can erase the small
-            // differences driving currents across transparent faces.
+            // A correction can be smaller than one ulp of the energy and
+            // still carry a resolved current across a transparent face.
+            // Retain the remainder as the origin of the next PCG correction.
             if ( increment.data() )
             {
-                x( n ) += increment( n );
-                increment( n ) = 0;
+                const auto energy = math::twoSum( x( n ), increment( n ) );
+                x( n ) = energy.first;
+                increment( n ) = energy.second;
             }
             u( c.b, c.i, c.j, 0 ) = x( n );
+            u( c.b, c.i, c.j, 1 ) = increment.data() ? increment( n ) : 0;
         } );
-    _unknown.fillGhosts( 1, ConstantProlongation<1>{}, []( int ) {} );
+    faceCurrents( increment.data() != nullptr );
+}
+
+//---------------------------------------------------------------------------//
+void Diffusion::faceCurrents( bool compensated )
+{
+    const auto cells = _geometry;
+    const auto u = _unknown.view();
+    _unknown.fillGhosts( 1, ConstantProlongation<2>{}, []( int ) {} );
     const Faces weight( _conductance ), flux( _flux );
     Kokkos::parallel_for(
         "diffusion_flux", _owned, KOKKOS_LAMBDA( int n ) {
@@ -518,29 +520,39 @@ void Diffusion::evaluateFlux( const Values& x, const Values& increment )
                 {
                     const Cell r = c.shift( d, s );
                     const Cell l = r.shift( d, -1 );
-                    flux( r, d ) = weight( r, d ) * ( u( l.b, l.i, l.j, 0 ) -
-                                                      u( r.b, r.i, r.j, 0 ) );
+                    Scalar jump = u( l.b, l.i, l.j, 0 ) - u( r.b, r.i, r.j, 0 );
+                    if ( compensated )
+                        jump += u( l.b, l.i, l.j, 1 ) - u( r.b, r.i, r.j, 1 );
+                    flux( r, d ) = weight( r, d ) * jump;
                 }
         } );
     _flux.synchronize();
 }
 
 //---------------------------------------------------------------------------//
-Scalar Diffusion::defect( bool initial )
+Scalar Diffusion::defect( bool projected )
 {
-    const auto x = _solution, r = _residual, rhs = _rhs, a = _reaction;
+    const auto u = _unknown.view();
+    const auto r = _residual, rhs = _rhs, a = _reaction;
     const auto cells = _geometry;
     const Faces flux( _flux );
+    const bool photons = _group >= 0;
     const ScaledResidual measure{ _inverse, _reaction,
-                                  _group < 0 ? Values{} : _streaming,
-                                  initial ? Values{} : _solution };
+                                  _group < 0 ? Values{} : _streaming };
     Scalar error;
     Kokkos::parallel_reduce(
         "diffusion_defect", _owned,
         KOKKOS_LAMBDA( int n, Scalar& peak ) {
-            r( n ) = ( rhs( n ) - a( n ) * x( n ) ) -
-                     flux.integral( cells, cells.cell( n ) );
-            const Scalar e = measure( n, r( n ) );
+            const Cell c = cells.cell( n );
+            const Scalar x = u( c.b, c.i, c.j, 0 );
+            const Scalar source =
+                photons ? Kokkos::fma( -a( n ), u( c.b, c.i, c.j, 1 ),
+                                       Kokkos::fma( -a( n ), x, rhs( n ) ) )
+                        : rhs( n ) - a( n ) * x;
+            const Scalar value = source - flux.integral( cells, c );
+            if ( !projected )
+                r( n ) = value;
+            const Scalar e = measure( n, value );
             peak = Kokkos::isfinite( e )
                        ? Kokkos::max( peak, e )
                        : std::numeric_limits<Scalar>::infinity();
@@ -550,10 +562,10 @@ Scalar Diffusion::defect( bool initial )
 }
 
 //---------------------------------------------------------------------------//
-Scalar Diffusion::refresh( bool initial )
+Scalar Diffusion::refresh()
 {
     evaluateFlux( _solution, _group < 0 ? Values{} : _increment );
-    const Scalar error = defect( initial );
+    const Scalar error = defect();
     if ( _group < 0 || !( error <= diffusion_tolerance ) )
         return error;
 
@@ -631,6 +643,7 @@ Scalar Diffusion::refresh( bool initial )
     const bool scale_currents = negative <= 0;
     const Faces flux( _flux );
     const auto field = _unknown.view();
+    const auto tail = _increment;
     Kokkos::parallel_for(
         "radiation_constant_mode", _owned, KOKKOS_LAMBDA( int n ) {
             const Scalar previous = Kokkos::max( 0., x( n ) );
@@ -639,23 +652,28 @@ Scalar Diffusion::refresh( bool initial )
             transfer( n ) = Kokkos::fma(
                 correction, band.absorption( n ) * ( scale * previous ),
                 transfer( n ) );
-            x( n ) = Kokkos::fma( correction, previous, previous );
+            const Scalar rem = previous > 0 ? tail( n ) : 0;
+            const auto projected = math::twoSum(
+                previous,
+                Kokkos::fma( correction, previous, ( 1 + correction ) * rem ) );
+            // Project only the field whose currents we are testing. PCG
+            // needs its unprojected iterate and residual if this candidate
+            // fails, in particular when clipping erases a tiny face jump.
+            const Cell c = cells.cell( n );
+            field( c.b, c.i, c.j, 0 ) = projected.first;
+            field( c.b, c.i, c.j, 1 ) = projected.second;
             if ( scale_currents )
-            {
-                const Cell c = cells.cell( n );
-                field( c.b, c.i, c.j, 0 ) = x( n );
                 flux.rescale( cells, c, correction );
-            }
         } );
     if ( scale_currents )
     {
-        _unknown.fillGhosts( 1, ConstantProlongation<1>{}, []( int ) {} );
+        _unknown.fillGhosts( 1, ConstantProlongation<2>{}, []( int ) {} );
         _flux.synchronize();
     }
     else
-        evaluateFlux( x );
+        faceCurrents( true );
     // Test both residuals again with the projected fluxes and storage.
-    return defect( initial );
+    return defect( true );
 }
 
 //---------------------------------------------------------------------------//
@@ -773,10 +791,10 @@ void Diffusion::solve( Scalar scale, int group )
             inverse( n ) = 1 / ( a( n ) + sum );
         } );
 
-    Scalar error = refresh( true );
+    Scalar error = refresh();
     const auto iterate = group < 0 ? _solution : increment;
-    const ScaledResidual measure{
-        _inverse, _reaction, group < 0 ? Values{} : _streaming, {} };
+    const ScaledResidual measure{ _inverse, _reaction,
+                                  group < 0 ? Values{} : _streaming };
     const bool multigrid =
         group >= 0 && !_multigrid.empty() && error > diffusion_tolerance;
     // Frozen opacities and face strengths give one operator per band.
@@ -819,9 +837,8 @@ void Diffusion::solve( Scalar scale, int group )
     if ( iterations < 0 )
     {
         // A Krylov breakdown may use infinity as a failure signal.
-        // Report the residual of the last iterate against the face fluxes.
-        evaluateFlux( _solution, increment );
-        error = defect();
+        // Report the same face and projected balance that gates acceptance.
+        error = refresh();
         std::ostringstream message;
         if ( group < 0 )
             message << "Electron conduction";
@@ -1073,7 +1090,7 @@ bool Diffusion::exchangeBand( const OpacityTable& opacity, const Band& before,
         "photon_currents_and_exchange", _owned,
         KOKKOS_LAMBDA( int n, Scalar& total, Scalar& loss, int& status ) {
             const Cell c = cells.cell( n );
-            const Scalar energy = scale * x( n );
+            const Scalar energy = scale * solution( c.b, c.i, c.j, 0 );
             band.energy( n ) = energy;
             const Scalar volume = cells.volume( c );
             total += volume * energy;
