@@ -76,9 +76,13 @@ concept EulerFluxModel = PhysicalModel<M> && M::uses_euler_flux;
 template <class M>
 concept ConservativeLevelSet = EulerFluxModel<M> && M::has_level_set;
 
-//! Two Euler states are extended through the signed-distance interface.
+//! A signed distance separates two independently evolving Euler states.
 template <class M>
 concept SharpInterface = EulerFluxModel<M> && M::has_sharp_interface;
+
+//! Each material owns the conserved integral over its physical subcell.
+template <class M>
+concept MaterialCutCell = SharpInterface<M> && M::has_material_cut_cells;
 
 //! Transport laws used by the viscous fluxes and the diffusive CFL bound.
 template <class M>

@@ -1,6 +1,6 @@
 //---------------------------------------------------------------------------//
 /*! \file characteristic.hpp
-    \brief Acoustic, entropy and shear waves of ideal and stiffened gases.
+    \brief Primitive acoustic, entropy and shear waves at a material face.
 */
 #ifndef HELIOSK_HYDRO_RECONSTRUCTION_CHARACTERISTIC_HPP
 #define HELIOSK_HYDRO_RECONSTRUCTION_CHARACTERISTIC_HPP
@@ -27,7 +27,8 @@ reconstructCharacteristics( const Scalar ( *p )[M::nprim()],
 {
     static_assert(
         std::same_as<typename M::EOSType, model::eos::IdealGas> ||
-        std::same_as<typename M::EOSType, model::eos::StiffenedGas> );
+        std::same_as<typename M::EOSType, model::eos::StiffenedGas> ||
+        model::eos::Tabulated<typename M::EOSType> );
     using P = typename M::PrimitiveIndex;
     constexpr int n = M::nprim();
     constexpr int width = Reconstruction::requiredNumGhost();
@@ -40,7 +41,21 @@ reconstructCharacteristics( const Scalar ( *p )[M::nprim()],
     Scalar pressure = mean[P::p];
     if constexpr ( std::same_as<typename M::EOSType, model::eos::StiffenedGas> )
         pressure += params.pressure_offset;
-    const Scalar bulk = params.gamma * pressure;
+    Scalar bulk;
+    if constexpr ( model::eos::Tabulated<typename M::EOSType> )
+    {
+        // Freeze the modulus between the two physical traces. Their mean
+        // density and pressure need not lie on a tabulated isentrope.
+        bulk = 0;
+        for ( int side = width - 1; side <= width; ++side )
+        {
+            const Scalar rho = p[side][P::rho];
+            bulk += 0.5 * rho *
+                    M::EOSType::soundSpeedSquared( rho, p[side][P::p], params );
+        }
+    }
+    else
+        bulk = params.gamma * pressure;
     const Scalar sound = Kokkos::sqrt( bulk / mean[P::rho] );
     Scalar waves[2 * width][n];
     for ( int s = 0; s < 2 * width; ++s )

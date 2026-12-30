@@ -55,6 +55,21 @@ std::uint64_t flowIdentity( const FlowMesh& mesh, const SimulationInput& input )
     }
     requireAll( mesh.globalGrid()->comm(), table.eof(),
                 "Cannot read EOS " + input.eos_table );
+#elif defined( HELIOSK_MODEL_SHARP_CUT_CELL )
+    const auto& p = input.eos_params;
+    record( 6, p.reinitialization_interval, p.reinitialization_steps,
+            p.reinitialization_cfl );
+    for ( const auto& phase : { p.liquid, p.gas } )
+    {
+        record( phase.law, phase.gamma, phase.pressure_offset );
+        if ( phase.law == EOSType::Law::Feos )
+        {
+            const auto& t = phase.table;
+            record( t.nr, t.nt );
+            const auto count = model::eos::Feos::tableEntries( t.nr, t.nt );
+            digest = checksum( t.host, sizeof( Scalar ) * count, digest );
+        }
+    }
 #else
     const auto& p = input.eos_params;
     record( p.gamma );

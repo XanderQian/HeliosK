@@ -33,6 +33,9 @@
 #include "mesh/field.hpp"
 #include "mesh/mesh.hpp"
 #include "solver/compressible_scheme.hpp"
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+#include "multiphase/level_set.hpp"
+#endif
 
 namespace heliosk
 {
@@ -92,7 +95,7 @@ class CompressibleFlow
         //! Hot, dilute tin beyond the original sphere and its mass mean Z.
         Scalar plume_mass, plume_charge;
         Scalar exterior_mass, peak_temperature;
-        Scalar outflow, radiation, escaped;
+        Scalar outflow, radiation, escaped, advected;
     };
     Ablation ablation() const;
 #endif
@@ -157,7 +160,8 @@ class CompressibleFlow
     friend class SSPRK3Graph;
     void exchangeGhosts( ConservedField& u,
                          const std::function<void()>& interior,
-                         const ConservedField::ExecutionSpace& exec ) const;
+                         const ConservedField::ExecutionSpace& exec,
+                         int width = -1 ) const;
     bool useIbm() const noexcept
     {
         return _ibm_cfg.enable && _ibm_scene && !_ibm_scene->empty();
@@ -180,7 +184,9 @@ class CompressibleFlow
     ConservedField _rhs;
     ConservedField _tentative_state;
     FaceFluxes _face_flux;
-#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+    multiphase::sharp::DistanceBand _distance_band;
+#elif defined( HELIOSK_MODEL_SHARP_INTERFACE )
     Kokkos::View<int, MemorySpace> _phase_error{ "sharp_phase_error" };
 #endif
     Scalar _cfl = 0.4;

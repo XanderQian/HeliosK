@@ -191,12 +191,19 @@ KOKKOS_INLINE_FUNCTION Scalar
 opticalDepth( Scalar ne0, Scalar te0, Scalar z, Scalar nc, Scalar omega,
               const Scalar* vel, const Scalar* grad_ne, const Scalar* grad_te,
               Scalar transit, Scalar te_floor, CoulombLog model,
-              Scalar log_floor, bool hybrid = false, Scalar kds = 1.0 )
+              Scalar log_floor, bool hybrid = false, Scalar kds = 1.0,
+              const Scalar* center_frequency = nullptr )
 {
     if ( ne0 <= 0.0 && z <= 0.0 )
         return 0.0;
     const Scalar logl =
         hybrid ? 0 : coulombLog( ne0, te0, z, omega, model, log_floor );
+    // Both Gauss points coincide in value for a constant reconstruction.
+    bool uniform = true;
+    for ( std::size_t d = 0; d < Dim; ++d )
+        uniform = uniform && grad_ne[d] == 0 && grad_te[d] == 0;
+    if ( uniform && center_frequency )
+        return transit * ( ne0 / nc * *center_frequency );
     Scalar sum = 0.0;
     for ( int q = 0; q < 2; ++q )
     {
@@ -218,6 +225,8 @@ opticalDepth( Scalar ne0, Scalar te0, Scalar z, Scalar nc, Scalar omega,
             hybrid ? opticalCollisionFrequency( ne, te, z, omega, kds )
                    : collisionFrequency( ne, te, z, logl );
         sum += ne / nc * nu;
+        if ( uniform )
+            return transit * sum;
     }
     return 0.5 * transit * sum;
 }

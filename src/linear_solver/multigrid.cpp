@@ -4,8 +4,10 @@
   \brief Octree aggregates, Galerkin products and symmetric V-cycles.
 */
 #include "linear_solver/multigrid.hpp"
+#include "linear_solver/coarse_inverse.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -68,6 +70,15 @@ static Pattern product( const Pattern& a, const Pattern& b, int n,
 {
     Pattern c;
     std::vector<int> first{ 0 }, left, right, columns;
+    std::vector<int> group;
+#ifdef KOKKOS_ENABLE_CUDA
+    // Pack equal-length dot products into warps. Each pair of factor
+    // indices is read in stride-one order, with no change to the order
+    // of accumulation. Keep CSR for short or very irregular products.
+    constexpr int width = 32;
+    constexpr int max_length = 64;
+    std::size_t longest = 0;
+#endif
     std::vector<std::vector<std::pair<int, int>>> entries( n );
     for ( int i = 0; i < a.rows(); ++i )
     {
@@ -85,6 +96,9 @@ static Pattern product( const Pattern& a, const Pattern& b, int n,
         }
         for ( int k : columns )
         {
+#ifdef KOKKOS_ENABLE_CUDA
+            longest = std::max( longest, entries[k].size() );
+#endif
             c.column.push_back( k );
             for ( auto [e, f] : entries[k] )
             {
@@ -99,9 +113,54 @@ static Pattern product( const Pattern& a, const Pattern& b, int n,
         }
         c.finish();
     }
+#ifdef KOKKOS_ENABLE_CUDA
+    // At most one partial warp per length. Bound the padding and guard
+    // against overflowing the 32-bit offsets when rounding to whole warps.
+    constexpr int padding = ( width - 1 ) * max_length * ( max_length + 1 ) / 2;
+    if ( a.rows() >= 4096 && longest <= max_length &&
+         left.size() < std::numeric_limits<int>::max() - padding )
+    {
+        std::array<std::vector<int>, max_length + 1> by_length;
+        std::vector<int> output, l, r;
+        output.reserve( c.column.size() + width * max_length );
+        l.reserve( left.size() + padding );
+        r.reserve( right.size() + padding );
+        group.push_back( 0 );
+        // Emit full groups immediately so neighbouring warps can reuse
+        // the same factors in cache even when their lengths differ.
+        const auto emit = [&]( std::vector<int>& batch )
+        {
+            const int length = first[batch[0] + 1] - first[batch[0]];
+            batch.resize( width, -1 );
+            output.insert( output.end(), batch.begin(), batch.end() );
+            for ( int j = 0; j < length; ++j )
+                for ( int row : batch )
+                {
+                    const int k = row < 0 ? 0 : first[row] + j;
+                    l.push_back( left[k] );
+                    r.push_back( right[k] );
+                }
+            group.push_back( l.size() );
+            batch.clear();
+        };
+        for ( std::size_t i = 0; i < c.column.size(); ++i )
+        {
+            auto& batch = by_length[first[i + 1] - first[i]];
+            batch.push_back( i );
+            if ( batch.size() == width )
+                emit( batch );
+        }
+        for ( auto& batch : by_length )
+            if ( !batch.empty() )
+                emit( batch );
+        first.swap( output );
+        left.swap( l );
+        right.swap( r );
+    }
+#endif
     terms = { indices( "product_offset", first ),
-              indices( "factor_left", left ),
-              indices( "factor_right", right ) };
+              indices( "factor_left", left ), indices( "factor_right", right ),
+              indices( "product_group", group ) };
     return c;
 }
 
@@ -145,18 +204,66 @@ static int aggregate( std::array<int, 3>& n, std::vector<Leaf>& leaves,
     leaves = std::move( coarse );
     return leaves.size();
 }
+
+//---------------------------------------------------------------------------//
+using WeightedFace = std::pair<Scalar, Multigrid::Edge>;
+
+//! Contract strong diffusion paths before crossing a material interface.
+//! Keep the original face order for ties. The strength test affects only
+//! aggregation. All faces, including weak links, enter the Galerkin product.
+static int aggregate( std::vector<WeightedFace>& faces,
+                      std::vector<int>& parent )
+{
+    std::vector<Scalar> strongest( parent.size(), 0. );
+    for ( const auto& [w, edge] : faces )
+        for ( int i : edge )
+            strongest[i] = std::max( strongest[i], w );
+
+    // Negative entries count members at a root. Always retain the smaller
+    // root so the final pass can assign compact coarse indices in order.
+    std::fill( parent.begin(), parent.end(), -1 );
+    const auto root = [&]( int i )
+    {
+        while ( parent[i] >= 0 )
+            i = parent[i];
+        return i;
+    };
+    for ( const auto& [w, edge] : faces )
+    {
+        if ( w < 0.25 * std::max( strongest[edge[0]], strongest[edge[1]] ) )
+            continue;
+        int i = root( edge[0] ), j = root( edge[1] );
+        if ( i == j || -parent[i] - parent[j] > 4 )
+            continue;
+        if ( i > j )
+            std::swap( i, j );
+        parent[i] += parent[j];
+        parent[j] = i;
+    }
+    int count = 0;
+    for ( int& i : parent )
+        i = i < 0 ? count++ : parent[i];
+    for ( auto& [w, edge] : faces )
+        for ( int& i : edge )
+            i = parent[i];
+    std::erase_if( faces, []( const WeightedFace& face )
+                   { return face.second[0] == face.second[1]; } );
+    return count;
+}
 } // namespace galerkin
 
 //---------------------------------------------------------------------------//
 void Multigrid::build( const std::array<int, 3>& cells_per_block,
                        const std::vector<Leaf>& leaves,
-                       const std::vector<Edge>& edges,
-                       MultigridOptions options )
+                       const std::vector<Edge>& edges, MultigridOptions options,
+                       const Values& strength )
 {
     using namespace galerkin;
     if ( leaves.empty() || options.sweeps < 1 )
         throw std::invalid_argument(
             "Multigrid needs nonempty leaves and positive sweep count" );
+    if ( strength.data() && strength.extent( 0 ) != edges.size() )
+        throw std::invalid_argument( "Invalid face strength count" );
     auto n = cells_per_block;
     auto blocks = leaves;
     std::size_t count = leaves.size();
@@ -205,6 +312,22 @@ void Multigrid::build( const std::array<int, 3>& cells_per_block,
         _first = indices( "incident_face_offset", first );
         _edge = indices( "incident_face", edge );
     }
+    std::vector<WeightedFace> faces;
+    if ( strength.data() )
+    {
+        const auto w = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{},
+                                                            strength );
+        faces.reserve( edges.size() );
+        for ( std::size_t i = 0; i < edges.size(); ++i )
+        {
+            if ( !( w( i ) >= 0 && std::isfinite( w( i ) ) ) )
+                throw std::invalid_argument( "Invalid face strength" );
+            faces.emplace_back( w( i ), edges[i] );
+        }
+        std::stable_sort( faces.begin(), faces.end(),
+                          []( const WeightedFace& l, const WeightedFace& r )
+                          { return l.first > r.first; } );
+    }
     for ( ;; )
     {
         auto& level = _levels.emplace_back();
@@ -221,7 +344,18 @@ void Multigrid::build( const std::array<int, 3>& cells_per_block,
         level.next = Values( "relaxed_correction", size );
         level.residual = Values( "fine_defect", size );
         std::vector<int> parent( size );
-        const int coarse = aggregate( n, blocks, parent );
+        int coarse;
+        if ( !strength.data() )
+            coarse = aggregate( n, blocks, parent );
+        else if ( !faces.empty() )
+            coarse = aggregate( faces, parent );
+        else
+        {
+            // Disconnected components can leave a diagonal coarse grid.
+            for ( int i = 0; i < size; ++i )
+                parent[i] = i / 2;
+            coarse = ( size + 1 ) / 2;
+        }
         if ( coarse >= size )
             throw std::invalid_argument( "Octree leaves do not coarsen" );
         // Limit fill when a Galerkin stencil has already widened. The
@@ -266,7 +400,11 @@ void Multigrid::build( const std::array<int, 3>& cells_per_block,
         level.interpolation = indices( "aggregate_face", interpolation );
         level.transpose = indices( "transpose", transpose );
         auto ap = product( a, p, coarse, level.action );
-        level.ap = ap.matrix();
+        // AP is only used as a factor in the second product. Its row
+        // and column indices are needed on the host at build time only.
+        level.ap = Values(
+            Kokkos::ViewAllocateWithoutInitializing( "intermediate_product" ),
+            ap.column.size() );
         a = product( r, ap, coarse, level.galerkin );
     }
 }
@@ -276,6 +414,26 @@ void Multigrid::Product::evaluate( const Values& a, const Values& b,
                                    const Values& result ) const
 {
     const auto offset = first, l = left, r = right;
+#ifdef KOKKOS_ENABLE_CUDA
+    if ( group.extent( 0 ) )
+    {
+        const auto start = group;
+        Kokkos::parallel_for(
+            "galerkin_grouped_product", offset.extent_int( 0 ),
+            KOKKOS_LAMBDA( int i ) {
+                const int row = offset( i );
+                if ( row < 0 )
+                    return;
+                const int lane = i % 32, warp = i / 32;
+                Scalar v = 0;
+                for ( int j = start( warp ) + lane; j < start( warp + 1 );
+                      j += 32 )
+                    v += a( l( j ) ) * b( r( j ) );
+                result( row ) = v;
+            } );
+        return;
+    }
+#endif
     Kokkos::parallel_for(
         "galerkin_product", result.extent_int( 0 ), KOKKOS_LAMBDA( int i ) {
             Scalar v = 0;
@@ -360,68 +518,19 @@ void Multigrid::update( const Values& conductance, const Values& reaction )
                 for ( int j = start; j < p.row( i + 1 ); ++j )
                     r.value( transpose( j ) ) = p.value( j );
             } );
-        grid.action.evaluate( a.value, p.value, grid.ap.value );
-        grid.galerkin.evaluate( r.value, grid.ap.value,
-                                _levels[l + 1].a.value );
+        grid.action.evaluate( a.value, p.value, grid.ap );
+        grid.galerkin.evaluate( r.value, grid.ap, _levels[l + 1].a.value );
     }
-    // Ground the final cell for the Neumann problem. Applying the mean
-    // projector on both sides of this inverse gives a symmetric coarse solve.
     const auto a = _levels.back().a;
-    const auto bottom = _bottom;
-    const bool shifted = reaction.data();
-    Kokkos::parallel_for(
-        "factor_bottom_equation", 1, KOKKOS_LAMBDA( int ) {
-            const bool singular = !shifted || !anchored();
-            const int n = bottom.extent_int( 0 ) - static_cast<int>( singular );
-            Scalar m[16][16] = {};
-            for ( int i = 0; i < n; ++i )
-            {
-                for ( int e = a.row( i ); e < a.row( i + 1 ); ++e )
-                    m[i][a.column( e )] = a.value( e );
-                for ( int j = 0; j < n; ++j )
-                    bottom( i, j ) = i == j ? 1 : 0;
-            }
-            // A connected, grounded graph is SPD. Eliminate without pivoting.
-            for ( int i = 0; i < n; ++i )
-            {
-                const Scalar scale = 1 / m[i][i];
-                for ( int j = 0; j < n; ++j )
-                {
-                    m[i][j] *= scale;
-                    bottom( i, j ) *= scale;
-                }
-                for ( int k = 0; k < n; ++k )
-                {
-                    if ( i == k )
-                        continue;
-                    const Scalar w = m[k][i];
-                    for ( int j = 0; j < n; ++j )
-                    {
-                        m[k][j] -= w * m[i][j];
-                        bottom( k, j ) -= w * bottom( i, j );
-                    }
-                }
-            }
-            if ( singular )
-            {
-                // Project the grounded inverse on both sides once per
-                // coefficient update instead of once per Krylov iteration.
-                Scalar row_sum[16] = {}, col_sum[16] = {}, total = 0;
-                for ( int i = 0; i < n; ++i )
-                    for ( int j = 0; j < n; ++j )
-                    {
-                        row_sum[i] += bottom( i, j );
-                        col_sum[j] += bottom( i, j );
-                        total += bottom( i, j );
-                    }
-                const Scalar inv = 1. / ( n + 1 );
-                for ( int i = 0; i <= n; ++i )
-                    for ( int j = 0; j <= n; ++j )
-                        bottom( i, j ) =
-                            ( i == n || j == n ? 0 : bottom( i, j ) ) +
-                            inv * ( total * inv - row_sum[i] - col_sum[j] );
-            }
-        } );
+    invertCoarseGrid(
+        _bottom,
+        KOKKOS_LAMBDA( int i, int j ) {
+            for ( int e = a.row( i ); e < a.row( i + 1 ); ++e )
+                if ( a.column( e ) == j )
+                    return a.value( e );
+            return Scalar( 0 );
+        },
+        reaction.data() != nullptr, anchored );
 }
 
 //---------------------------------------------------------------------------//
@@ -436,7 +545,11 @@ void Multigrid::Matrix::apply( const ExecutionSpace& exec, const char* label,
     // There can be fewer coarse rows than SMs. Cooperate on a row so
     // neighbouring lanes read neighbouring entries even on irregular stencils.
     using Policy = Kokkos::TeamPolicy<ExecutionSpace>;
-    const int width = column.extent( 0 ) > 12ull * n || n < 4096 ? 32 : 8;
+    const auto entries = column.extent( 0 );
+    const int width = n < 4096 || entries > 16ull * n ? 32
+                      : entries > 12ull * n           ? 16
+                      : entries > 4ull * n            ? 8
+                                                      : 4;
     const int rows = 128 / width;
     Kokkos::parallel_for(
         label, Policy( exec, ( n + rows - 1 ) / rows, rows, width ),
@@ -482,10 +595,12 @@ void Multigrid::apply( const ExecutionSpace& exec, const Values& rhs,
         const auto inv = level.inverse, res = level.residual;
         const auto a = level.a, r = level.restriction;
         auto y = level.next, tmp = l == 0 ? correction : level.x;
-        const Range rows( exec, 0, b.extent_int( 0 ) );
-        Kokkos::parallel_for(
-            "v_cycle_initial_relaxation", rows,
-            KOKKOS_LAMBDA( int i ) { y( i ) = first * inv( i ) * b( i ); } );
+        if ( l == 0 )
+            Kokkos::parallel_for(
+                "v_cycle_initial_relaxation",
+                Range( exec, 0, b.extent_int( 0 ) ), KOKKOS_LAMBDA( int i ) {
+                    y( i ) = first * inv( i ) * b( i );
+                } );
         for ( int k = 1; k < sweeps; ++k )
         {
             const Scalar omega = _options.damping( k );
@@ -499,10 +614,17 @@ void Multigrid::apply( const ExecutionSpace& exec, const Values& rhs,
         a.apply(
             exec, "v_cycle_defect", y,
             KOKKOS_LAMBDA( int i, Scalar ay ) { res( i ) = b( i ) - ay; } );
-        const auto coarse = _levels[l + 1].rhs;
+        // The first relaxation starts from zero, so each restricted row
+        // already has all the data it needs. The bottom is solved directly.
+        const auto& parent = _levels[l + 1];
+        const auto coarse = parent.rhs, initial = parent.next;
+        const auto inverse = parent.inverse;
         r.apply(
-            exec, "v_cycle_restrict", res,
-            KOKKOS_LAMBDA( int i, Scalar v ) { coarse( i ) = v; } );
+            exec, "v_cycle_restrict", res, KOKKOS_LAMBDA( int i, Scalar v ) {
+                coarse( i ) = v;
+                if ( inverse.data() )
+                    initial( i ) = first * inverse( i ) * v;
+            } );
     }
 
     const auto bottom = _bottom;

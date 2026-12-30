@@ -20,6 +20,9 @@
 #include "model/navier_stokes_model.hpp"
 #include "model/sharp_interface_model.hpp"
 #include "model/two_phase_model.hpp"
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+#include "model/cut_cell_model.hpp"
+#endif
 
 namespace heliosk
 {
@@ -28,7 +31,10 @@ using LayoutType = Kokkos::DefaultExecutionSpace::array_layout;
 using MemorySpace = Kokkos::DefaultExecutionSpace::memory_space;
 
 //! Conservation laws and material parameters selected for this build.
-#if defined( HELIOSK_MODEL_SHARP_INTERFACE )
+#if defined( HELIOSK_MODEL_SHARP_CUT_CELL )
+using EOSType = model::CutCellEOS;
+using ModelType = model::CutCellModel;
+#elif defined( HELIOSK_MODEL_SHARP_INTERFACE )
 using EOSType = model::SharpInterfaceEOS;
 using ModelType = model::SharpInterfaceModel;
 #elif defined( HELIOSK_MODEL_TWO_PHASE )

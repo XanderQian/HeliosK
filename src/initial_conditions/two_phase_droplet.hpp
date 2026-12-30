@@ -28,6 +28,9 @@ struct TwoPhaseDropletConfig
     //! Ambient gas pressure. The jump is sigma/R in a plane and 2 sigma/R for a
     //! sphere.
     Scalar pressure = 1.0;
+    //! Optional planar shock incident from the low-x side of the ambient gas.
+    Scalar shock_mach = 0;
+    Scalar shock_position = 0;
 };
 
 template <class M>
@@ -44,6 +47,8 @@ struct TwoPhaseDroplet
         , liquid_density( config.liquid_density )
         , gas_density( config.gas_density )
         , pressure( config.pressure )
+        , shock_mach( config.shock_mach )
+        , shock_position( config.shock_position )
     {
         for ( std::size_t d = 0; d < Dim; ++d )
         {
@@ -55,6 +60,7 @@ struct TwoPhaseDroplet
     Kokkos::Array<Scalar, Dim> center, velocity;
     int principal_directions;
     Scalar strain_rate, radius, liquid_density, gas_density, pressure;
+    Scalar shock_mach, shock_position;
 
     KOKKOS_INLINE_FUNCTION void
     operator()( const Kokkos::Array<Scalar, Dim>& x,
@@ -83,8 +89,31 @@ struct TwoPhaseDroplet
                             ( x[0] - center[0] );
                     p[2] += strain_rate * ( x[1] - center[1] );
                 }
-                Phase::primToCons( p, u + phase * ( Dim + 2 ),
-                                   phase == 0 ? params.liquid : params.gas );
+                else if ( shock_mach > 1 && x[0] < shock_position )
+                {
+                    // Rankine-Hugoniot jump in the rest frame of the
+                    // upstream gas, expressed in shifted SG pressure.
+                    const Scalar g = params.gas.gamma;
+                    const Scalar shifted =
+                        pressure + params.gas.pressure_offset;
+                    const Scalar m2 = shock_mach * shock_mach;
+                    const Scalar ratio =
+                        ( g + 1 ) * m2 / ( ( g - 1 ) * m2 + 2 );
+                    p[0] *= ratio;
+                    p[1] += shock_mach *
+                            Kokkos::sqrt( g * shifted / gas_density ) *
+                            ( 1 - 1 / ratio );
+                    p[Dim + 1] += shifted * ( 2 * g / ( g + 1 ) ) * ( m2 - 1 );
+                }
+                if constexpr ( model::MaterialCutCell<M> )
+                    // Both intensive states are available until the first
+                    // halo exchange supplies the signed distances at corners.
+                    M::phaseConserved( p, u + phase * ( Dim + 2 ),
+                                       params.phase( phase ) );
+                else
+                    Phase::primToCons( p, u + phase * ( Dim + 2 ),
+                                       phase == 0 ? params.liquid
+                                                  : params.gas );
             }
             u[M::ConservedIndex::phi] = radius - Kokkos::sqrt( distance2 );
             u[M::ConservedIndex::alpha] =

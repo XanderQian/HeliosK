@@ -101,8 +101,30 @@ KOKKOS_INLINE_FUNCTION void centralFlux( const typename M::Params& params,
         for ( int s = 3 - gap; s < 3; ++s )
         {
             Scalar pair[M::ncons()];
-            KineticEnergyPreserving<M>::solve( params, p[s], p[s + gap], dir,
-                                               pair );
+            if constexpr ( model::eos::Tabulated<typename M::EOSType> )
+            {
+                // The logarithmic beta identity assumes a calorically
+                // perfect gas. Split the tabulated internal energy instead.
+                using P = typename M::PrimitiveIndex;
+                const auto *l = p[s], *r = p[s + gap];
+                const Scalar ul = l[P::u + dir], ur = r[P::u + dir];
+                const Scalar mass = 0.25 * ( l[0] + r[0] ) * ( ul + ur );
+                pair[0] = mass;
+                Scalar energy =
+                    M::EOSType::internalEnergy( l[0], l[P::p], params ) / l[0] +
+                    M::EOSType::internalEnergy( r[0], r[P::p], params ) / r[0];
+                for ( int d = 0; d < static_cast<int>( Dim ); ++d )
+                {
+                    energy += l[P::u + d] * r[P::u + d];
+                    pair[1 + d] = 0.5 * mass * ( l[P::u + d] + r[P::u + d] );
+                }
+                pair[1 + dir] += 0.5 * ( l[P::p] + r[P::p] );
+                pair[M::ConservedIndex::E] =
+                    0.5 * ( mass * energy + l[P::p] * ur + r[P::p] * ul );
+            }
+            else
+                KineticEnergyPreserving<M>::solve( params, p[s], p[s + gap],
+                                                   dir, pair );
             for ( int c = 0; c < M::ncons(); ++c )
                 flux[c] += weight[gap - 1] * pair[c];
         }

@@ -1,0 +1,48 @@
+# Mach 2 shock in air striking a 1 mm water column. SI units.
+# Build with HELIOSK_MODEL=sharp_cut_cell, HELIOSK_DIM=2 and
+# HELIOSK_SHARP_RECONSTRUCTION=Weno9JS. Set amr.enable to true for L2.
+case: two_phase_droplet
+incident_shock: {mach: 2.0, x: 0.002}
+mesh:
+  low: [0.0, 0.0]
+  high: [0.008, 0.004]
+  ncells: [512, 256]
+  periodic: [false, false]
+boundary:
+  lo: [zero_gradient, zero_gradient]
+  hi: [zero_gradient, zero_gradient]
+amr:
+  enable: false
+  cuda_graph: true
+  max_level: 2
+  block_cells: [32, 32]
+  regrid_interval: 40
+  refine_threshold: 0.12
+  derefine_threshold: 0.03
+  safety_zone: 1
+multiphase:
+  method: sharp_cut_cell
+  reinitialization_interval: 1
+  reinitialization_steps: 4
+  reinitialization_cfl: 0.3
+  liquid: {eos: stiffened_gas, gamma: 4.4, pressure_offset: 6.0e8}
+  gas: {eos: stiffened_gas, gamma: 1.4, pressure_offset: 0.0}
+  droplet:
+    center: [0.003, 0.002]
+    radius: 0.0005
+    liquid_density: 1000.0
+    gas_density: 1.225
+    pressure: 101325.0
+    velocity: [0.0, 0.0]
+time:
+  cfl: 0.40
+  max_time: 3.0e-6
+  max_steps: 30000
+output:
+  dir: output/shock_droplet_cut_2d
+  prefix: shock
+  filename_by_time: true
+  time_digits: 9
+  plot_interval: 0
+  plot_time_interval: 2.5e-8
+  num_groups: 1

@@ -18,6 +18,8 @@
 #include "hydro/positivity.hpp"
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
 #include "multiphase/ghost_fluid.hpp"
+#elif defined( HELIOSK_MODEL_SHARP_CUT_CELL )
+#include "multiphase/level_set.hpp"
 #endif
 #include "solver/compressible_flow.hpp"
 #include "time_integrator/cfl.hpp"
@@ -72,8 +74,13 @@ static __global__ void admitStage( SSPRK3Step* step, const Scalar* peak,
 //! the time bounds and acceptance result cross the host boundary per step.
 class SSPRK3Graph
 {
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+    using SpatialRate =
+        std::function<void( int, TimeStep, const Kokkos::Cuda&, int* )>;
+#else
     using SpatialRate = std::function<void( ConservedField&, ConservedField&,
                                             TimeStep, const Kokkos::Cuda& )>;
+#endif
     using Points = Kokkos::RangePolicy<
         Kokkos::Cuda, Kokkos::IndexType<int>,
         Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
@@ -149,10 +156,16 @@ class SSPRK3Graph
         {
             // The failed trial remains in the destination field. Use the
             // ordinary diagnostic path only on failure, without advancing time.
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+            flow.validateState( step.rejected < 3 ? stage : flow.state(),
+                                "material redistribution", step.rejected,
+                                nullptr, step.dt );
+#else
             flow.validateState(
                 step.rejected < 3 ? stage : flow.state(),
                 step.rejected == 4 ? "completed step" : "forward Euler",
                 std::min( step.rejected, 3 ), nullptr, step.dt );
+#endif
             throw hydro::InadmissibleStep( "inadmissible SSPRK3 stage" );
         }
         return step.dt;
@@ -310,14 +323,21 @@ class SSPRK3Graph
     {
         // Reserve reduction storage outside capture, on this same stream.
         maxRate( flow, cfl );
-#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+#if defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
+    defined( HELIOSK_MODEL_SHARP_CUT_CELL )
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+        const auto* band = &flow._distance_band;
+        band->locate( flow.state(), flow.mesh(), _capture );
+#else
+        const multiphase::sharp::DistanceBand* band = nullptr;
+#endif
         // A normal step need not run the distance kernels. Their first
         // launch may initialize Kokkos device symbols, which CUDA forbids
         // during capture. Warm them on the two disposable stage fields.
         if ( flow.params().reinitialization_interval > 0 &&
              flow.params().reinitialization_steps > 0 )
-            multiphase::sharp::advanceDistance( stage, rhs, flow.mesh(),
-                                                flow.params(), 0, _capture );
+            multiphase::sharp::advanceDistance(
+                stage, rhs, flow.mesh(), flow.params(), 0, _capture, band );
 #endif
         _capture.fence();
         cudaGraph_t graph = nullptr;
@@ -334,19 +354,27 @@ class SSPRK3Graph
                                     maxRate( flow, cfl, &_device.data()->cfl );
                                 } );
             const auto dt = TimeStep::fromDevice( &_device.data()->dt );
-#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+#if defined( HELIOSK_MODEL_SHARP_INTERFACE ) ||                                \
+    defined( HELIOSK_MODEL_SHARP_CUT_CELL )
             const auto extend = [&]( ConservedField& field )
             {
-                flow.exchangeGhosts( field, {}, _capture );
+                flow.exchangeGhosts( field, {}, _capture, band ? 1 : -1 );
+#ifdef HELIOSK_MODEL_SHARP_INTERFACE
                 multiphase::sharp::extendPhaseStates<ReconstructorType>(
                     field, flow.mesh(), flow.params(), _capture,
                     &_device.data()->phase_error );
+#endif
             };
 #endif
             for ( int s = 1; s <= 3; ++s )
             {
-                auto& current = s == 1 ? flow.state() : stage;
                 auto* peak = s == 1 ? _peak.data() : nullptr;
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+                record(
+                    admitStageBody( graph, last, s, peak ), [&]
+                    { rate( s, dt, _capture, &_device.data()->rejected ); } );
+#else
+                auto& current = s == 1 ? flow.state() : stage;
 #ifdef HELIOSK_MODEL_SHARP_INTERFACE
                 // Extension changes the ghost phase and geometric fraction.
                 // Reject it before either can reach the Riemann stencils.
@@ -370,8 +398,19 @@ class SSPRK3Graph
                             else
                                 update<3>( flow, stage, rhs );
                         } );
+#endif
             }
-#ifdef HELIOSK_MODEL_SHARP_INTERFACE
+#ifdef HELIOSK_MODEL_SHARP_CUT_CELL
+            // Every accepted cut-cell step restores the distance. These
+            // sweeps read only phi and cut fractions, so one gate suffices.
+            record( admitStageBody( graph, last, 4 ),
+                    [&]
+                    {
+                        multiphase::sharp::reinitialize(
+                            flow.state(), stage, flow.mesh(), flow.params(),
+                            extend, band, _capture );
+                    } );
+#elif defined( HELIOSK_MODEL_SHARP_INTERFACE )
             if ( flow.params().reinitialization_interval > 0 )
             {
                 // Only visit the iteration gates on reinitialization steps.
@@ -385,7 +424,7 @@ class SSPRK3Graph
                             {
                                 multiphase::sharp::advanceDistance(
                                     flow.state(), stage, flow.mesh(),
-                                    flow.params(), it, _capture );
+                                    flow.params(), it, _capture, band );
                                 extend( flow.state() );
                             } );
             }

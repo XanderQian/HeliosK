@@ -38,7 +38,7 @@ Open `output/sod/plt.visit` in [VisIt](https://visit-dav.github.io/visit-website
 
 ## Flow models
 
-The compressible models support [axisymmetric flow](docs/axisymmetric.md).
+See [axisymmetric flow](docs/axisymmetric.md) for supported compressible models.
 For ideal gases, see [boundary conditions](docs/boundaries.md) and
 [spatial discretization](docs/spatial_discretization.md).
 
@@ -51,4 +51,5 @@ Set `HELIOSK_MODEL` and `HELIOSK_DIM` at configure time. Use a separate build di
 | `navier_stokes` | [Viscous compressible flow](docs/guide.md#viscous-flow) | 2D, 3D | [Lid-driven cavity](examples/cavity_re1000.yaml) · [Viscous cylinder](examples/cylinder_ns_mach3.yaml) |
 | `two_phase` | [Conservative level set](docs/two_phase.md) | 2D, 3D | [Droplet transport](examples/two_phase_droplet_2d.yaml) |
 | `sharp_interface` | [Ghost fluid method](docs/sharp_interface.md) | 2D | [Oscillating drop](examples/oscillating_drop_sharp_2d.yaml) |
+| `sharp_cut_cell` | [Compressible two-material cut cells](docs/sharp_cut_cell.md) | Cartesian 2D, 3D | [Mach 2 shock and water drop](examples/shock_droplet_cut_2d.yaml) · [Moving sphere](examples/moving_cut_drop_3d.yaml) |
 | `ins_vof` | [Incompressible geometric VOF](docs/ins_vof/README.md) | 3D, CPU MPI or single GPU | [Tin droplet](examples/tin_static_3d.yaml) |

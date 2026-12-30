@@ -16,8 +16,8 @@
 #include "hydro/riemann/all_speed_hllc.hpp"
 #include "hydro/riemann/hllc.hpp"
 #include "hydro/riemann/wave_speed/roe_average.hpp"
-#include "math/slope_limiter.hpp"
 #include "model/sharp_interface_model.hpp"
+#include "multiphase/level_set.hpp"
 #include <Cabana_Grid.hpp>
 
 namespace heliosk
@@ -480,28 +480,6 @@ void computeFlux( const Field& state, Faces& faces, const Mesh& mesh,
         } );
 }
 
-template <class View>
-KOKKOS_INLINE_FUNCTION Scalar upwindDerivative( const View& u, int b, int i,
-                                                int j, int dir, Scalar speed,
-                                                Scalar h )
-{
-    const int di = dir == 0, dj = dir == 1, c = M::ConservedIndex::phi;
-    const Scalar center = u( b, i, j, c );
-    const Scalar minus = u( b, i - di, j - dj, c ),
-                 plus = u( b, i + di, j + dj, c );
-    const Scalar second = plus - 2.0 * center + minus;
-    if ( speed >= 0.0 )
-        return ( center - minus +
-                 0.5 * math::minmod( second,
-                                     center - 2.0 * minus +
-                                         u( b, i - 2 * di, j - 2 * dj, c ) ) ) /
-               h;
-    return ( plus - center -
-             0.5 * math::minmod( second, u( b, i + 2 * di, j + 2 * dj, c ) -
-                                             2.0 * plus + center ) ) /
-           h;
-}
-
 template <class Reconstruction, class Field, class FaceFlux, class Mesh>
 void computeRhs( Field& rhs, const Field& state, FaceFlux& faces,
                  const Mesh& mesh, const M::Params& params, TimeStep dt = 0,
@@ -578,94 +556,6 @@ void computeRhs( Field& rhs, const Field& state, FaceFlux& faces,
                 velocity[1] *
                     upwindDerivative( u, b, i, j, 1, velocity[1], dy );
         } );
-}
-
-/*! \brief Subcell-anchored signed-distance reinitialization in a narrow band.
-    Cells adjacent to a sign change are held fixed, preserving the existing
-    zero crossings. Reinitialization does not alter either material state.
-*/
-template <class Field, class Mesh>
-void advanceDistance( Field& state, Field& stage, const Mesh& mesh,
-                      const M::Params& params, int iteration,
-                      const typename Field::ExecutionSpace& exec = {} )
-{
-    const auto u = state.view(), next = stage.view();
-    // Only stage.phi is advanced here. Use the otherwise idle stage area
-    // fraction to retain the original signs, including those in the halo.
-    const auto original =
-        Kokkos::subview( next, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL,
-                         static_cast<int>( M::ConservedIndex::alpha ) );
-    using Policy = Kokkos::MDRangePolicy<
-        typename Field::ExecutionSpace, Kokkos::Rank<3>,
-        Kokkos::Experimental::WorkItemProperty::HintLightWeight_t>;
-    if ( iteration == 0 )
-        Kokkos::parallel_for(
-            "sharp_distance_reference",
-            Policy(
-                exec, { 0, 0, 0 },
-                { u.extent_int( 0 ), u.extent_int( 1 ), u.extent_int( 2 ) } ),
-            KOKKOS_LAMBDA( int b, int i, int j ) {
-                original( b, i, j ) = u( b, i, j, M::ConservedIndex::phi );
-            } );
-    const auto spacing =
-        mesh.template blockCellSizes<typename Field::FieldMemory>();
-    const auto owned = mesh.localGrid()->indexSpace(
-        Cabana::Grid::Own(), Cabana::Grid::Cell(), Cabana::Grid::Local() );
-    Kokkos::parallel_for(
-        "sharp_distance_reinitialize", Policy( exec, owned.min(), owned.max() ),
-        KOKKOS_LAMBDA( int b, int i, int j ) {
-            constexpr int c = M::ConservedIndex::phi;
-            const Scalar phi = u( b, i, j, c ), reference = original( b, i, j );
-            const Scalar h = Kokkos::fmin( spacing( b, 0 ), spacing( b, 1 ) );
-            next( b, i, j, c ) = phi;
-            if ( Kokkos::abs( reference ) > 6.0 * h )
-                return;
-            Scalar norm2 = 0.0;
-            for ( int d = 0; d < 2; ++d )
-            {
-                const int di = d == 0, dj = d == 1;
-                const Scalar minus = u( b, i - di, j - dj, c ),
-                             plus = u( b, i + di, j + dj, c );
-                if ( ( reference >= 0.0 ) !=
-                         ( original( b, i - di, j - dj ) >= 0.0 ) ||
-                     ( reference >= 0.0 ) !=
-                         ( original( b, i + di, j + dj ) >= 0.0 ) )
-                    return;
-                const Scalar back = ( phi - minus ) / spacing( b, d ),
-                             forward = ( plus - phi ) / spacing( b, d );
-                const Scalar a = reference >= 0.0 ? Kokkos::fmax( back, 0.0 )
-                                                  : Kokkos::fmin( back, 0.0 );
-                const Scalar z = reference >= 0.0
-                                     ? Kokkos::fmin( forward, 0.0 )
-                                     : Kokkos::fmax( forward, 0.0 );
-                norm2 += Kokkos::fmax( a * a, z * z );
-            }
-            const Scalar sign =
-                reference / Kokkos::sqrt( reference * reference + h * h );
-            next( b, i, j, c ) = phi - params.reinitialization_cfl * h * sign *
-                                           ( Kokkos::sqrt( norm2 ) - 1.0 );
-        } );
-    Kokkos::parallel_for(
-        "sharp_distance_commit", Policy( exec, owned.min(), owned.max() ),
-        KOKKOS_LAMBDA( int b, int i, int j ) {
-            u( b, i, j, M::ConservedIndex::phi ) =
-                next( b, i, j, M::ConservedIndex::phi );
-        } );
-}
-
-//! Each distance update needs the newly exchanged signs, including the
-//! final exchange that restores the geometric fraction and phase extensions.
-template <class Field, class Mesh, class Sync>
-void reinitialize( Field& state, Field& stage, const Mesh& mesh,
-                   const M::Params& params, Sync sync )
-{
-    sync( state );
-    for ( int iteration = 0; iteration < params.reinitialization_steps;
-          ++iteration )
-    {
-        advanceDistance( state, stage, mesh, params, iteration );
-        sync( state );
-    }
 }
 
 } // namespace sharp

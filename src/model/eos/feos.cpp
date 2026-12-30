@@ -45,8 +45,7 @@ Feos::Params Feos::load( const std::string& path )
         throw std::runtime_error( "Invalid FEOS table header in " + path );
     // Bound the product *before* multiplying by Count. Both dimensions are
     // untrusted 32-bit values, while the kernel offset must fit in an int.
-    const std::uint64_t entries =
-        3 + std::uint64_t( nr ) + 3ULL * nt + std::uint64_t( nr ) * nt * Count;
+    const std::uint64_t entries = tableEntries( nr, nt );
     if ( size != std::streamoff( 16 + entries * sizeof( Scalar ) ) )
         throw std::runtime_error( "Invalid FEOS table size in " + path );
 

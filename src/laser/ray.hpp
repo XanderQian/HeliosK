@@ -55,7 +55,7 @@ struct LeafGeometry
     Kokkos::View<Scalar**, Kokkos::LayoutRight, Space> low;
     Kokkos::View<Scalar**, Kokkos::LayoutRight, Space> dx;
     Kokkos::Array<Scalar, Dim> domain_low, domain_high, root_width;
-    Kokkos::Array<int, Dim> block_cells, refine_ratio;
+    Kokkos::Array<int, Dim> block_cells, refine_ratio, root_blocks;
     int max_level = 0;
     bool axisymmetric = false;
 
@@ -90,6 +90,19 @@ struct LeafGeometry
                     ( x[d] - domain_low[d] ) / root_width[d] *
                     ( refine_ratio[d] == 2 ? Kokkos::ldexp( 1.0, level )
                                            : 1.0 ) ) );
+            // With no refinement the sorted leaf list is the complete
+            // lexicographic product of the root block coordinates.
+            if ( max_level == 0 )
+            {
+                int leaf = 0;
+                for ( std::size_t d = 0; d < Dim; ++d )
+                {
+                    if ( coord[d] < 0 || coord[d] >= root_blocks[d] )
+                        return -1;
+                    leaf = leaf * root_blocks[d] + coord[d];
+                }
+                return leaf;
+            }
             int first = 0, last = address.extent_int( 0 );
             while ( first < last )
             {
@@ -165,6 +178,7 @@ LeafGeometry<Space> makeLeafGeometry( const Mesh& mesh )
         g.domain_low[d] = mesh.globalMesh()->lowCorner( d );
         g.domain_high[d] = mesh.globalMesh()->highCorner( d );
         g.block_cells[d] = mesh.blockCells()[d];
+        g.root_blocks[d] = mesh.blockShape().root_blocks[d];
         g.root_width[d] = mesh.cellSize( d ) * g.block_cells[d];
         g.refine_ratio[d] = mesh.blockShape().refine_ratio[d];
     }
