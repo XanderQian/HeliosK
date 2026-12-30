@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <vector>
 
 namespace tin_test
 {
@@ -148,6 +149,75 @@ TEST_CASE( "FEOS clips interpolation at both moving saturation densities",
 }
 
 //---------------------------------------------------------------------------//
+TEST_CASE( "Radiation exchange crosses the Maxwell dome independently of the "
+           "energy datum",
+           "[model][eos][feos][maxwell][radiation]" )
+{
+    const auto p = tin();
+    // Shift the specific energies and the intercept of each cached
+    // Maxwell line e=A+B/rho together in a private host copy.
+    constexpr Scalar datum = 1.e5;
+    constexpr int quantities = 5;
+    const int states = ( p.nr + 1 ) * p.nt;
+    std::vector<Scalar> table( p.host, p.states() + quantities * states + 4 );
+    auto shifted = p;
+    shifted.host = table.data();
+    for ( int k = 0; k < states; ++k )
+        table[p.states() - p.host + quantities * k + 1] += datum;
+
+    // The trial temperature differs from both the initial state and the
+    // root. Include heating and cooling across the latent heat interval,
+    // both moving saturation boundaries and the critical isotherm.
+    constexpr Scalar trial = 4100.;
+    for ( Scalar rho : { 0.773, 0.78, 2., 4590., 4600., 595., 605.,
+                         Feos::criticalDensity( p ) } )
+        for ( Scalar target :
+              { 3001., 5503., Feos::criticalTemperature( p ), 6000. } )
+        {
+            const Scalar start = target < trial ? 6000. : 505.;
+            const Scalar initial = rho * Feos::specificEnergy( rho, start, p );
+            const Scalar final = rho * Feos::specificEnergy( rho, target, p );
+            const Scalar tangent = rho * Feos::heatCapacity( rho, trial, p );
+            const Scalar gain =
+                ( final - initial ) + tangent * ( target - trial );
+            CAPTURE( rho, target, tangent );
+            CHECK( Feos::exchangeTemperature( rho, initial, final - initial,
+                                              trial, 0., p ) ==
+                   Catch::Approx( target ).epsilon( 1.e-11 ) );
+            CHECK( Feos::exchangeTemperature( rho, initial, gain, trial,
+                                              tangent, p ) ==
+                   Catch::Approx( target ).epsilon( 1.e-11 ) );
+            CHECK( Feos::exchangeTemperature( rho, initial + rho * datum, gain,
+                                              trial, tangent, shifted ) ==
+                   Catch::Approx( target ).epsilon( 1.e-11 ) );
+        }
+}
+
+//---------------------------------------------------------------------------//
+TEST_CASE( "FEOS exchange rejects unbracketed temperatures without clipping",
+           "[model][eos][feos][radiation]" )
+{
+    const auto p = tin();
+    constexpr Scalar rho = 6900;
+    const Scalar low = Feos::minimumTemperature( p );
+    const Scalar high = Feos::maximumTemperature( p );
+    const Scalar cold = rho * Feos::specificEnergy( rho, low, p );
+    const Scalar hot = rho * Feos::specificEnergy( rho, high, p );
+    CHECK( Feos::exchangeTemperature( rho, cold, 0., low, 0., p ) == low );
+    CHECK( Feos::exchangeTemperature( rho, hot, 0., high, 1., p ) == high );
+    CHECK(
+        std::isnan( Feos::exchangeTemperature( rho, cold, -1., low, 1., p ) ) );
+    CHECK(
+        std::isnan( Feos::exchangeTemperature( rho, hot, 1., high, 0., p ) ) );
+    CHECK(
+        std::isnan( Feos::exchangeTemperature( rho, cold, 0., low, -1., p ) ) );
+    CHECK(
+        std::isnan( Feos::exchangeTemperature( 0., cold, 0., low, 1., p ) ) );
+    CHECK( std::isnan( Feos::exchangeTemperature(
+        rho, cold, std::numeric_limits<Scalar>::infinity(), low, 1., p ) ) );
+}
+
+//---------------------------------------------------------------------------//
 TEST_CASE( "FEOS acoustic speed follows the isentropic pressure derivative",
            "[model][eos][feos][maxwell]" )
 {
@@ -199,13 +269,16 @@ TEST_CASE( "FEOS isochores are monotone and invertible in every table cell",
             const Scalar pressure = Feos::pressure( rho, rho_e, p );
             const Scalar back = Feos::temperature( rho, rho_e, p );
             const Scalar energy = Feos::internalEnergy( rho, pressure, p );
+            const Scalar tangent = rho * Feos::heatCapacity( rho, t, p );
+            const Scalar exchange = Feos::exchangeTemperature(
+                rho, rho_e, tangent * ( t - low ), low, tangent, p );
             if ( !( Feos::inRange( rho, rho_e, p ) &&
                     pressure > Feos::pressureAtTemperature( rho, low, p ) &&
                     pressure < Feos::pressureAtTemperature( rho, high, p ) &&
                     Feos::pressureAtTemperature( p.density()[i], t, p ) <=
                         Feos::pressureAtTemperature( p.density()[i + 1], t,
                                                      p ) &&
-                    Feos::heatCapacity( rho, t, p ) > 0 &&
+                    tangent > 0 && Kokkos::abs( exchange - t ) < 1.e-11 * t &&
                     Feos::soundSpeedSquaredAtTemperature( rho, t, p ) > 0 &&
                     Kokkos::abs( back - t ) < 1.e-11 * t &&
                     Kokkos::abs( energy - rho_e ) < 1.e-11 * rho_e ) )

@@ -83,6 +83,49 @@ TEST_CASE( "Smoothed prolongation preserves periodic aggregate modes",
 }
 
 //---------------------------------------------------------------------------//
+TEST_CASE( "Strong diffusion pairs span block boundaries and a periodic seam",
+           "[linear][mlmg][amr]" )
+{
+    // Every strong pair straddles a geometric coarsening boundary.
+    // The mode is constant on each such pair and reverses across every
+    // weak face. Its exact solution is in the coarse interpolation space.
+    constexpr int n = 32;
+    std::vector<Multigrid::Leaf> leaves;
+    std::vector<Multigrid::Edge> edges;
+    for ( int i = 0; i < n / 4; ++i )
+        leaves.push_back( { 0, i, 0, 0 } );
+    for ( int i = 0; i < n; ++i )
+        edges.push_back( { i, ( i + 1 ) % n } );
+    MultigridOptions options;
+    options.prolongation = Prolongation::Constant;
+    Multigrid mg;
+    Values w( "conductance", n ), shift( "reaction", n ), rhs( "source", n ),
+        z( "correction", n );
+    Kokkos::deep_copy( shift, 2. );
+    for ( int offset : { 1, 0 } )
+    {
+        const auto mode = [=]( int i )
+        { return ( i + offset ) % 4 < 2 ? 1. : -1.; };
+        auto conductance = Kokkos::create_mirror_view( w );
+        auto b = Kokkos::create_mirror_view( rhs );
+        for ( int i = 0; i < n; ++i )
+        {
+            conductance( i ) = i % 2 == offset ? 1.e12 : 1.;
+            b( i ) = 4 * mode( i );
+        }
+        Kokkos::deep_copy( w, conductance );
+        Kokkos::deep_copy( rhs, b );
+        mg.build( { 4, 1, 1 }, leaves, edges, options, w );
+        mg.update( w, shift );
+        mg.apply( rhs, z );
+        const auto x =
+            Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{}, z );
+        for ( int i = 0; i < n; ++i )
+            CHECK( std::abs( x( i ) - mode( i ) ) < 1.e-11 );
+    }
+}
+
+//---------------------------------------------------------------------------//
 TEST_CASE( "Repeated Galerkin assembly preserves the periodic constant mode",
            "[linear][mlmg]" )
 {

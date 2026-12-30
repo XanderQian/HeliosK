@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "finite_volume/face_flux.hpp"
 #include "model/compressible_state.hpp"
 #include "radiation/opacity.hpp"
 
@@ -57,7 +58,9 @@ KOKKOS_INLINE_FUNCTION Scalar participation( Scalar rho, Scalar vacuum_density )
 }
 
 //---------------------------------------------------------------------------//
+class Advection;
 class Diffusion;
+class SpectralPartition;
 class Transport
 {
   public:
@@ -71,21 +74,35 @@ class Transport
     void regrid( const FlowMesh& mesh, const ConservedField& state,
                  const EOSParams& params );
 
-    //! One split backward-Euler radiation and electron conduction update.
+    //! Acoustic CFL including radiation on the current leaves.
+    Scalar computeDt( const ConservedField& state, const FlowMesh& mesh,
+                      const EOSParams& params, Scalar cfl ) const;
+
+    //! Add radiation force and work and advance the matching SSPRK3 stage.
+    void stage( const ConservedField& state, ConservedField& rhs,
+                const finite_volume::FaceFlux<ConservedField>& mass,
+                const FlowMesh& mesh, const EOSParams& params, int stage,
+                Scalar dt );
+
+    //! Coupled backward-Euler multigroup exchange followed by conduction.
     void advance( ConservedField& state, const FlowMesh& mesh,
                   const EOSParams& params, Scalar dt );
 
     const std::vector<Band>& groups() const { return _groups; }
     Scalar storedEnergy() const { return _stored_energy; }
-    Scalar escapedEnergy() const { return _escaped_energy; }
+    Scalar advectedEnergy() const { return _advected_energy; }
+    Scalar escapedEnergy() const { return _escaped_energy + _advected_energy; }
 
   private:
     Config _config;
     OpacityTable _opacity;
     std::vector<Band> _groups;
+    std::unique_ptr<Advection> _advection;
     std::unique_ptr<Diffusion> _diffusion;
+    std::unique_ptr<SpectralPartition> _spectrum;
     Scalar _stored_energy = 0;
     Scalar _escaped_energy = 0;
+    Scalar _advected_energy = 0;
 };
 } // namespace radiation
 } // namespace heliosk

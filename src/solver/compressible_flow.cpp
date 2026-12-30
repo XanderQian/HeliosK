@@ -484,10 +484,16 @@ void CompressibleFlow::prepareStateForRhs(
 //---------------------------------------------------------------------------//
 Scalar CompressibleFlow::computeDt( const Scalar cfl ) const
 {
-    Scalar dt =
-        time_integrator::StabilityLimit<ModelType, SoundSpeedType>::computeDt(
-            _state, _mesh, _params, cfl, _cut_mesh.get(),
-            _ibm_cfg.mix_threshold );
+    Scalar dt;
+#ifdef HELIOSK_MODEL_FEOS
+    if ( _transport && !_transport->groups().empty() )
+        dt = _transport->computeDt( _state, _mesh, _params, cfl );
+    else
+#endif
+        dt = time_integrator::StabilityLimit<
+            ModelType, SoundSpeedType>::computeDt( _state, _mesh, _params, cfl,
+                                                   _cut_mesh.get(),
+                                                   _ibm_cfg.mix_threshold );
     const Scalar sponge_rate = _boundaries.spongeRate();
     if ( sponge_rate > 0 )
         // Add inverse time scales so the forward Euler stage is a convex
@@ -746,6 +752,11 @@ void CompressibleFlow::evolve( const Scalar t_end, const Scalar cfl,
                        model::ConservativeLevelSet<ModelType> )
             prepareStateForRhs( stage_state );
         spatial_rate( stage_state, rhs_out, step_dt, {} );
+#ifdef HELIOSK_MODEL_FEOS
+        if ( _transport && !_transport->groups().empty() )
+            _transport->stage( stage_state, rhs_out, _face_flux, _mesh, _params,
+                               stage_number % 3 + 1, step_dt );
+#endif
         _boundaries.addSponge( _mesh, stage_state, rhs_out );
         validateState( stage_state, "forward Euler", ++stage_number, &rhs_out,
                        step_dt );
@@ -991,7 +1002,8 @@ CompressibleFlow::Ablation CompressibleFlow::ablation() const
              temperature,
              sum[6],
              _transport ? _transport->storedEnergy() : 0,
-             _transport ? _transport->escapedEnergy() : 0 };
+             _transport ? _transport->escapedEnergy() : 0,
+             _transport ? _transport->advectedEnergy() : 0 };
 }
 #endif
 
@@ -1010,6 +1022,7 @@ void CompressibleFlow::run()
     const Scalar change = after.energy - before.energy;
     const Scalar photons = after.radiation - before.radiation;
     const Scalar escape = after.escaped - before.escaped;
+    const Scalar advected = after.advected - before.advected;
     if ( _mesh.globalGrid()->commRank() == 0 )
         std::cout << std::setprecision( 16 ) << "\nFEOS step=" << _step
                   << " time_s=" << _time << " mass_kg=" << after.mass
@@ -1021,6 +1034,8 @@ void CompressibleFlow::run()
                   << after.exterior_mass - before.exterior_mass
                   << " deposition_J=" << heat << " matter_change_J=" << change
                   << " radiation_change_J=" << photons << " escape_J=" << escape
+                  << " photon_advection_J=" << advected
+                  << " photon_diffusion_J=" << escape - advected
                   << " hydro_outflow_J=" << out
                   << " residual_J=" << change + photons + escape + out - heat
                   << '\n';

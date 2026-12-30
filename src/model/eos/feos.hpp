@@ -202,6 +202,11 @@ struct Feos
     struct Segment
     {
         Sample low, high;
+
+        KOKKOS_INLINE_FUNCTION Scalar at( Scalar f ) const
+        {
+            return mix( low.value, high.value, f );
+        }
     };
 
     struct PhaseInterval
@@ -263,9 +268,11 @@ struct Feos
             return { low, high };
         }
 
+        // Test the same moving knots for ordinary lookups and the
+        // coupled energy-temperature balance.
+        template <class Reached>
         KOKKOS_INLINE_FUNCTION PhaseInterval( const Isochore& isochore,
-                                              int index, Quantity from,
-                                              Scalar x )
+                                              int index, Reached reached )
             : curve( isochore )
             , j( index )
         {
@@ -277,7 +284,7 @@ struct Feos
             if ( t[j + 1] > tc )
             {
                 critical = -1;
-                if ( x >= bounds( from ).high.value )
+                if ( reached( *this, 1. ) )
                 {
                     critical = 1;
                     return;
@@ -294,9 +301,7 @@ struct Feos
             crossing_slope = 1 / ( boundary[j + 1] - boundary[j] );
             crossing = ( curve.rho - boundary[j] ) * crossing_slope;
             side = -1;
-            const auto saturated = bounds( from );
-            if ( x >=
-                 mix( saturated.low.value, saturated.high.value, crossing ) )
+            if ( reached( *this, crossing ) )
                 side = 1;
         }
     };
@@ -323,7 +328,9 @@ struct Feos
             else
                 lo = mid;
         }
-        const PhaseInterval phase( curve, lo, from, x );
+        const PhaseInterval phase(
+            curve, lo, [=]( const PhaseInterval& interval, Scalar f )
+            { return x >= interval.bounds( from ).at( f ); } );
         const auto axis = phase.bounds( from );
         const Scalar f = weight( x, axis.low.value, axis.high.value );
         if ( to == SoundSpeed || to == HeatCapacity )
@@ -340,8 +347,7 @@ struct Feos
             return dp + ( pressure.high.value - pressure.low.value ) / de *
                             ( pr / ( curve.rho * curve.rho ) - er );
         }
-        const auto values = phase.bounds( to );
-        return mix( values.low.value, values.high.value, f );
+        return phase.bounds( to ).at( f );
     }
 
   public:
@@ -361,6 +367,64 @@ struct Feos
                                                       const Params& p )
     {
         return lookup( rho, rho_e / rho, p, Energy, Temperature );
+    }
+
+    /*!
+      \brief Invert the equilibrium energy with a linear radiation response.
+
+      Solve rho e(T) + tangent (T - temperature) = initial + gain.
+      Both energies are per volume, and tangent is in J/(m^3 K). The
+      equilibrium isochore remains piecewise linear and monotone under
+      this shift, including across a moving saturation boundary. Return
+      NaN if the table does not bracket the root.
+    */
+    KOKKOS_INLINE_FUNCTION static Scalar
+    exchangeTemperature( Scalar rho, Scalar initial, Scalar gain,
+                         Scalar temperature, Scalar tangent, const Params& p )
+    {
+        constexpr Scalar invalid = std::numeric_limits<Scalar>::quiet_NaN();
+        if ( !valid( p ) ||
+             !( rho >= p.density()[0] && rho <= p.density()[p.nr - 1] ) ||
+             !Kokkos::isfinite( initial ) || !Kokkos::isfinite( gain ) ||
+             !Kokkos::isfinite( temperature ) || !Kokkos::isfinite( tangent ) ||
+             tangent < 0 )
+            return invalid;
+
+        // Subtract the initial energy before adding the exchange so that
+        // a large energy datum does not swallow a small source. Scale the
+        // response before multiplying by the temperature difference.
+        const Scalar scale = 1 / Kokkos::max( 1., tangent );
+        const Scalar slope = Kokkos::min( 1., tangent );
+        const auto residual = [=]( Scalar e, Scalar t )
+        {
+            const Scalar stored = rho * e;
+            const Scalar change = stored == initial ? 0. : stored - initial;
+            return scale * ( change - gain ) + slope * ( t - temperature );
+        };
+        const Isochore curve( rho, p );
+        int lo = 0, hi = p.nt - 1;
+        while ( hi - lo > 1 )
+        {
+            const int mid = ( lo + hi ) / 2;
+            if ( residual( curve.sample( mid, Energy ).value,
+                           p.temperature()[mid] ) > 0 )
+                hi = mid;
+            else
+                lo = mid;
+        }
+        const PhaseInterval phase(
+            curve, lo,
+            [=]( const PhaseInterval& interval, Scalar f )
+            {
+                return residual( interval.bounds( Energy ).at( f ),
+                                 interval.bounds( Temperature ).at( f ) ) <= 0;
+            } );
+        const auto e = phase.bounds( Energy ), t = phase.bounds( Temperature );
+        const Scalar low = residual( e.low.value, t.low.value );
+        const Scalar high = residual( e.high.value, t.high.value );
+        if ( !( low <= 0 && high >= 0 ) )
+            return invalid;
+        return low == 0 ? t.low.value : t.at( weight( 0., low, high ) );
     }
 
     KOKKOS_INLINE_FUNCTION static Scalar pressure( Scalar rho, Scalar rho_e,

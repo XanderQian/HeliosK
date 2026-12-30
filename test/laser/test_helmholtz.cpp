@@ -14,6 +14,8 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
+#include <stdexcept>
+#include <utility>
 
 namespace heliosk
 {
@@ -252,6 +254,97 @@ TEST_CASE( "Clipped tin illumination preserves sample IDs across ray batches",
     CHECK( dark.input == 0 );
     CHECK( dark.deposited == 0 );
     CHECK( light.sampledPaths().empty() );
+}
+
+//---------------------------------------------------------------------------//
+TEST_CASE( "Distributed rays preserve heating and residence on a plasma ramp",
+           "[laser][helmholtz][feos][amr][mpi]" )
+{
+    using C = ModelType::ConservedIndex;
+    const auto eos =
+        EOSType::load( HELIOSK_SOURCE_DIR "/data/feos/sn_pte.bin" );
+    constexpr Scalar h = 1.e-6;
+    laser::LaserConfig config;
+    config.enabled = config.hybrid_helmholtz = true;
+    config.max_steps_per_launch = 3;
+    auto& pulse = config.pulses.emplace_back();
+    pulse.type = "flat_top";
+    pulse.peak_power = 1;
+    pulse.end = 1;
+    auto& beam = config.beams.emplace_back();
+    beam.num_rays = 39;
+    beam.lens_position = { -h, 0 };
+    beam.target_position = { 15 * h, 0 };
+    beam.lens_semi_axes = beam.target_semi_axes = { 7.5 * h };
+    bool refine = false;
+    SECTION( "Common collision frequency" ) {}
+    SECTION( "Partial refinement inside the beam" ) { refine = true; }
+    SECTION( "Two wavelengths" )
+    {
+        auto second = beam;
+        second.id = 1;
+        second.wavelength *= 0.5;
+        config.beams.push_back( second );
+    }
+    const auto trace = [&]( MPI_Comm comm )
+    {
+        FlowMesh mesh( comm, { 0., 0. }, { 16 * h, 8 * h }, { 16, 8 },
+                       { false, false }, 1, refine ? 1 : 0, { 4, 2 },
+                       FlowMesh::defaultRefineDim(),
+                       Cabana::Grid::AdaptiveBlockOrder::Hilbert, true );
+        if ( refine )
+        {
+            using Flag = Cabana::Grid::RefineFlag;
+            std::vector<Flag> flags( mesh.numLocalBlocks(), Flag::Keep );
+            for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+                if ( mesh.globalGrid()->localLeaf( b ).coord[0] == 1 )
+                    flags[b] = Flag::Refine;
+            REQUIRE( mesh.adapt( flags, 0 ) );
+            REQUIRE( mesh.numGlobalBlocks() == 28 );
+        }
+        ConservedField state( "graded_corona", mesh.localGrid() );
+        auto u = Kokkos::create_mirror_view( state.view() );
+        Kokkos::deep_copy( u, 0. );
+        for ( int b = 0; b < mesh.numLocalBlocks(); ++b )
+        {
+            const auto& leaf = mesh.globalGrid()->localLeaf( b );
+            const auto coord = leaf.coord;
+            const Scalar spacing = leaf.level ? 0.5 : 1.;
+            for ( int i = 0; i < 6; ++i )
+                for ( int j = 0; j < 4; ++j )
+                {
+                    const Scalar rho =
+                        0.5 + 0.01 * ( 4 * coord[0] + i ) * spacing;
+                    const Scalar t =
+                        1.e5 + 1300 * ( 2 * coord[1] + j ) * spacing;
+                    u( b, i, j, C::rho ) = rho;
+                    u( b, i, j, C::E ) =
+                        rho * EOSType::specificEnergy( rho, t, eos );
+                }
+        }
+        Kokkos::deep_copy( state.view(), u );
+        laser::EnergyDeposition light( config );
+        const auto audit = light.trace( state, mesh, eos, 0., 1.e-12 );
+        CHECK( audit.deposited > 0 );
+        CHECK( audit.escaped > 0 );
+        CHECK( audit.relative_error < 1.e-12 );
+        return std::pair{ Kokkos::create_mirror_view_and_copy(
+                              Kokkos::HostSpace(), light.diagnostics() ),
+                          mesh.globalGrid()->localBeginGid() };
+    };
+    const auto [local, offset] = trace( MPI_COMM_WORLD );
+    const auto [whole, first] = trace( MPI_COMM_SELF );
+    for ( int b = 0; b < local.extent_int( 0 ); ++b )
+        for ( int n = 0; n < local.extent_int( 1 ); ++n )
+            for ( int f = 0; f < 2; ++f )
+                CHECK( local( b, n, f ) ==
+                       Catch::Approx( whole( b + offset - first, n, f ) )
+                           .epsilon( 1.e-11 ) );
+    // A rank with no incident ray must still observe the failure.
+    config.beams.resize( 1 );
+    config.beams.front().num_rays = 1;
+    config.max_steps_per_ray = 1;
+    CHECK_THROWS_AS( trace( MPI_COMM_WORLD ), std::runtime_error );
 }
 
 //---------------------------------------------------------------------------//

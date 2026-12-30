@@ -7,6 +7,7 @@
 #include "linear_solver/coarse_inverse.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -203,18 +204,66 @@ static int aggregate( std::array<int, 3>& n, std::vector<Leaf>& leaves,
     leaves = std::move( coarse );
     return leaves.size();
 }
+
+//---------------------------------------------------------------------------//
+using WeightedFace = std::pair<Scalar, Multigrid::Edge>;
+
+//! Contract strong diffusion paths before crossing a material interface.
+//! Keep the original face order for ties. The strength test affects only
+//! aggregation. All faces, including weak links, enter the Galerkin product.
+static int aggregate( std::vector<WeightedFace>& faces,
+                      std::vector<int>& parent )
+{
+    std::vector<Scalar> strongest( parent.size(), 0. );
+    for ( const auto& [w, edge] : faces )
+        for ( int i : edge )
+            strongest[i] = std::max( strongest[i], w );
+
+    // Negative entries count members at a root. Always retain the smaller
+    // root so the final pass can assign compact coarse indices in order.
+    std::fill( parent.begin(), parent.end(), -1 );
+    const auto root = [&]( int i )
+    {
+        while ( parent[i] >= 0 )
+            i = parent[i];
+        return i;
+    };
+    for ( const auto& [w, edge] : faces )
+    {
+        if ( w < 0.25 * std::max( strongest[edge[0]], strongest[edge[1]] ) )
+            continue;
+        int i = root( edge[0] ), j = root( edge[1] );
+        if ( i == j || -parent[i] - parent[j] > 4 )
+            continue;
+        if ( i > j )
+            std::swap( i, j );
+        parent[i] += parent[j];
+        parent[j] = i;
+    }
+    int count = 0;
+    for ( int& i : parent )
+        i = i < 0 ? count++ : parent[i];
+    for ( auto& [w, edge] : faces )
+        for ( int& i : edge )
+            i = parent[i];
+    std::erase_if( faces, []( const WeightedFace& face )
+                   { return face.second[0] == face.second[1]; } );
+    return count;
+}
 } // namespace galerkin
 
 //---------------------------------------------------------------------------//
 void Multigrid::build( const std::array<int, 3>& cells_per_block,
                        const std::vector<Leaf>& leaves,
-                       const std::vector<Edge>& edges,
-                       MultigridOptions options )
+                       const std::vector<Edge>& edges, MultigridOptions options,
+                       const Values& strength )
 {
     using namespace galerkin;
     if ( leaves.empty() || options.sweeps < 1 )
         throw std::invalid_argument(
             "Multigrid needs nonempty leaves and positive sweep count" );
+    if ( strength.data() && strength.extent( 0 ) != edges.size() )
+        throw std::invalid_argument( "Invalid face strength count" );
     auto n = cells_per_block;
     auto blocks = leaves;
     std::size_t count = leaves.size();
@@ -263,6 +312,22 @@ void Multigrid::build( const std::array<int, 3>& cells_per_block,
         _first = indices( "incident_face_offset", first );
         _edge = indices( "incident_face", edge );
     }
+    std::vector<WeightedFace> faces;
+    if ( strength.data() )
+    {
+        const auto w = Kokkos::create_mirror_view_and_copy( Kokkos::HostSpace{},
+                                                            strength );
+        faces.reserve( edges.size() );
+        for ( std::size_t i = 0; i < edges.size(); ++i )
+        {
+            if ( !( w( i ) >= 0 && std::isfinite( w( i ) ) ) )
+                throw std::invalid_argument( "Invalid face strength" );
+            faces.emplace_back( w( i ), edges[i] );
+        }
+        std::stable_sort( faces.begin(), faces.end(),
+                          []( const WeightedFace& l, const WeightedFace& r )
+                          { return l.first > r.first; } );
+    }
     for ( ;; )
     {
         auto& level = _levels.emplace_back();
@@ -279,7 +344,18 @@ void Multigrid::build( const std::array<int, 3>& cells_per_block,
         level.next = Values( "relaxed_correction", size );
         level.residual = Values( "fine_defect", size );
         std::vector<int> parent( size );
-        const int coarse = aggregate( n, blocks, parent );
+        int coarse;
+        if ( !strength.data() )
+            coarse = aggregate( n, blocks, parent );
+        else if ( !faces.empty() )
+            coarse = aggregate( faces, parent );
+        else
+        {
+            // Disconnected components can leave a diagonal coarse grid.
+            for ( int i = 0; i < size; ++i )
+                parent[i] = i / 2;
+            coarse = ( size + 1 ) / 2;
+        }
         if ( coarse >= size )
             throw std::invalid_argument( "Octree leaves do not coarsen" );
         // Limit fill when a Galerkin stencil has already widened. The

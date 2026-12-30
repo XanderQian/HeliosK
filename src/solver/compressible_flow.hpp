@@ -92,7 +92,7 @@ class CompressibleFlow
         //! Hot, dilute tin beyond the original sphere and its mass mean Z.
         Scalar plume_mass, plume_charge;
         Scalar exterior_mass, peak_temperature;
-        Scalar outflow, radiation, escaped;
+        Scalar outflow, radiation, escaped, advected;
     };
     Ablation ablation() const;
 #endif

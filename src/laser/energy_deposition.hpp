@@ -102,7 +102,8 @@ class EnergyDeposition
     bool _summary_started = false;
     int _sample_step = 0;
 
-    Rays<MemorySpace> generate( const FlowMesh& mesh, Scalar time, Scalar dt );
+    Rays<MemorySpace> generate( const FlowMesh& mesh, Scalar time, Scalar dt,
+                                bool partition_by_ray );
     void writeSummary( const FlowMesh& mesh, int step, Scalar time, Scalar dt );
     void writePaths( const FlowMesh& mesh, int step, Scalar time ) const;
 };

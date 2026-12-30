@@ -167,7 +167,7 @@ elseif(HELIOSK_GAS_SCHEME STREQUAL "KineticEnergyPreserving" OR HELIOSK_GAS_SCHE
 endif()
 if(HELIOSK_MODEL STREQUAL "feos")
   target_sources(heliosk_core PRIVATE src/model/eos/feos.cpp
-    src/radiation/opacity.cpp src/radiation/transport.cpp
+    src/radiation/opacity.cpp src/radiation/advection.cpp src/radiation/transport.cpp
     src/linear_solver/multigrid.cpp)
   target_compile_definitions(heliosk_core PUBLIC HELIOSK_MODEL_FEOS=1)
 elseif(HELIOSK_MODEL STREQUAL "navier_stokes")
